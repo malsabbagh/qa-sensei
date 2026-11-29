@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:1.0:plan-result",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "qa_plan_result"
+    },
+    "status": {
+      "const": "passed"
+    },
+    "verdict": {
+      "const": "passed"
+    },
+    "plan_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "plan": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "candidate_commit": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    }
+  },
+  "required": [
+    "version",
+    "kind",
+    "status",
+    "verdict",
+    "plan_sha256",
+    "plan",
+    "workflow_id",
+    "candidate_commit"
+  ],
+  "additionalProperties": false
+}

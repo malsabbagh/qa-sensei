@@ -14,7 +14,8 @@ The initial CLI is `python qasensei.py plan|run|report`. The plan binds a clean 
 candidate, checks and fixture bytes. Trusted checks emit one structured JSON
 observation; process exit alone is insufficient acceptance evidence.
 
-Use Python 3.11 or newer. No third-party runtime package is required. The canonical packaged
+The package requires Python 3.11 or newer. See the tested interpreter and OS
+matrix in [PROGRESS.md](PROGRESS.md). No third-party runtime package is required. The canonical packaged
 CLI is `qa-sensei`; `sensei-qa` remains a compatibility alias. The source CLI
 works directly. Inspect `python qasensei.py capabilities --json` for actual limits.
 
@@ -100,6 +101,28 @@ same rules, and retains exact native receipt and manifest ArtifactRefs. It does
 not replace Manager's operation/handoff record or ReviewSensei's verdict. For a
 Code handoff, prepare this shared candidate after the source is frozen and before
 Manager records the Code candidate; all downstream gates must use identical bytes.
+
+To consume a transferred export, retain the reviewed plan digest, expected
+shared candidate, task and suite with the handoff. Capture the export digest
+on the producer. In a fresh process on the reporting host, run the following command.
+
+```sh
+qa-sensei verify-export --bundle BUNDLE --candidate EXPECTED_CANDIDATE \
+  --export EXPORT --export-sha256 EXPORT_SHA256 --plan-sha256 REVIEWED_PLAN_SHA256 \
+  --task-id TASK --suite SUITE
+```
+
+Exit 0 returns the original export bytes, including the QA verdict. Exit 2
+returns a blocked JSON result. The verifier reads only retained inputs.
+It can report after the producer checkout and installed checker are gone.
+The [M1 contract](docs/native-evidence.md) defines invocation, exits and
+retention. The [versioned golden](fixtures/manager-m1/v1/README.md) includes
+an ordinary before/after product pair and immutable digests.
+
+The wheel and source include [16 standalone JSON Schemas](qasensei_contracts/v1).
+For example, `qa-sensei schema candidate` emits the shared candidate schema
+and `qa-sensei schema export` emits the native QA export schema. Use
+`qa-sensei schema --help` for all public record names.
 
 `g34-acceptance.json` freezes intended product checks, all initially `not_run`.
 It is an acceptance inventory, not an executable spec or a hosted reproduction.

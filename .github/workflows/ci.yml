@@ -19,10 +19,12 @@ jobs:
         run: python -m unittest discover -s . -p test_qasensei.py -v
       - name: Build MIT source and wheel distributions
         run: |
-          python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel
+          python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel "jsonschema>=4.18,<5"
           python -m build --no-isolation --sdist --wheel
-      - name: Installed CLI smoke check
+      - name: Installed CLI contracts and product qualification
         run: |
           python -m pip install --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
           qa-sensei capabilities --json
+          QA_SENSEI_CLI="$(command -v qa-sensei)" python -m unittest discover -s "$GITHUB_WORKSPACE" -p test_qasensei.py -v
+          python -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p 'test_*.py' -v

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:1.0:artifact-ref",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "media_type": {
+      "const": "application/json"
+    },
+    "producer": {
+      "const": "qasensei"
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "path",
+    "sha256",
+    "bytes",
+    "media_type",
+    "producer",
+    "created_at"
+  ],
+  "additionalProperties": false
+}

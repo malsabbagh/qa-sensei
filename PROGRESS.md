@@ -1,6 +1,33 @@
 # Progress
 
-Snapshot: November 9, 2026. This is an alpha source bootstrap.
+Snapshot: November 29, 2026. This is an alpha source component.
+
+## Portable QA qualification
+
+The `0.1.0a2` source and wheel include 16 independently usable Draft 2020-12
+schemas. The installed CLI consumes the earlier native `sensei.qa/1.0` export
+and all ten shared candidate fields. `verify-export` checks a copied bundle
+against the expected candidate, plan digest and export digest and returns the original bytes in a fresh
+process after the producer checkout is gone.
+
+The [invoice fixture](fixtures/manager-m1/v1/README.md) was collected from the
+installed upstream `83d1d978` wheel. The independent criterion expected 725
+cents, observed 325 at baseline `8d4630c5` and 725 at candidate `ef283b65`.
+Each run appended one invoice. The installed qualification also interrupts a
+new run after its first append, refuses redispatch into the unfinished bundle,
+interrupts delivery of a completed report and retrieves the same verdict twice.
+
+| Environment | Evidence |
+| --- | --- |
+| macOS 26.5.1 arm64, CPython 3.11.15 | Installed console script, 26 bootstrap controls and 9 contract, handoff and invoice tests |
+| macOS 26.5.1 arm64, CPython 3.14.6 | Same installed suites, source/wheel build and archive inspection |
+| Hosted Ubuntu, Python 3.11 and 3.14 | Prior alpha passed at the linked November 9 run below. The workflow now includes contract, handoff and product tests. A run on this change is a separate qualification |
+
+The package declares Python 3.11 or newer. Qualification above covers the listed
+OS and interpreter combinations. The current scope covers trusted POSIX Python checks. Manager import/reconciliation and the
+joint TaskAlong and ReviewSensei candidate pilot require the other components'
+own receipts. The [native handoff contract](docs/native-evidence.md) lists the
+complete invocation, exit codes, supported execution profile and retention limits.
 
 ## Implemented
 
@@ -14,7 +41,7 @@ Snapshot: November 9, 2026. This is an alpha source bootstrap.
 
 ## Validation
 
-Local macOS / Python 3.14.6: 26 deterministic controls passed (final run; includes canonical CLI help).
+For the initial November 9 alpha, local macOS / Python 3.14.6 passed 26 deterministic controls, including canonical CLI help.
 The local source distribution and wheel build passed. A fresh installed wheel
 passed CLI smoke checks. The tracked source, fresh Git history and both archive
 formats passed credential-pattern, private-path/link and entropy screening; wheel

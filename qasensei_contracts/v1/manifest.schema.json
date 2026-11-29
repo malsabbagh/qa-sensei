@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:1.0:manifest",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "qa_bundle_manifest"
+    },
+    "plan_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "receipt_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/file"
+      },
+      "minItems": 2,
+      "maxItems": 66
+    }
+  },
+  "required": [
+    "version",
+    "kind",
+    "plan_sha256",
+    "receipt_sha256",
+    "artifacts"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "file": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}(?:/|(?![\\s\\S])))[^/]+(?:/(?!\\.{1,2}(?:/|(?![\\s\\S])))[^/]+)*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "size"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

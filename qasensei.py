@@ -3,8 +3,9 @@
 import importlib.metadata
 import argparse, hashlib, json, math, os, platform, re, selectors, shutil, signal, stat, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
+from qasensei_contracts import OUTCOMES, PUBLIC, standalone, validate
 CAP = 1048576
-STATUSES = ('passed', 'failed', 'blocked', 'skipped', 'flaky', 'not_run')
+STATUSES = OUTCOMES
 S40 = re.compile('^[0-9a-f]{40}$')
 S64 = re.compile('^[0-9a-f]{64}$')
 
@@ -18,7 +19,7 @@ def canon(o):
     return (json.dumps(o, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
 
 def emit(o):
-    sys.stdout.buffer.write(canon(o))
+    write_all(sys.stdout.fileno(), canon(o))
 
 def sha_b(b):
     return hashlib.sha256(b).hexdigest()
@@ -31,20 +32,19 @@ def no_dup(pairs):
         d[k] = v
     return d
 
+def finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('nonfinite JSON')
+    return number
+
 def loads(b):
     try:
         if isinstance(b, bytes):
             b = b.decode('utf-8')
-        return json.loads(b, object_pairs_hook=no_dup, parse_constant=lambda x: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
+        return json.loads(b, object_pairs_hook=no_dup, parse_float=finite_float, parse_constant=finite_float)
     except Exception as e:
         raise E('invalid JSON: ' + str(e))
-
-def closed(o, keys, what):
-    if not isinstance(o, dict) or set(o) != set(keys):
-        raise E('invalid ' + what)
-
-def is_int(x):
-    return type(x) is int
 
 def fsync_dir(d):
     try:
@@ -119,14 +119,14 @@ def fp(path):
             n += len(c)
     return (h.hexdigest(), n)
 
-def read_file(path):
+def read_file(path, limit=CAP):
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise E('not a regular file: ' + str(path))
     with open(path, 'rb') as f:
-        data = f.read(CAP + 1)
-    if len(data) > CAP:
-        raise E('input exceeds 1 MiB')
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise E('input exceeds byte limit')
     return data
 
 def git(repo, args):
@@ -193,38 +193,13 @@ def candidate(repo_given, commit):
     return {'repository': repo, 'commit': head, 'tree': tree, 'manifest': man, 'manifest_sha256': sha_b(canon(man))}
 
 def v_spec(s):
-    closed(s, {'version', 'workflow_id', 'repository', 'candidate_commit', 'checks'}, 'spec')
-    if not is_int(s['version']) or s['version'] != 1:
-        raise E('unsupported spec version')
-    if not isinstance(s['workflow_id'], str) or not s['workflow_id']:
-        raise E('invalid workflow_id')
-    if not isinstance(s['repository'], str) or not os.path.isabs(s['repository']):
-        raise E('repository must be absolute')
-    if not isinstance(s['candidate_commit'], str) or not S40.match(s['candidate_commit']):
-        raise E('invalid candidate_commit')
-    if not isinstance(s['checks'], list) or not 1 <= len(s['checks']) <= 32:
-        raise E('invalid checks')
-    ids = set()
-    for c in s['checks']:
-        closed(c, {'id', 'required', 'argv', 'expected', 'fixtures', 'timeout_seconds'}, 'check')
-        if not isinstance(c['id'], str) or not c['id'] or c['id'] in ids:
-            raise E('invalid or duplicate check id')
-        ids.add(c['id'])
-        if type(c['required']) is not bool:
-            raise E('invalid required')
-        if not isinstance(c['argv'], list) or not c['argv'] or any((not isinstance(x, str) for x in c['argv'])) or (not os.path.isabs(c['argv'][0])):
-            raise E('invalid argv')
-        if not isinstance(c['expected'], dict) or len(canon(c['expected'])) > 16384:
-            raise E('expected must be an object')
-        if not isinstance(c['fixtures'], list):
-            raise E('invalid fixtures')
-        for fx in c['fixtures']:
-            parts = fx.split('/') if isinstance(fx, str) else []
-            if not isinstance(fx, str) or not fx or os.path.isabs(fx) or any((p in ('', '..') for p in parts)):
-                raise E('invalid fixture path')
-        t = c['timeout_seconds']
-        if type(t) not in (int, float) or not math.isfinite(t) or (not 1 <= t <= 60):
-            raise E('invalid timeout_seconds')
+    validate('spec', s)
+    ids = {check['id'] for check in s['checks']}
+    if len(ids) != len(s['checks']):
+        raise E('duplicate check id')
+    for check in s['checks']:
+        if len(canon(check['expected'])) > 16384:
+            raise E('expected exceeds 16 KiB')
     return s
 
 def check_fps(spec):
@@ -277,38 +252,21 @@ def build_plan(spec):
     return {'version': 1, 'kind': 'qa_plan', 'created_at': now(), 'spec': spec, 'candidate': cand, 'checks': fps, 'environment': environment()}
 
 def v_plan(p):
-    closed(p, {'version', 'kind', 'created_at', 'spec', 'candidate', 'checks', 'environment'}, 'plan')
-    if not is_int(p['version']) or p['version'] != 1 or p['kind'] != 'qa_plan' or (not isinstance(p['created_at'], str)):
-        raise E('invalid plan')
-    closed(p['environment'], {'python','platform','executable','executable_sha256','git','git_sha256','dependencies'}, 'environment')
-    v_spec(p['spec'])
-    cand = p['candidate']
-    closed(cand, {'repository', 'commit', 'tree', 'manifest', 'manifest_sha256'}, 'candidate')
-    if not os.path.isabs(cand.get('repository', '')) or cand['commit'] != p['spec']['candidate_commit'] or (not S40.match(cand.get('tree', ''))) or (not S64.match(cand.get('manifest_sha256', ''))):
-        raise E('invalid candidate')
-    if not isinstance(cand['manifest'], list):
-        raise E('invalid manifest')
-    seen = set()
-    for m in cand['manifest']:
-        closed(m, {'path', 'sha256', 'size'}, 'manifest entry')
-        if not isinstance(m['path'], str) or m['path'] in seen or (not S64.match(m.get('sha256', ''))) or (not is_int(m['size'])) or (m['size'] < 0):
-            raise E('invalid manifest entry')
-        seen.add(m['path'])
-    if [m['path'] for m in cand['manifest']] != sorted(seen) or sha_b(canon(cand['manifest'])) != cand['manifest_sha256']:
-        raise E('invalid manifest digest')
-    if not isinstance(p['checks'], list) or len(p['checks']) != len(p['spec']['checks']):
+    validate('plan', p)
+    spec = v_spec(p['spec'])
+    source = p['candidate']
+    if source['commit'] != spec['candidate_commit']:
+        raise E('candidate commit mismatch')
+    paths = [entry['path'] for entry in source['manifest']]
+    if paths != sorted(set(paths)) or sha_b(canon(source['manifest'])) != source['manifest_sha256']:
+        raise E('invalid manifest digest or order')
+    if len(p['checks']) != len(spec['checks']):
         raise E('invalid plan checks')
-    for pc, sc in zip(p['checks'], p['spec']['checks']):
-        closed(pc, {'id', 'executable', 'fixtures'}, 'plan check')
-        closed(pc['executable'], {'path', 'resolved_path', 'sha256', 'size'}, 'executable')
-        if pc['id'] != sc['id'] or pc['executable']['path'] != sc['argv'][0] or (not S64.match(pc['executable'].get('sha256', ''))) or (not is_int(pc['executable']['size'])):
+    for frozen, check in zip(p['checks'], spec['checks']):
+        if frozen['id'] != check['id'] or frozen['executable']['path'] != check['argv'][0]:
             raise E('invalid plan check')
-        if not isinstance(pc['fixtures'], list) or len(pc['fixtures']) != len(sc['fixtures']):
+        if [entry['path'] for entry in frozen['fixtures']] != check['fixtures']:
             raise E('invalid plan fixtures')
-        for pf, sf in zip(pc['fixtures'], sc['fixtures']):
-            closed(pf, {'path', 'sha256', 'size'}, 'plan fixture')
-            if pf['path'] != sf or not S64.match(pf.get('sha256', '')) or (not is_int(pf['size'])):
-                raise E('invalid plan fixture')
     return p
 
 def sanitize(b):
@@ -319,17 +277,7 @@ def sanitize(b):
 
 def parse_proto(b):
     try:
-        t = b.decode('utf-8').strip()
-        if not t:
-            return None
-        dec = json.JSONDecoder(object_pairs_hook=no_dup, parse_constant=lambda x: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
-        o, i = dec.raw_decode(t)
-        if t[i:].strip():
-            return None
-        if not isinstance(o, dict) or set(o) != {'version', 'status', 'observed', 'effects'}:
-            return None
-        if not is_int(o['version']) or o['version'] != 1 or o['status'] not in STATUSES or (not isinstance(o['observed'], dict)) or (not isinstance(o['effects'], list)):
-            return None
+        o = validate('observation', loads(b.decode('utf-8').strip()))
         if len(canon([o['observed'], o['effects']])) > 16384:
             return None
         return o
@@ -473,7 +421,7 @@ def derive(checks, unchanged):
         return 'incomplete'
     return 'passed'
 
-def art_entry(bundle, rel):
+def art_entry(bundle, rel, limit=None):
     if not safe_rel(rel):
         raise E('unsafe artifact location')
     root = os.path.realpath(bundle)
@@ -484,6 +432,8 @@ def art_entry(bundle, rel):
             raise E('symlink artifact location')
     if os.path.commonpath([root, os.path.realpath(current)]) != root:
         raise E('artifact escapes bundle')
+    if limit is not None and os.lstat(current).st_size > limit:
+        raise E('artifact exceeds retained byte limit')
     d, s = fp(current)
     return {'path': rel, 'size': s, 'sha256': d}
 
@@ -491,7 +441,10 @@ def finalize(bundle, plan, plan_sha, checks, unchanged, started, err):
     paths = sorted({'plan.json'} | {c[k]['path'] for c in checks for k in ('stdout', 'stderr')})
     runner, _ = fp(os.path.realpath(__file__))
     receipt = {'version': 1, 'kind': 'qa_report', 'producer': 'qasensei', 'workflow_id': plan['spec']['workflow_id'], 'started_at': started, 'ended_at': now(), 'candidate': plan['candidate'], 'candidate_unchanged': bool(unchanged), 'plan_sha256': plan_sha, 'runner_sha256': runner, 'environment': plan['environment'], 'checks': checks, 'artifact_manifest': [art_entry(bundle, p) for p in paths], 'counts': counts_of(checks), 'verdict': derive(checks, unchanged), 'error': err}
-    write_atomic(os.path.join(bundle, 'receipt.json'), canon(receipt))
+    receipt_bytes = canon(validate('receipt', receipt))
+    if len(receipt_bytes) > CAP:
+        raise E('receipt exceeds retained byte limit; bundle unfinished')
+    write_atomic(os.path.join(bundle, 'receipt.json'), receipt_bytes)
     re_entry = art_entry(bundle, 'receipt.json')
     man = {'version': 1, 'kind': 'qa_bundle_manifest', 'plan_sha256': plan_sha, 'receipt_sha256': re_entry['sha256'], 'artifacts': sorted(receipt['artifact_manifest'] + [re_entry], key=lambda x: x['path'])}
     write_atomic(os.path.join(bundle, 'manifest.json'), canon(man))
@@ -511,7 +464,7 @@ def code_of(v):
 
 def cmd_plan(a):
     spec = loads(read_file(a.spec))
-    plan = build_plan(spec)
+    plan = validate('plan', build_plan(spec))
     data = canon(plan)
     if len(data) > CAP // 4:
         raise E('plan exceeds 256 KiB')
@@ -523,9 +476,9 @@ def cmd_plan(a):
     return 0
 
 def cmd_run(a):
-    if not S64.match(a.plan_sha256 or ''):
+    if not S64.fullmatch(a.plan_sha256 or ''):
         raise E('invalid plan_sha256')
-    plan_bytes = read_file(a.plan)
+    plan_bytes = read_file(a.plan, CAP // 4)
     if sha_b(plan_bytes) != a.plan_sha256:
         raise E('plan_sha256 mismatch')
     plan = v_plan(loads(plan_bytes))
@@ -552,7 +505,7 @@ def cmd_run(a):
             fps2 = check_fps(spec)
             if cand2 != plan['candidate'] or fps2 != plan['checks'] or environment() != plan['environment']:
                 raise E('stale candidate or checker identity')
-        except E as e:
+        except (E, OSError) as e:
             err = str(e)
             unchanged = False
             checks = [placeholder(bundle, c, repo, 'precheck_blocked') for c in spec['checks']]
@@ -564,13 +517,10 @@ def cmd_run(a):
             except Exception as e:
                 unchanged = False
                 err = 'candidate changed after checks: ' + str(e)
-    except BaseException as e:
-        err = 'interrupted: ' + str(e)
-        unchanged = False
-        done = {c['id'] for c in checks}
-        for c in spec['checks']:
-            if c['id'] not in done:
-                checks.append(placeholder(bundle, c, repo, 'interrupted'))
+    except KeyboardInterrupt as exc:
+        # A check may have acted before its observation was retained.
+        # Leave the exclusive claim in place for read-only reconciliation.
+        raise E('execution interrupted; bundle unfinished') from exc
     receipt = finalize(bundle, plan, a.plan_sha256, checks, unchanged, started, err)
     emit(summary(receipt, bundle))
     if err and not any(c['exit_code'] is not None for c in checks):
@@ -582,34 +532,44 @@ def safe_rel(p):
 
 def verify_bundle(bundle):
     bundle = os.path.realpath(bundle)
-    if not os.path.isdir(bundle) or os.path.lexists(os.path.join(bundle, 'IN_PROGRESS')) or (not os.path.exists(os.path.join(bundle, 'COMPLETE'))):
+    if not os.path.isdir(bundle) or not os.path.exists(os.path.join(bundle, 'COMPLETE')):
         raise E('unfinished bundle')
     for name in ('plan.json', 'receipt.json', 'manifest.json'):
         if not os.path.isfile(os.path.join(bundle, name)):
             raise E('unfinished bundle')
-    man = loads(read_file(os.path.join(bundle, 'manifest.json')))
-    closed(man, {'version', 'kind', 'plan_sha256', 'receipt_sha256', 'artifacts'}, 'bundle manifest')
-    if man['version'] != 1 or man['kind'] != 'qa_bundle_manifest' or (not isinstance(man['artifacts'], list)):
-        raise E('invalid bundle manifest')
+    marker = validate('complete-marker', loads(read_file(os.path.join(bundle, 'COMPLETE'))))
+    man = validate('manifest', loads(read_file(os.path.join(bundle, 'manifest.json'))))
+    if marker['plan_sha256'] != man['plan_sha256']:
+        raise E('completion marker plan mismatch')
     arts = {}
     for e in man['artifacts']:
-        closed(e, {'path', 'size', 'sha256'}, 'artifact')
-        if not safe_rel(e['path']) or e['path'] in arts or (not is_int(e['size'])) or (not S64.match(e.get('sha256', ''))):
-            raise E('invalid artifact')
-        actual = art_entry(bundle, e['path'])
+        if e['path'] in arts or e['size'] > CAP:
+            raise E('invalid or oversized artifact')
+        actual = art_entry(bundle, e['path'], limit=CAP)
         if actual != e:
             raise E('artifact hash mismatch: ' + e['path'])
         arts[e['path']] = e
-    plan_bytes = read_file(os.path.join(bundle, 'plan.json'))
+    plan_bytes = read_file(os.path.join(bundle, 'plan.json'), CAP // 4)
     plan_sha = sha_b(plan_bytes)
     plan = v_plan(loads(plan_bytes))
     receipt_bytes = read_file(os.path.join(bundle, 'receipt.json'))
-    receipt = loads(receipt_bytes)
+    receipt = validate('receipt', loads(receipt_bytes))
     if plan_sha != man['plan_sha256'] or sha_b(receipt_bytes) != man['receipt_sha256']:
         raise E('plan or receipt digest mismatch')
-    closed(receipt, {'version', 'kind', 'producer', 'workflow_id', 'started_at', 'ended_at', 'candidate', 'candidate_unchanged', 'plan_sha256', 'runner_sha256', 'environment', 'checks', 'artifact_manifest', 'counts', 'verdict', 'error'}, 'receipt')
-    if receipt['version'] != 1 or receipt['kind'] != 'qa_report' or receipt['producer'] != 'qasensei' or (receipt['workflow_id'] != plan['spec']['workflow_id']) or (receipt['candidate'] != plan['candidate']) or (receipt['plan_sha256'] != plan_sha) or (not S64.match(receipt.get('runner_sha256', ''))) or (type(receipt['candidate_unchanged']) is not bool) or (receipt['verdict'] not in ('passed', 'failed', 'incomplete')):
-        raise E('invalid receipt')
+    if (receipt['workflow_id'] != plan['spec']['workflow_id'] or receipt['candidate'] != plan['candidate']
+            or receipt['plan_sha256'] != plan_sha):
+        raise E('invalid receipt identity')
+    # COMPLETE is written after the receipt and manifest. A crash before
+    # cleanup can leave the matching running marker beside it.
+    progress_path = os.path.join(bundle, 'IN_PROGRESS')
+    try:
+        progress_bytes = read_file(progress_path)
+    except FileNotFoundError:
+        pass  # Cleanup may finish while a reporter is opening the committed bundle.
+    else:
+        running = validate('running-marker', loads(progress_bytes))
+        if running['plan_sha256'] != plan_sha or running['started_at'] != receipt['started_at']:
+            raise E('conflicting run markers')
     if receipt['environment'] != plan['environment']:
         raise E('environment identity mismatch')
     expect_arts = sorted((v for k, v in arts.items() if k != 'receipt.json'), key=lambda x: x['path'])
@@ -621,16 +581,21 @@ def verify_bundle(bundle):
         raise E('check count mismatch')
     ev_paths = set()
     for rc, sc in zip(checks, specs):
-        closed(rc, {'check_spec_sha256', 'id', 'required', 'argv', 'cwd', 'started_at', 'ended_at', 'elapsed_seconds', 'exit_code', 'timeout', 'output_capped', 'expected', 'observed', 'effects', 'reported_status', 'status', 'reason', 'stdout', 'stderr'}, 'check receipt')
-        if rc['check_spec_sha256'] != sha_b(canon(sc)) or rc['id'] != sc['id'] or rc['required'] != sc['required'] or rc['argv'] != sc['argv'] or (rc['expected'] != sc['expected']) or (rc['cwd'] != plan['candidate']['repository']) or (rc['status'] not in STATUSES):
+        if (rc['check_spec_sha256'] != sha_b(canon(sc)) or rc['id'] != sc['id']
+                or rc['required'] != sc['required'] or rc['argv'] != sc['argv']
+                or canon(rc['expected']) != canon(sc['expected']) or rc['cwd'] != plan['candidate']['repository']):
             raise E('check receipt mismatch')
-        for k in ('stdout', 'stderr'):
-            closed(rc[k], {'path', 'size', 'sha256'}, 'evidence')
-            ev_paths.add(rc[k]['path'])
-            if arts.get(rc[k]['path']) != rc[k]:
+        if rc['stdout']['size'] + rc['stderr']['size'] > CAP:
+            raise E('check output exceeds byte limit')
+        for stream in ('stdout', 'stderr'):
+            entry = rc[stream]
+            path = 'evidence/' + entry['sha256'] + '.' + stream + '.log'
+            if entry['path'] != path or arts.get(path) != entry:
                 raise E('evidence manifest mismatch')
-        if rc['exit_code'] is None and rc['status'] not in ('not_run', 'blocked'):
-            raise E('unexecuted check cannot pass')
+            ev_paths.add(path)
+        if rc['exit_code'] is None:
+            if rc['status'] not in ('not_run', 'blocked') or rc['observed'] or rc['effects'] or rc['reported_status'] is not None:
+                raise E('unexecuted check has an observation')
         if rc['exit_code'] is not None:
             data = read_file(os.path.join(bundle, rc['stdout']['path']))
             proto = parse_proto(data)
@@ -644,6 +609,9 @@ def verify_bundle(bundle):
                 derived = 'passed' if canon(proto['observed']) == canon(rc['expected']) else 'failed'
             else:
                 derived = proto['status']
+            if (proto is None or rc['reason'] == 'stdout_redacted') and (
+                    rc['observed'] or rc['effects'] or rc['reported_status'] is not None):
+                raise E('missing stdout observation')
             if derived != rc['status']:
                 raise E('check status mismatch')
             if proto is not None and rc['reason'] != 'stdout_redacted' and (canon(proto['observed']) != canon(rc['observed']) or canon(proto['effects']) != canon(rc['effects']) or proto['status'] != rc['reported_status']):
@@ -665,24 +633,27 @@ def normalized_sha(value):
     # Shared contracts hash compact finite sorted UTF-8 JSON without trailing LF.
     return sha_b(canon(value)[:-1])
 
-def common_candidate(plan, base_commit):
-    if not S40.fullmatch(base_commit):
-        raise E('invalid base commit')
-    candidate_now = candidate(plan['candidate']['repository'], plan['candidate']['commit'])
-    if candidate_now != plan['candidate']:
-        raise E('candidate changed')
-    repo = candidate_now['repository']
-    diff = git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--binary', base_commit, candidate_now['commit'], '--'])
+def shared_identity(plan, base_commit, diff_sha256):
+    source = plan['candidate']
     fixtures = {f['path']: f['sha256'] for check in plan['checks'] for f in check['fixtures']}
-    return {'schema': 'sensei.candidate/1.0', 'repository': repo,
-            'base_commit': base_commit, 'commit': candidate_now['commit'],
-            'tree': candidate_now['tree'], 'diff_sha256': sha_b(diff),
+    return {'schema': 'sensei.candidate/1.0', 'repository': source['repository'],
+            'base_commit': base_commit, 'commit': source['commit'],
+            'tree': source['tree'], 'diff_sha256': diff_sha256,
             'dirty': False, 'untracked_sha256': normalized_sha([]),
             'fixture_sha256': normalized_sha(fixtures),
             'environment_sha256': normalized_sha(plan['environment'])}
 
+def common_candidate(plan, base_commit):
+    if not S40.fullmatch(base_commit):
+        raise E('invalid base commit')
+    source = plan['candidate']
+    if candidate(source['repository'], source['commit']) != source:
+        raise E('candidate changed')
+    diff = git(source['repository'], ['diff', '--no-ext-diff', '--no-textconv', '--binary', base_commit, source['commit'], '--'])
+    return shared_identity(plan, base_commit, sha_b(diff))
+
 def cmd_candidate(a):
-    plan = v_plan(loads(read_file(a.plan)))
+    plan = v_plan(loads(read_file(a.plan, CAP // 4)))
     value = common_candidate(plan, a.base_commit)
     write_exclusive(a.out, canon(value))
     emit({'schema': 'sensei.candidate/1.0', 'candidate': value,
@@ -700,29 +671,59 @@ def cmd_report(a):
     emit(value)
     return code_of(receipt['verdict']) if a.cmd == 'gate' else 0
 
-def cmd_export(a):
-    receipt, plan, plan_sha = verify_bundle(a.bundle)
-    shared = loads(read_file(a.candidate))
-    if not isinstance(shared, dict) or shared != common_candidate(plan, shared.get('base_commit', '')):
-        raise E('shared candidate does not match the QA source/fixture/environment')
-    native = artifact_ref(a.bundle, 'receipt.json', receipt)
-    manifest = artifact_ref(a.bundle, 'manifest.json', receipt)
+def native_export(bundle, receipt, shared, task_id, suite):
+    native = artifact_ref(bundle, 'receipt.json', receipt)
+    manifest = artifact_ref(bundle, 'manifest.json', receipt)
     checks = [{'id': c['id'], 'execution': 'completed' if c['exit_code'] is not None else 'not_run',
                'outcome': c['status'], 'expected': c['expected'], 'observed': c['observed'],
                'check_spec_sha256': c['check_spec_sha256'], 'evidence_refs': [native['sha256']],
                'effects': c['effects']} for c in receipt['checks']]
-    emit({'schema': 'sensei.qa/1.0', 'task_id': a.task_id, 'suite': a.suite,
+    return {'schema': 'sensei.qa/1.0', 'task_id': task_id, 'suite': suite,
           'workflow_id': receipt['workflow_id'], 'candidate_commit': shared['commit'],
           'candidate': shared, 'environment_ref': normalized_sha(receipt['environment']),
           'checks': checks, 'coverage': {'required': sum(c['required'] for c in receipt['checks']),
           'executed': sum(c['exit_code'] is not None for c in receipt['checks']),
           'not_run': sum(c['exit_code'] is None for c in receipt['checks'])},
           'verdict': receipt['verdict'], 'execution_status': 'completed',
-          'plan_sha256': plan_sha, 'native_receipt': native, 'manifest': manifest})
+          'plan_sha256': receipt['plan_sha256'], 'native_receipt': native, 'manifest': manifest}
+
+def cmd_export(a):
+    receipt, plan, _ = verify_bundle(a.bundle)
+    shared = validate('candidate', loads(read_file(a.candidate)))
+    if shared != common_candidate(plan, shared['base_commit']):
+        raise E('shared candidate does not match the QA source/fixture/environment')
+    data = canon(native_export(a.bundle, receipt, shared, a.task_id, a.suite))
+    if len(data) > CAP:
+        raise E('export exceeds retained byte limit')
+    write_all(sys.stdout.fileno(), data)
+    return 0
+
+def cmd_verify_export(a):
+    raw = read_file(a.export)
+    if sha_b(raw) != a.export_sha256:
+        raise E('retained export digest mismatch')
+    exported = validate('export', loads(raw))
+    shared = validate('candidate', loads(read_file(a.candidate)))
+    receipt, plan, plan_sha = verify_bundle(a.bundle)
+    if plan_sha != a.plan_sha256:
+        raise E('stale or unexpected reviewed plan')
+    # The original export checked Git's binary diff. Offline, the caller pins
+    # its base/diff in the expected candidate; the remaining fields are derivable.
+    if shared != shared_identity(plan, shared['base_commit'], shared['diff_sha256']):
+        raise E('shared candidate does not match the retained plan')
+    expected = native_export(a.bundle, receipt, shared, a.task_id, a.suite)
+    # Only open the fixed names in the supplied bundle. Historical paths
+    # describe the producing host; they are never followed or rewritten.
+    origin = os.path.dirname(exported['native_receipt']['path'])
+    for key, filename in (('native_receipt', 'receipt.json'), ('manifest', 'manifest.json')):
+        expected[key]['path'] = os.path.join(origin, filename)
+    if canon(exported) != canon(expected):
+        raise E('export differs from the expected candidate, task, suite or native evidence')
+    write_all(sys.stdout.fileno(), raw)
     return 0
 
 def cmd_capabilities(a):
-    emit({'schema': 'sensei.qa.capabilities/1.0', 'operations': ['plan','candidate','run','report','gate','export'],
+    emit({'schema': 'sensei.qa.capabilities/1.0', 'operations': ['plan','candidate','run','report','gate','export','verify-export','schema'],
           'runner_profile': 'python-json-check/1', 'schemas': ['sensei.qa/1.0','sensei.candidate/1.0'],
           'canonical_outcomes': list(STATUSES), 'verdicts': ['passed','failed','incomplete'],
           'limits': {'checks':32,'timeout_seconds_per_check':60,'combined_output_bytes_per_check':CAP,
@@ -731,6 +732,10 @@ def cmd_capabilities(a):
           'resume': 'report existing evidence only; incomplete bundles never redispatch',
           'containment': 'trusted local process group; not an OS sandbox',
           'legacy_pass': 'not emitted; this is the first implementation'})
+    return 0
+
+def cmd_schema(a):
+    emit(standalone(a.name))
     return 0
 
 class AP(argparse.ArgumentParser):
@@ -755,16 +760,25 @@ def main(argv=None):
     x.add_argument('--plan', required=True)
     x.add_argument('--base-commit', required=True)
     x.add_argument('--out', required=True)
-    x = sub.add_parser('export')
-    x.add_argument('--bundle', required=True)
-    x.add_argument('--candidate', required=True)
-    x.add_argument('--task-id', required=True)
-    x.add_argument('--suite', required=True)
+    for name in ('export', 'verify-export'):
+        x = sub.add_parser(name)
+        x.add_argument('--bundle', required=True)
+        x.add_argument('--candidate', required=True)
+        x.add_argument('--task-id', required=True)
+        x.add_argument('--suite', required=True)
+        if name == 'verify-export':
+            x.add_argument('--export', required=True)
+            x.add_argument('--export-sha256', required=True)
+            x.add_argument('--plan-sha256', required=True)
     x = sub.add_parser('capabilities')
     x.add_argument('--json', action='store_true')
+    x = sub.add_parser('schema')
+    x.add_argument('name', choices=PUBLIC)
     try:
         a = p.parse_args(argv)
-        return {'plan': cmd_plan, 'run': cmd_run, 'report': cmd_report, 'gate': cmd_report, 'candidate':cmd_candidate, 'export':cmd_export, 'capabilities':cmd_capabilities}[a.cmd](a)
+        return {'plan': cmd_plan, 'run': cmd_run, 'report': cmd_report, 'gate': cmd_report,
+                'candidate': cmd_candidate, 'export': cmd_export, 'verify-export': cmd_verify_export,
+                'capabilities': cmd_capabilities, 'schema': cmd_schema}[a.cmd](a)
     except E as e:
         emit({'version': 1, 'status': 'blocked', 'verdict': 'blocked', 'error': str(e)})
         return 2

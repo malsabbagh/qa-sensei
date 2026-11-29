@@ -33,3 +33,20 @@ dirty flag and untracked, fixture and environment digests. Re-creating a fresh
 run reproduces the two Git revisions and behavior. Run timestamps, measured
 durations, paths, host fingerprints and native receipt digests describe each
 individual run. Use the checked-in bytes for deterministic adapter tests.
+
+The installed verifier can replay the passing case from the QASensei checkout.
+
+```sh
+fixture=fixtures/manager-m1/v1/candidate
+qa-sensei verify-export --bundle "$fixture/bundle" --candidate "$fixture/candidate.json" \
+  --export "$fixture/export.json" \
+  --export-sha256 a5f572467ed185a4102ca7caa0dca651895097df5575819a12fddfe33e3fc603 \
+  --plan-sha256 c035d22aab10b221b23153328a3067514f89b4ab46dc542981450457d85f459e \
+  --task-id qa --suite invoice-total
+```
+
+Exit 0 returns the golden export exactly. For the baseline use the baseline
+directory, its export digest above and plan digest
+`5349c0a51a645f5dc494cec981c46dff3bc0700083d8ba8b78e956130e866541`.
+The baseline export is valid and its gate exits 1 for the observed failed
+criterion. See the [consumer contract](../../../docs/native-evidence.md).

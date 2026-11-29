@@ -52,7 +52,8 @@ class PublicCLIControls(unittest.TestCase):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True)
 
     def cli(self, *args):
-        return subprocess.run([PYTHON, str(CLI), *map(str, args)], capture_output=True, text=True, timeout=15)
+        command = [os.environ['QA_SENSEI_CLI']] if 'QA_SENSEI_CLI' in os.environ else [PYTHON, str(CLI)]
+        return subprocess.run([*command, *map(str, args)], capture_output=True, text=True, timeout=15)
 
     def plan(self, mode='passed', **overrides):
         check = {'id':'C1', 'required':True,
@@ -130,9 +131,24 @@ class PublicCLIControls(unittest.TestCase):
         self.assertNotEqual(receipt['verdict'], 'passed')
 
     def test_missing_observation_is_blocked(self):
-        _, _, receipt = self.run_check('missing')
+        result, bundle, receipt = self.run_check('missing')
+        self.assertEqual(result.returncode, 0)
         self.assertEqual(receipt['checks'][0]['status'], 'blocked')
-        self.assertNotEqual(receipt['verdict'], 'passed')
+        self.assertEqual(receipt['verdict'], 'incomplete')
+        self.assertEqual(self.cli('gate', '--bundle', bundle).returncode, 2)
+        candidate = self.root / 'shared.json'
+        self.assertEqual(self.cli('candidate', '--plan', bundle / 'plan.json', '--base-commit', self.head,
+                                  '--out', candidate).returncode, 0)
+        args = ('--bundle', bundle, '--candidate', candidate, '--task-id', 'qa', '--suite', 'required')
+        export = self.cli('export', *args)
+        self.assertEqual(export.returncode, 0)
+        path = self.root / 'export.json'
+        path.write_bytes(export.stdout.encode('utf-8'))
+        replay = self.cli('verify-export', *args, '--export', path, '--export-sha256',
+                          hashlib.sha256(path.read_bytes()).hexdigest(), '--plan-sha256', receipt['plan_sha256'])
+        self.assertEqual(replay.returncode, 0, replay.stdout)
+        self.assertEqual(replay.stdout, export.stdout)
+        self.assertEqual(json.loads(replay.stdout)['verdict'], 'incomplete')
 
     def test_duplicate_observation_keys_are_blocked(self):
         _, _, receipt = self.run_check('duplicate')
