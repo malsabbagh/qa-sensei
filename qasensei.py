@@ -277,7 +277,7 @@ def sanitize(b):
 
 def parse_proto(b):
     try:
-        o = validate('observation', loads(b.decode('utf-8').strip()))
+        o = validate('observation', loads(b))
         if len(canon([o['observed'], o['effects']])) > 16384:
             return None
         return o
@@ -707,6 +707,14 @@ def cmd_verify_export(a):
     receipt, plan, plan_sha = verify_bundle(a.bundle)
     if plan_sha != a.plan_sha256:
         raise E('stale or unexpected reviewed plan')
+    # A transferred directory contains precisely the producer's metadata and logs.
+    # A matching IN_PROGRESS marker was already checked by verify_bundle.
+    allowed_root = {'COMPLETE', 'IN_PROGRESS', 'evidence', 'manifest.json', 'plan.json', 'receipt.json'}
+    allowed_logs = {os.path.basename(check[key]['path']) for check in receipt['checks'] for key in ('stdout', 'stderr')}
+    for directory, allowed in ((a.bundle, allowed_root), (os.path.join(a.bundle, 'evidence'), allowed_logs)):
+        with os.scandir(directory) as entries:
+            if any(entry.name not in allowed for entry in entries):
+                raise E('unexpected file in transferred bundle')
     # The original export checked Git's binary diff. Offline, the caller pins
     # its base/diff in the expected candidate; the remaining fields are derivable.
     if shared != shared_identity(plan, shared['base_commit'], shared['diff_sha256']):

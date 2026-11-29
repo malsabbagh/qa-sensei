@@ -1,14 +1,18 @@
 """Independent Draft 2020-12 conformance for every shipped contract."""
 import copy
+from importlib.metadata import distribution
 from importlib.resources import files
 import json
 from pathlib import Path
 import shutil
+import sysconfig
 import tempfile
 import unittest
 
 from jsonschema import Draft202012Validator
 
+import qasensei
+import qasensei_contracts
 from qasensei_contracts import Invalid, PUBLIC, standalone, validate
 from test_handoff import GOLDEN
 from qualify_invoice import FIXTURE, completed, digest, freeze, git
@@ -52,6 +56,17 @@ class ContractConformance(unittest.TestCase):
             "capabilities": json.loads(completed("capabilities", "--json")),
         }
 
+    def test_console_and_imports_use_the_installed_wheel(self):
+        dist = distribution("qa-sensei")
+        installed = Path(sysconfig.get_path("purelib")).resolve()
+        for module, member in ((qasensei, "qasensei.py"), (qasensei_contracts, "qasensei_contracts/__init__.py")):
+            path = Path(module.__file__).resolve()
+            self.assertTrue(path.is_relative_to(installed), path)
+            self.assertEqual(path, dist.locate_file(member).resolve())
+        entry, = dist.entry_points.select(group="console_scripts", name="qa-sensei")
+        self.assertIs(entry.load(), qasensei.main)
+        self.assertEqual(self.samples["receipt"]["runner_sha256"], digest(Path(qasensei.__file__)))
+
     def test_offline_public_schemas_match_runtime_and_reject_closed_shape_violations(self):
         self.assertEqual(set(self.samples), set(PUBLIC))
         for name, sample in self.samples.items():
@@ -74,7 +89,9 @@ class ContractConformance(unittest.TestCase):
         cases = [
             ("spec", ("version",), True), ("spec", ("candidate_commit",), "a" * 40 + "\n"),
             ("spec", ("checks", 0, "required"), 1), ("spec", ("checks", 0, "timeout_seconds"), 61),
-            ("spec", ("checks", 0, "fixtures"), ["one/../two"]), ("spec", ("checks", 0, "argv"), ["python"]),
+            ("spec", ("checks", 0, "fixtures"), ["one/../two"]), ("spec", ("checks", 0, "fixtures"), ["/cart.json"]),
+            ("spec", ("checks", 0, "fixtures"), ["one//two"]),
+            ("spec", ("checks", 0, "argv"), ["python", "check_invoice.py"]),
             ("plan", ("environment", "dependencies"), [["no-version"]]),
             ("plan", ("checks", 0, "executable", "size"), -1),
             ("receipt", ("checks", 0, "exit_code"), False), ("receipt", ("counts", "passed"), True),

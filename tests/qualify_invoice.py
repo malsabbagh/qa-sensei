@@ -11,6 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "invoice-v1"
+ARCHIVED = ROOT / "fixtures" / "manager-m1" / "v1"
 CLI = Path(sys.executable).with_name("qa-sensei")
 WORKFLOW = "cart-pilot"
 TASK_SUITE = ("--task-id", "qa", "--suite", "invoice-total")
@@ -39,8 +40,11 @@ def git(repo, *args):
                 "GIT_AUTHOR_NAME": "QA Fixture", "GIT_COMMITTER_NAME": "QA Fixture",
                 "GIT_AUTHOR_EMAIL": "qa@example.invalid", "GIT_COMMITTER_EMAIL": "qa@example.invalid",
                 "GIT_AUTHOR_DATE": "2025-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2025-01-01T00:00:00Z"})
-    return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
-                                   env=env, text=True).strip()
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, *args],
+                            env=env, capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise RuntimeError(f"git {' '.join(args)} exited {result.returncode}: {result.stderr.strip()}")
+    return result.stdout.strip()
 
 
 def freeze(repo, out, interrupt=False):
@@ -61,10 +65,12 @@ def freeze(repo, out, interrupt=False):
     return ("run", "--plan", plan, "--plan-sha256", digest(plan), "--out", out / "bundle")
 
 
-def collect_pair(root):
+def collect_pair(root, *, archived=False):
     """Retain fresh native artifacts at both frozen revisions, using one oracle."""
     repo = root / "product"
     shutil.copytree(FIXTURE / "product", repo)
+    if archived:
+        shutil.copyfile(ARCHIVED / "check_invoice.py", repo / "check_invoice.py")
     git(repo, "init", "--object-format=sha1", "-q")
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "Invoice fixture baseline")
@@ -87,7 +93,12 @@ def collect_pair(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory for the local product and evidence")
-    out = parser.parse_args().out.resolve()
-    out.mkdir()
-    collect_pair(out)
+    parser.add_argument("--archived", action="store_true", help="reproduce the two product commits in the v1 native evidence")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    try:
+        out.mkdir(parents=True)
+    except FileExistsError:
+        parser.error(f"output already exists: {out}. Choose a new path to preserve the retained evidence.")
+    collect_pair(out, archived=args.archived)
     print(out)

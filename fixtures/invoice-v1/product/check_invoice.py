@@ -5,17 +5,36 @@ import subprocess
 import sys
 
 
-ledger = Path(".invoices.jsonl")
-before = ledger.read_bytes() if ledger.exists() else b""
-run = subprocess.run([sys.executable, "invoice.py", "cart.json"],
-                     capture_output=True, text=True, check=True)
-after = ledger.read_bytes()
-added = after.removeprefix(before).splitlines()
-observed = {
-    "printed_total_cents": json.loads(run.stdout)["total_cents"],
-    "stored_total_cents": json.loads(added[-1])["total_cents"],
-    "preserved_previous_invoices": after.startswith(before),
-    "invoices_added": len(added),
-}
-print(json.dumps({"version": 1, "status": "passed", "observed": observed,
-                  "effects": [{"kind": "invoice_append", "count": len(added)}]}))
+def total(record):
+    value = json.loads(record)
+    if not isinstance(value, dict) or type(value.get("total_cents")) is not int:
+        raise ValueError("invoice requires integer total_cents")
+    return value["total_cents"]
+
+
+def observe():
+    ledger = Path(".invoices.jsonl")
+    before = ledger.read_bytes() if ledger.exists() else b""
+    result = subprocess.run([sys.executable, "invoice.py", "cart.json"], stdout=subprocess.PIPE)
+    if result.returncode:
+        raise ValueError(f"invoice command exited {result.returncode}")
+    after = ledger.read_bytes()
+    if not after.startswith(before):
+        raise ValueError("invoice ledger prefix changed")
+    added = after[len(before):].splitlines()
+    if not added:
+        raise ValueError("invoice command appended no record")
+    stored = [total(record) for record in added]
+    return {"printed_total_cents": total(result.stdout), "stored_total_cents": stored[-1],
+            "preserved_previous_invoices": True, "invoices_added": len(added)}
+
+
+if __name__ == "__main__":
+    try:
+        observed = observe()
+    except (ValueError, OSError) as error:
+        print(json.dumps({"version": 1, "status": "blocked",
+                          "observed": {"diagnostic": str(error)}, "effects": []}))
+    else:
+        print(json.dumps({"version": 1, "status": "passed", "observed": observed,
+                          "effects": [{"kind": "invoice_append", "count": observed["invoices_added"]}]}))

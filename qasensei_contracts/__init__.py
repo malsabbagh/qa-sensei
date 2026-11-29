@@ -206,12 +206,14 @@ def _validate(schema, value, path):
         prefix = schema.get("prefixItems", [])
         for i, item in enumerate(value):
             _validate(prefix[i] if i < len(prefix) else schema.get("items", {}), item, f"{path}[{i}]")
-    if "properties" in schema:
-        properties = schema["properties"]
-        if value.keys() != properties.keys():
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        missing = set(schema.get("required", ())) - value.keys()
+        if missing or (schema.get("additionalProperties") is False and value.keys() - properties.keys()):
             raise Invalid(f"{path} has missing or unexpected properties")
         for field, child in properties.items():
-            _validate(child, value[field], f"{path}.{field}")
+            if field in value:
+                _validate(child, value[field], f"{path}.{field}")
 
 
 if __name__ == "__main__":

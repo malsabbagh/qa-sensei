@@ -4,7 +4,7 @@ include DESIGN.md g34-acceptance.json test_qasensei.py
 recursive-include qasensei_contracts/v1 *.schema.json
 include fixtures/invoice-v1/quantity.patch fixtures/invoice-v1/product/.gitignore
 include fixtures/invoice-v1/product/cart.json fixtures/invoice-v1/product/*.py
-include fixtures/manager-m1/v1/README.md
+include fixtures/manager-m1/v1/README.md fixtures/manager-m1/v1/check_invoice.py
 recursive-include fixtures/manager-m1/v1/baseline candidate.json export.json COMPLETE manifest.json receipt.json plan.json *.stdout.log *.stderr.log
 recursive-include fixtures/manager-m1/v1/candidate candidate.json export.json COMPLETE manifest.json receipt.json plan.json *.stdout.log *.stderr.log
 recursive-include tests *.py

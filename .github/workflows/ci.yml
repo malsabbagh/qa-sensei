@@ -25,6 +25,7 @@ jobs:
         run: |
           python -m pip install --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
+          unset PYTHONPATH
           qa-sensei capabilities --json
-          QA_SENSEI_CLI="$(command -v qa-sensei)" python -m unittest discover -s "$GITHUB_WORKSPACE" -p test_qasensei.py -v
-          python -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p 'test_*.py' -v
+          QA_SENSEI_CLI="$(command -v qa-sensei)" python -I "$GITHUB_WORKSPACE/test_qasensei.py" -v
+          python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p 'test_*.py' -v

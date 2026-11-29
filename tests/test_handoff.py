@@ -37,12 +37,16 @@ class NativeHandoff(unittest.TestCase):
             self.assertIn(reason, record["error"])
 
     def test_versioned_goldens_preserve_exact_bytes(self):
+        readme = (GOLDEN / "README.md").read_text(encoding="utf-8")
         for name, (plan_sha, export_sha) in PINS.items():
             with self.subTest(name=name):
                 out = self.root / name
                 shutil.copytree(GOLDEN / name, out)
                 raw = (out / "export.json").read_bytes()
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), export_sha)
+                self.assertEqual(digest(out / "bundle" / "plan.json"), plan_sha)
+                for pin in (export_sha, plan_sha):
+                    self.assertIn(f"`{pin}`", readme)
                 for _ in range(2):
                     result = verify(out, plan_sha, export_sha)
                     self.assertEqual(result.returncode, 0, result.stdout)
@@ -52,6 +56,8 @@ class NativeHandoff(unittest.TestCase):
                     path = out / "bundle" / file
                     self.assertEqual(digest(path), record[key]["sha256"])
                     self.assertEqual(path.stat().st_size, record[key]["bytes"])
+                    if name == "candidate":
+                        self.assertIn(f"`{digest(path)}`", readme)
                 # Preserve even a differently formatted pinned copy, including its final CRLF.
                 alternate = (json.dumps(record, indent=2) + "\r\n").encode("utf-8")
                 (out / "export.json").write_bytes(alternate)
@@ -100,6 +106,7 @@ class NativeHandoff(unittest.TestCase):
     def test_missing_required_and_changed_artifacts(self):
         plan_sha, export_sha = PINS["candidate"]
         for mode in ("missing-log", "changed-log", "missing-receipt", "marker", "export-bytes",
+                     "extra-file", "extra-log", "stale-marker", "receipt-plan",
                      "missing-check", "different-ref", "coverage", "outcome"):
             with self.subTest(mode=mode):
                 out = self.root / mode
@@ -117,6 +124,18 @@ class NativeHandoff(unittest.TestCase):
                     (out / "bundle" / "receipt.json").unlink()
                 elif mode == "marker":
                     (out / "bundle" / "COMPLETE").write_text("{}", encoding="utf-8")
+                elif mode in ("extra-file", "extra-log"):
+                    directory = out / "bundle" if mode == "extra-file" else out / "bundle" / "evidence"
+                    (directory / "notes.txt").write_text("unlisted fixture note", encoding="utf-8")
+                elif mode == "stale-marker":
+                    marker = {"version": 1, "kind": "qa_run_marker", "state": "running",
+                              "started_at": "earlier-run", "plan_sha256": plan_sha}
+                    (out / "bundle" / "IN_PROGRESS").write_text(json.dumps(marker), encoding="utf-8")
+                elif mode == "receipt-plan":
+                    receipt_file = out / "bundle" / "receipt.json"
+                    receipt = json.loads(receipt_file.read_bytes())
+                    receipt["plan_sha256"] = PINS["baseline"][0]
+                    receipt_file.write_text(json.dumps(receipt), encoding="utf-8")
                 elif mode == "export-bytes":
                     path.write_bytes(path.read_bytes() + b"\n")
                 else:

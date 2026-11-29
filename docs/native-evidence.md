@@ -11,6 +11,9 @@ qa-sensei run --plan plan.json --plan-sha256 "$REVIEWED_PLAN_SHA256" --out bundl
 qa-sensei export --bundle bundle --candidate candidate.json --task-id "$TASK" --suite "$SUITE" > export.json
 ```
 
+Pass the exact reviewed plan bytes and their independently retained SHA-256.
+A plan file that does not match that digest is refused with exit 2 before a
+bundle is created. Once the bundle exists, inspect its retained `bundle/plan.json`.
 Check each command's exit and JSON result before using its output. Record the
 digest of the exact successful export bytes at collection. Keep the expected
 candidate, task, suite, plan digest and export digest outside the transferred
@@ -20,6 +23,8 @@ handoff. These checks establish byte identity. Provenance depends on how the
 application obtained its pins.
 
 Copy `candidate.json`, the original `export.json` and the entire `bundle/`.
+Keep transfer notes and sidecar files beside the bundle. The portable verifier
+refuses unlisted files in the bundle root or its evidence directory.
 In a fresh process, supply the local bundle location.
 
 ```sh
@@ -108,6 +113,12 @@ consumes. Conformance tests compare them with an independent JSON Schema
 validator over positive, missing-field, extra-field, nested-type and boundary
 examples. The `jsonschema` Python package is a test dependency.
 
+Receipt, run-result and report counts share the same six outcome fields. A
+consumer can sum those counts for a total. Expected and observed values are
+free-form JSON objects. Paths use POSIX filename rules and slash-separated
+segments. A literal backslash in a POSIX filename is an ordinary character.
+The plan byte limit also bounds the space available for arguments.
+
 JSON Schema describes parsed values. The CLI additionally enforces unique input
 keys, finite UTF-8 JSON, integer tokens for integer fields, byte limits,
 unique check IDs, sorted source manifests, hashes, cross-record equality and
@@ -123,11 +134,16 @@ Run the harness with that environment's Python.
 
 ```sh
 python tests/qualify_invoice.py --out /tmp/qa-invoice-new
-python -m unittest discover -s tests -p 'test_*.py' -v
+python -I -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 The first command requires a new output path and retains both plans, native
-bundles, shared candidates and exports. The second also exercises interruption
+bundles, shared candidates and exports. Add `--archived` to use the original
+v1 oracle and reproduce the product commits recorded in the pinned golden pair.
+The current probe reports a blocked check and an incomplete verdict when the
+product exits unsuccessfully, the ledger loses its prefix, or a required
+invoice record is missing or malformed. A well-formed total of 325 remains a
+failed behavior check against the expected 725. The second command also exercises interruption
 after an invoice append, lost report delivery, repeat reporting, duplicate
 dispatch refusal and replay after removing access to the producing checkout.
 The [pinned golden pair](../fixtures/manager-m1/v1/README.md) comes from the

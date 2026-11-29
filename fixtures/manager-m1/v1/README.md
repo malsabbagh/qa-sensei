@@ -14,6 +14,23 @@ TaskAlong candidate is pending.
 | baseline | `8d4630c58ca656eadb383f1d64f53b44e44c8079` | failed | `bd714e088be5269cd43833e945d8c5e25d7b30f75f6bdc607d50dc3ac6618c59` |
 | candidate | `ef283b650411d412f081433e65c29766415087c8` | passed | `a5f572467ed185a4102ca7caa0dca651895097df5575819a12fddfe33e3fc603` |
 
+To reconstruct both product commits, run the installed environment's
+`python tests/qualify_invoice.py --archived --out /tmp/qa-invoice-archive`
+from the QASensei checkout, using a fresh output path. The qualifier starts
+from [the product](../../invoice-v1/product), copies [the archived oracle](check_invoice.py)
+over its checker, commits the baseline, and finishes the baseline run. It then
+applies [quantity.patch](../../invoice-v1/quantity.patch), commits that change
+alone, and runs the same oracle. The retained plans pin the exact
+`invoice.py` SHA-256 to
+`a32d3b408197ebf33cc370a8c985d3d24436049ebee614fd9f58f9529b5be6e6`
+before the patch and
+`51feafbf9bf7ccbf016f034edfac427f9d9cf6d3bb0a3fb33d67ca21d9863968`
+afterward. The archived checker's SHA-256 in both plans is
+`b1f1166afdc4378d8cea53118f19c2788bb87b3f77e7f3c7825f7b92d44610ae`.
+The qualifier's default mode uses the current checker, which retains more
+precise diagnostics for an unusable invoice observation and yields new product
+commit identities.
+
 The M1 fixture uses workflow `cart-pilot`, task `qa`, suite and criterion
 `invoice-total`. Pin the expected candidate and reviewed plan before dispatch.
 The candidate plan SHA-256 is `c035d22aab10b221b23153328a3067514f89b4ab46dc542981450457d85f459e`.
@@ -29,8 +46,8 @@ The retained candidate receipt SHA-256 is `3468e196c74b5ca90697328fe64aa12cd05d1
 and the manifest SHA-256 is `1f60ce88515f93919e85a3bcbb86560e0cf6d59b9794b6d1d36c86dd843bca0c`.
 All artifact digests include every byte, including final newlines. The shared
 candidate retains the original repository identity, base, commit, tree, diff,
-dirty flag and untracked, fixture and environment digests. Re-creating a fresh
-run reproduces the two Git revisions and behavior. Run timestamps, measured
+dirty flag and untracked, fixture and environment digests. The archived run
+reproduces the two Git revisions and behavior. Run timestamps, measured
 durations, paths, host fingerprints and native receipt digests describe each
 individual run. Use the checked-in bytes for deterministic adapter tests.
 

@@ -2,13 +2,15 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
-from qualify_invoice import CLI, ROOT, TASK_SUITE, collect_pair, completed, digest, freeze
+from qualify_invoice import ARCHIVED, CLI, FIXTURE, TASK_SUITE, collect_pair, completed, digest, freeze, git
 
 
 class ProductQualification(unittest.TestCase):
@@ -45,7 +47,7 @@ class ProductQualification(unittest.TestCase):
     def test_installed_product_and_reporting(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
-            repo = collect_pair(root)
+            repo = collect_pair(root, archived=True)
             ledger = repo / ".invoices.jsonl"
             invoices = ledger.read_bytes()
             self.assertEqual([json.loads(line)["total_cents"] for line in invoices.splitlines()], [325, 725])
@@ -53,9 +55,12 @@ class ProductQualification(unittest.TestCase):
                 out = root / name
                 bundle = out / "bundle"
                 identity = json.loads((out / "candidate.json").read_bytes())
-                golden = json.loads((ROOT / "fixtures" / "manager-m1" / "v1" / name / "candidate.json").read_bytes())
+                golden = json.loads((ARCHIVED / name / "candidate.json").read_bytes())
                 for field in ("base_commit", "commit", "tree", "diff_sha256", "fixture_sha256"):
                     self.assertEqual(identity[field], golden[field])
+                historical = json.loads((ARCHIVED / name / "bundle" / "plan.json").read_bytes())
+                fresh_plan = json.loads((bundle / "plan.json").read_bytes())
+                self.assertEqual(fresh_plan["candidate"]["manifest"], historical["candidate"]["manifest"])
                 retained = {path: digest(path) for path in bundle.rglob("*") if path.is_file()}
                 manifest = json.loads((bundle / "manifest.json").read_bytes())
                 self.assertEqual(set(retained), {bundle / entry["path"] for entry in manifest["artifacts"]}
@@ -87,6 +92,53 @@ class ProductQualification(unittest.TestCase):
             self.assertEqual(json.loads(completed("gate", "--bundle", stale_bundle, code=2))["verdict"], "incomplete")
             completed("export", "--bundle", stale_bundle, "--candidate", baseline / "candidate.json", *TASK_SUITE, code=2)
             self.assertEqual(ledger.read_bytes(), invoices)
+
+    def test_current_oracle_measures_the_same_quantity_fix(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            repo = collect_pair(root)
+            for name, cents, verdict in (("baseline", 325, "failed"), ("candidate", 725, "passed")):
+                receipt = json.loads((root / name / "bundle" / "receipt.json").read_bytes())
+                archived = json.loads((ARCHIVED / name / "bundle" / "receipt.json").read_bytes())
+                self.assertEqual(receipt["checks"][0]["observed"], archived["checks"][0]["observed"])
+                self.assertEqual(receipt["checks"][0]["observed"]["printed_total_cents"], cents)
+                self.assertEqual(receipt["checks"][0]["observed"]["stored_total_cents"], cents)
+                self.assertEqual(receipt["checks"][0]["effects"], [{"kind": "invoice_append", "count": 1}])
+                self.assertEqual(receipt["verdict"], verdict)
+            self.assertEqual(git(repo, "diff", "--name-only", "HEAD^", "HEAD"), "invoice.py")
+            existing = subprocess.run([sys.executable, str(Path(__file__).with_name("qualify_invoice.py")),
+                                       "--out", root], capture_output=True, text=True, timeout=5)
+            self.assertEqual(existing.returncode, 2)
+            self.assertIn("output already exists", existing.stderr)
+            self.assertEqual(len((repo / ".invoices.jsonl").read_bytes().splitlines()), 2)
+
+    def test_unusable_invoice_observations_are_incomplete(self):
+        cases = {
+            "command-error": ("raise SystemExit(5)", "invoice command exited 5"),
+            "no-append": ("print(record)", "appended no record"),
+            "changed-prefix": ("ledger.write_text(record + '\\n')\nprint(record)", "ledger prefix changed"),
+            "wrong-shape": ("with ledger.open('a') as f: f.write(record + '\\n')\nprint('[]')", "integer total_cents"),
+        }
+        for name, (behavior, diagnostic) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                repo = root / "product"
+                shutil.copytree(FIXTURE / "product", repo)
+                (repo / ".invoices.jsonl").write_text('{"total_cents": 100}\n', encoding="utf-8")
+                script = 'from pathlib import Path\nledger = Path(".invoices.jsonl")\nrecord = \'{"total_cents": 725}\'\n'
+                (repo / "invoice.py").write_text(script + behavior, encoding="utf-8")
+                git(repo, "init", "--object-format=sha1", "-q")
+                git(repo, "add", ".")
+                git(repo, "commit", "-qm", "Incomplete observation fixture")
+                out = root / "result"
+                completed(*freeze(repo, out))
+                receipt = json.loads((out / "bundle" / "receipt.json").read_bytes())
+                check, = receipt["checks"]
+                self.assertEqual((receipt["verdict"], check["status"], check["reason"]),
+                                 ("incomplete", "blocked", "reported_blocked"))
+                self.assertIn(diagnostic, check["observed"]["diagnostic"])
+                self.assertEqual(check["effects"], [])
+                self.assertEqual(json.loads(completed("gate", "--bundle", out / "bundle", code=2))["verdict"], "incomplete")
 
     def test_interrupt_after_first_effect(self):
         with tempfile.TemporaryDirectory() as temp:
