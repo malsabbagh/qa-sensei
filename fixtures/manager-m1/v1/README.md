@@ -1,0 +1,35 @@
+# Manager M1 golden evidence v1
+
+These are unedited native files from the installed QASensei wheel built from
+`83d1d97878b07d700a66c823648a5f0be4040b87` on macOS arm64, CPython 3.14.6.
+Each directory contains `candidate.json`, `export.json` and the entire `bundle/`.
+The independent invoice check uses the same criterion, cart, checker and expected
+observation at both Git revisions. The baseline printed and persisted 325 cents.
+Multiplying by quantity produces the expected 725 cents. Each run appended one
+invoice. The commits belong to the local product fixture. The joint pilot on a
+TaskAlong candidate is pending.
+
+| Directory | Product commit | QA verdict | SHA-256 of exact export bytes |
+| --- | --- | --- | --- |
+| baseline | `8d4630c58ca656eadb383f1d64f53b44e44c8079` | failed | `bd714e088be5269cd43833e945d8c5e25d7b30f75f6bdc607d50dc3ac6618c59` |
+| candidate | `ef283b650411d412f081433e65c29766415087c8` | passed | `a5f572467ed185a4102ca7caa0dca651895097df5575819a12fddfe33e3fc603` |
+
+The M1 fixture uses workflow `cart-pilot`, task `qa`, suite and criterion
+`invoice-total`. Pin the expected candidate and reviewed plan before dispatch.
+The candidate plan SHA-256 is `c035d22aab10b221b23153328a3067514f89b4ab46dc542981450457d85f459e`.
+On the producer, capture stdout from
+`qa-sensei export --bundle BUNDLE --candidate CANDIDATE --task-id qa --suite invoice-total`
+as bytes and retain its digest. Copy the whole bundle, candidate and export.
+The native ArtifactRefs record absolute producer paths. After moving the
+bundle, open `receipt.json` and `manifest.json` beneath the supplied bundle
+directory and verify all referenced bytes there. Preserve the original paths
+in the JSON. Producer paths can be unavailable on the reporting host.
+
+The retained candidate receipt SHA-256 is `3468e196c74b5ca90697328fe64aa12cd05d1e0027b6cd91274e12c9a994220a`
+and the manifest SHA-256 is `1f60ce88515f93919e85a3bcbb86560e0cf6d59b9794b6d1d36c86dd843bca0c`.
+All artifact digests include every byte, including final newlines. The shared
+candidate retains the original repository identity, base, commit, tree, diff,
+dirty flag and untracked, fixture and environment digests. Re-creating a fresh
+run reproduces the two Git revisions and behavior. Run timestamps, measured
+durations, paths, host fingerprints and native receipt digests describe each
+individual run. Use the checked-in bytes for deterministic adapter tests.

@@ -20,3 +20,7 @@ evidence/
 artifacts/
 private/
 .DS_Store
+
+# Only the public, versioned invoice fixture contains tracked native logs.
+!fixtures/manager-m1/v1/*/bundle/evidence/
+!fixtures/manager-m1/v1/*/bundle/evidence/*.log
