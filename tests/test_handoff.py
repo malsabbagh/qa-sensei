@@ -1,0 +1,153 @@
+"""Verify byte preservation and refusal modes through the installed consumer command."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+from qualify_invoice import ROOT, TASK_SUITE, collect_pair, command, completed, digest
+
+
+GOLDEN = ROOT / "fixtures" / "manager-m1" / "v1"
+PINS = {
+    "candidate": ("c035d22aab10b221b23153328a3067514f89b4ab46dc542981450457d85f459e",
+                  "a5f572467ed185a4102ca7caa0dca651895097df5575819a12fddfe33e3fc603"),
+    "baseline": ("5349c0a51a645f5dc494cec981c46dff3bc0700083d8ba8b78e956130e866541",
+                 "bd714e088be5269cd43833e945d8c5e25d7b30f75f6bdc607d50dc3ac6618c59"),
+}
+
+
+def verify(out, plan_sha, export_sha, candidate=None, suite=TASK_SUITE):
+    return command("verify-export", "--bundle", out / "bundle", "--candidate", candidate or out / "candidate.json",
+                   "--export", out / "export.json", "--export-sha256", export_sha, "--plan-sha256", plan_sha, *suite)
+
+
+class NativeHandoff(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def assert_refused(self, result, reason=None):
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["status"], "blocked")
+        if reason:
+            self.assertIn(reason, record["error"])
+
+    def test_versioned_goldens_preserve_exact_bytes(self):
+        readme = (GOLDEN / "README.md").read_text(encoding="utf-8")
+        for name, (plan_sha, export_sha) in PINS.items():
+            with self.subTest(name=name):
+                out = self.root / name
+                shutil.copytree(GOLDEN / name, out)
+                raw = (out / "export.json").read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), export_sha)
+                self.assertEqual(digest(out / "bundle" / "plan.json"), plan_sha)
+                for pin in (export_sha, plan_sha):
+                    self.assertIn(f"`{pin}`", readme)
+                for _ in range(2):
+                    result = verify(out, plan_sha, export_sha)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(result.stdout, raw)
+                record = json.loads(raw)
+                for key, file in (("manifest", "manifest.json"), ("native_receipt", "receipt.json")):
+                    path = out / "bundle" / file
+                    self.assertEqual(digest(path), record[key]["sha256"])
+                    self.assertEqual(path.stat().st_size, record[key]["bytes"])
+                    if name == "candidate":
+                        self.assertIn(f"`{digest(path)}`", readme)
+                # Preserve even a differently formatted pinned copy, including its final CRLF.
+                alternate = (json.dumps(record, indent=2) + "\r\n").encode("utf-8")
+                (out / "export.json").write_bytes(alternate)
+                replay = verify(out, plan_sha, hashlib.sha256(alternate).hexdigest())
+                self.assertEqual(replay.returncode, 0, replay.stdout)
+                self.assertEqual(replay.stdout, alternate)
+
+    def test_full_relocation_after_producer_disappears(self):
+        producer = self.root / "producer"
+        producer.mkdir()
+        repo = collect_pair(producer)
+        source = producer / "candidate"
+        raw = (source / "export.json").read_bytes()
+        plan_sha = digest(source / "bundle" / "plan.json")
+        export_sha = digest(source / "export.json")
+        out = self.root / "consumer"
+        shutil.copytree(source, out)
+        producer.rename(self.root / "archived")
+        self.assertFalse(repo.exists())
+        self.assertFalse(Path(json.loads(raw)["native_receipt"]["path"]).exists())
+        result = verify(out, plan_sha, export_sha)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout, raw)
+        self.assertEqual(json.loads(completed("gate", "--bundle", out / "bundle"))["verdict"], "passed")
+
+    def test_stale_plan_and_wrong_candidate_or_task(self):
+        out = GOLDEN / "candidate"
+        plan_sha, export_sha = PINS["candidate"]
+        self.assert_refused(verify(out, PINS["baseline"][0], export_sha), "plan")
+        for field in ("repository", "base_commit", "commit", "tree", "diff_sha256",
+                      "environment_sha256", "fixture_sha256", "untracked_sha256", "dirty"):
+            with self.subTest(field=field):
+                shared = json.loads((out / "candidate.json").read_bytes())
+                if field == "repository":
+                    shared[field] += "-other"
+                elif field == "dirty":
+                    shared[field] = True
+                else:
+                    shared[field] = "0" * len(shared[field])
+                candidate = self.root / "wrong.json"
+                candidate.write_text(json.dumps(shared), encoding="utf-8")
+                self.assert_refused(verify(out, plan_sha, export_sha, candidate=candidate))
+        self.assert_refused(verify(out, plan_sha, export_sha, suite=("--task-id", "other", "--suite", "invoice-total")))
+        self.assert_refused(verify(out, plan_sha, export_sha, suite=("--task-id", "qa", "--suite", "other")))
+
+    def test_missing_required_and_changed_artifacts(self):
+        plan_sha, export_sha = PINS["candidate"]
+        for mode in ("missing-log", "changed-log", "missing-receipt", "marker", "export-bytes",
+                     "extra-file", "extra-log", "stale-marker", "receipt-plan",
+                     "missing-check", "different-ref", "coverage", "outcome"):
+            with self.subTest(mode=mode):
+                out = self.root / mode
+                shutil.copytree(GOLDEN / "candidate", out)
+                path = out / "export.json"
+                value = json.loads(path.read_bytes())
+                pin = export_sha
+                if mode in ("missing-log", "changed-log"):
+                    log, = (out / "bundle" / "evidence").glob("*.stdout.log")
+                    if mode == "missing-log":
+                        log.unlink()
+                    else:
+                        log.write_bytes(b"changed\n")
+                elif mode == "missing-receipt":
+                    (out / "bundle" / "receipt.json").unlink()
+                elif mode == "marker":
+                    (out / "bundle" / "COMPLETE").write_text("{}", encoding="utf-8")
+                elif mode in ("extra-file", "extra-log"):
+                    directory = out / "bundle" if mode == "extra-file" else out / "bundle" / "evidence"
+                    (directory / "notes.txt").write_text("unlisted fixture note", encoding="utf-8")
+                elif mode == "stale-marker":
+                    marker = {"version": 1, "kind": "qa_run_marker", "state": "running",
+                              "started_at": "earlier-run", "plan_sha256": plan_sha}
+                    (out / "bundle" / "IN_PROGRESS").write_text(json.dumps(marker), encoding="utf-8")
+                elif mode == "receipt-plan":
+                    receipt_file = out / "bundle" / "receipt.json"
+                    receipt = json.loads(receipt_file.read_bytes())
+                    receipt["plan_sha256"] = PINS["baseline"][0]
+                    receipt_file.write_text(json.dumps(receipt), encoding="utf-8")
+                elif mode == "export-bytes":
+                    path.write_bytes(path.read_bytes() + b"\n")
+                else:
+                    if mode == "missing-check":
+                        value["checks"] = []
+                    elif mode == "different-ref":
+                        value["manifest"]["path"] = "/unrelated/manifest.json"
+                    elif mode == "coverage":
+                        value["coverage"]["required"] = 0
+                    else:
+                        value["checks"][0]["outcome"] = "skipped"
+                    path.write_text(json.dumps(value), encoding="utf-8")
+                    # Exercise semantic validation even when this file's own digest is valid.
+                    pin = digest(path)
+                self.assert_refused(verify(out, plan_sha, pin))

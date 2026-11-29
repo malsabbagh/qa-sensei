@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:1.0:candidate-result",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.candidate/1.0"
+    },
+    "candidate": {
+      "$ref": "#/$defs/candidate"
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "candidate",
+    "path",
+    "sha256"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "candidate": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "sensei.candidate/1.0"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "base_commit": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "commit": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "tree": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "diff_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "dirty": {
+          "const": false
+        },
+        "untracked_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "fixture_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "environment_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "schema",
+        "repository",
+        "base_commit",
+        "commit",
+        "tree",
+        "diff_sha256",
+        "dirty",
+        "untracked_sha256",
+        "fixture_sha256",
+        "environment_sha256"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

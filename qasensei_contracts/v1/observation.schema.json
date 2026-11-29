@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:1.0:observation",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "status": {
+      "enum": [
+        "passed",
+        "failed",
+        "blocked",
+        "skipped",
+        "flaky",
+        "not_run"
+      ]
+    },
+    "observed": {
+      "type": "object"
+    },
+    "effects": {
+      "type": "array",
+      "items": {}
+    }
+  },
+  "required": [
+    "version",
+    "status",
+    "observed",
+    "effects"
+  ],
+  "additionalProperties": false
+}

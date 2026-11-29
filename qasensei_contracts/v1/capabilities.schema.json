@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:1.0:capabilities",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.capabilities/1.0"
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "runner_profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schemas": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "canonical_outcomes": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "passed",
+          "failed",
+          "blocked",
+          "skipped",
+          "flaky",
+          "not_run"
+        ]
+      }
+    },
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "passed",
+          "failed",
+          "incomplete"
+        ]
+      }
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeout_seconds_per_check": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "combined_output_bytes_per_check": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "input_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "plan_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observation_bytes_per_check": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "checks",
+        "timeout_seconds_per_check",
+        "combined_output_bytes_per_check",
+        "input_bytes",
+        "plan_bytes",
+        "observation_bytes_per_check"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "resume": {
+      "type": "string",
+      "minLength": 1
+    },
+    "containment": {
+      "type": "string",
+      "minLength": 1
+    },
+    "legacy_pass": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "schema",
+    "operations",
+    "runner_profile",
+    "schemas",
+    "canonical_outcomes",
+    "verdicts",
+    "limits",
+    "source",
+    "resume",
+    "containment",
+    "legacy_pass"
+  ],
+  "additionalProperties": false
+}

@@ -26,6 +26,7 @@ else:
     if mode == 'secret': print('Authorization: Bearer secret-example-value', file=sys.stderr)
     observation = {'answer': 41 if mode == 'wrong' else 1 if mode == 'one' else 42}
     print(json.dumps({'version':1,'status': mode if mode in ('skipped','flaky','blocked','not_run') else 'passed', 'observed':observation,'effects':[]}))
+    if mode == 'extra-output': print('finished')
     if mode == 'exit': sys.exit(3)
 '''
 
@@ -52,7 +53,8 @@ class PublicCLIControls(unittest.TestCase):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True)
 
     def cli(self, *args):
-        return subprocess.run([PYTHON, str(CLI), *map(str, args)], capture_output=True, text=True, timeout=15)
+        command = [os.environ['QA_SENSEI_CLI']] if 'QA_SENSEI_CLI' in os.environ else [PYTHON, str(CLI)]
+        return subprocess.run([*command, *map(str, args)], capture_output=True, text=True, timeout=15)
 
     def plan(self, mode='passed', **overrides):
         check = {'id':'C1', 'required':True,
@@ -130,13 +132,34 @@ class PublicCLIControls(unittest.TestCase):
         self.assertNotEqual(receipt['verdict'], 'passed')
 
     def test_missing_observation_is_blocked(self):
-        _, _, receipt = self.run_check('missing')
+        result, bundle, receipt = self.run_check('missing')
+        self.assertEqual(result.returncode, 0)
         self.assertEqual(receipt['checks'][0]['status'], 'blocked')
-        self.assertNotEqual(receipt['verdict'], 'passed')
+        self.assertEqual(receipt['verdict'], 'incomplete')
+        self.assertEqual(self.cli('gate', '--bundle', bundle).returncode, 2)
+        candidate = self.root / 'shared.json'
+        self.assertEqual(self.cli('candidate', '--plan', bundle / 'plan.json', '--base-commit', self.head,
+                                  '--out', candidate).returncode, 0)
+        args = ('--bundle', bundle, '--candidate', candidate, '--task-id', 'qa', '--suite', 'required')
+        export = self.cli('export', *args)
+        self.assertEqual(export.returncode, 0)
+        path = self.root / 'export.json'
+        path.write_bytes(export.stdout.encode('utf-8'))
+        replay = self.cli('verify-export', *args, '--export', path, '--export-sha256',
+                          hashlib.sha256(path.read_bytes()).hexdigest(), '--plan-sha256', receipt['plan_sha256'])
+        self.assertEqual(replay.returncode, 0, replay.stdout)
+        self.assertEqual(replay.stdout, export.stdout)
+        self.assertEqual(json.loads(replay.stdout)['verdict'], 'incomplete')
 
     def test_duplicate_observation_keys_are_blocked(self):
         _, _, receipt = self.run_check('duplicate')
         self.assertEqual(receipt['checks'][0]['status'], 'blocked')
+
+    def test_extra_stdout_after_observation_is_incomplete(self):
+        _, bundle, receipt = self.run_check('extra-output')
+        self.assertEqual(receipt['checks'][0]['reason'], 'malformed_stdout')
+        self.assertEqual(receipt['verdict'], 'incomplete')
+        self.assertEqual(self.cli('gate', '--bundle', bundle).returncode, 2)
 
     def test_skip_flaky_not_run_remain_distinct(self):
         for status in ('skipped','flaky','not_run'):
@@ -163,14 +186,16 @@ class PublicCLIControls(unittest.TestCase):
     def test_wrong_reviewed_plan_digest_refuses_before_execution(self):
         plan, _ = self.plan()
         result = self.cli('run','--plan',plan,'--plan-sha256','0'*64,'--out',self.root/'bundle')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.root/'bundle'/'receipt.json').exists())
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)['status'], 'blocked')
+        self.assertFalse((self.root/'bundle').exists())
 
     def test_changed_candidate_refuses_before_execution(self):
         plan, digest = self.plan()
         (self.repo/'check.py').write_text('raise RuntimeError("changed")\n')
         result = self.cli('run','--plan',plan,'--plan-sha256',digest,'--out',self.root/'bundle')
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(json.loads(result.stdout)['verdict'], 'incomplete')
 
     def test_untracked_candidate_content_refuses_before_execution(self):
         plan, digest = self.plan()

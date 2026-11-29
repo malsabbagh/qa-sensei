@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:1.0:blocked",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "status": {
+      "const": "blocked"
+    },
+    "verdict": {
+      "const": "blocked"
+    },
+    "error": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "version",
+    "status",
+    "verdict",
+    "error"
+  ],
+  "additionalProperties": false
+}
