@@ -4,7 +4,8 @@ These are unedited native files from the installed QASensei wheel built from
 `83d1d97878b07d700a66c823648a5f0be4040b87` on macOS arm64, CPython 3.14.6.
 Each directory contains `candidate.json`, `export.json` and the entire `bundle/`.
 The independent invoice check uses the same criterion, cart, checker and expected
-observation at both Git revisions. The baseline printed and persisted 325 cents.
+observation of 725 cents at both Git revisions. The baseline failed this criterion,
+printing and persisting 325 cents.
 Multiplying by quantity produces the expected 725 cents. Each run appended one
 invoice. The commits belong to the local product fixture. The joint pilot on a
 TaskAlong candidate is pending.

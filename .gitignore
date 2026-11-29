@@ -22,5 +22,7 @@ private/
 .DS_Store
 
 # Only the public, versioned invoice fixture contains tracked native logs.
-!fixtures/manager-m1/v1/*/bundle/evidence/
-!fixtures/manager-m1/v1/*/bundle/evidence/*.log
+!fixtures/manager-m1/v1/baseline/bundle/evidence/
+!fixtures/manager-m1/v1/baseline/bundle/evidence/*.log
+!fixtures/manager-m1/v1/candidate/bundle/evidence/
+!fixtures/manager-m1/v1/candidate/bundle/evidence/*.log

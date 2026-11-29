@@ -6,7 +6,9 @@ Snapshot: November 29, 2026. This is an alpha source component.
 
 The `0.1.0a2` source and wheel include 16 independently usable Draft 2020-12
 schemas. The installed CLI consumes the earlier native `sensei.qa/1.0` export
-and all ten shared candidate fields. `verify-export` checks a copied bundle
+and the shared candidate fields defined in the [candidate schema](qasensei_contracts/v1/candidate.schema.json).
+The [handoff tests](tests/test_handoff.py) exercise those identity fields.
+`verify-export` checks a copied bundle
 against the expected candidate, plan digest and export digest and returns the original bytes in a fresh
 process after the producer checkout is gone.
 
@@ -19,9 +21,9 @@ interrupts delivery of a completed report and retrieves the same verdict twice.
 
 | Environment | Evidence |
 | --- | --- |
-| macOS 26.5.1 arm64, CPython 3.11.15 | Installed console script, 26 bootstrap controls and 9 contract, handoff and invoice tests |
+| macOS 26.5.1 arm64, CPython 3.11.15 | At `3822319`, 27 bootstrap controls and 12 contract, handoff and invoice tests from the sdist passed against the installed wheel |
 | macOS 26.5.1 arm64, CPython 3.14.6 | Same installed suites, source/wheel build and archive inspection |
-| Hosted Ubuntu, Python 3.11 and 3.14 | Prior alpha passed at the linked November 9 run below. The workflow now includes contract, handoff and product tests. A run on this change is a separate qualification |
+| Hosted Ubuntu, Python 3.11 and 3.14 | Both installed test suites passed at `3822319`. [Pull request run](https://github.com/malsabbagh/qa-sensei/actions/runs/46275369076) |
 
 The package declares Python 3.11 or newer. Qualification above covers the listed
 OS and interpreter combinations. The current scope covers trusted POSIX Python checks. Manager import/reconciliation and the

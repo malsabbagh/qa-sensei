@@ -20,12 +20,14 @@ jobs:
       - name: Build MIT source and wheel distributions
         run: |
           python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel "jsonschema>=4.18,<5"
-          python -m build --no-isolation --sdist --wheel
+          python -m build --no-isolation
       - name: Installed CLI contracts and product qualification
         run: |
           python -m pip install --no-deps dist/*.whl
+          mkdir "$RUNNER_TEMP/qa-test-source"
+          tar -xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/qa-test-source"
           cd "$RUNNER_TEMP"
           unset PYTHONPATH
           qa-sensei capabilities --json
-          QA_SENSEI_CLI="$(command -v qa-sensei)" python -I "$GITHUB_WORKSPACE/test_qasensei.py" -v
-          python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p 'test_*.py' -v
+          QA_SENSEI_CLI="$(command -v qa-sensei)" python -I qa-test-source/test_qasensei.py -v
+          python -I -m unittest discover -s qa-test-source/tests -p 'test_*.py' -v

@@ -115,7 +115,7 @@ qa-sensei verify-export --bundle BUNDLE --candidate EXPECTED_CANDIDATE \
 Exit 0 returns the original export bytes, including the QA verdict. Exit 2
 returns a blocked JSON result. The verifier reads only retained inputs.
 It can report after the producer checkout and installed checker are gone.
-The [M1 contract](docs/native-evidence.md) defines invocation, exits and
+The [M1 contract](docs/native-evidence.md#operation-and-outcome) defines invocation, exits and
 retention. The [versioned golden](fixtures/manager-m1/v1/README.md) includes
 an ordinary before/after product pair and immutable digests.
 

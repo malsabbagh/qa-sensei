@@ -36,7 +36,8 @@ cmp received/export.json replay.json
 
 This verifies the complete marker, plan/receipt/manifest, exact retained logs,
 check outcomes and counts, expected plan, every shared candidate field, task
-and suite. The native receipt records each check's required flag. Consumers
+and suite. Each exported check references its native receipt once. That receipt
+identifies the check's stdout and stderr logs, observations, effects and required flag. Consumers
 can match these IDs to their workflow's required criteria. Both artifact paths
 in the export are historical producer paths. The verifier opens the fixed names
 `receipt.json` and `manifest.json` under the caller's bundle and checks their
