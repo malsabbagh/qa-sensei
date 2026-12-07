@@ -24,7 +24,11 @@ application obtained its pins.
 
 Copy `candidate.json`, the original `export.json` and the entire `bundle/`.
 Keep transfer notes and sidecar files beside the bundle. The portable verifier
-refuses unlisted files in the bundle root or its evidence directory.
+expects a stable copy: the bundle and its evidence directory must be actual
+directories, and the metadata and logs must be regular files, not links. Do not
+modify the copy during verification. Unlisted files are refused. The expected
+candidate is a separate, trusted input; do not substitute a candidate file
+from the transfer for the one the consumer already retained.
 In a fresh process, supply the local bundle location.
 
 ```sh
@@ -93,7 +97,9 @@ different path is a new execution and may repeat effects.
   at most 32 MiB of logs per run. A structured observation's `observed` and
   `effects` together are limited to 16 KiB of canonical JSON. The bundle manifest
   indexes at most 66 artifacts (two metadata files plus two logs per check).
-  The manifest and completion marker are additional files. Evidence names
+  The receipt lists the plan and up to 64 logs (65 entries); the manifest adds
+  the receipt itself (66 entries). The manifest and completion marker are
+  separate files, not entries in their own index. Evidence names
   deduplicate identical streams of the same kind within one bundle.
 - Receipts include approved arguments, absolute paths, environment fingerprints
   and observations. Logs receive best-effort redaction. The source checkout,

@@ -103,6 +103,33 @@ class NativeHandoff(unittest.TestCase):
         self.assert_refused(verify(out, plan_sha, export_sha, suite=("--task-id", "other", "--suite", "invoice-total")))
         self.assert_refused(verify(out, plan_sha, export_sha, suite=("--task-id", "qa", "--suite", "other")))
 
+    def test_independent_pins_distinguish_two_complete_handoffs(self):
+        baseline, candidate = GOLDEN / "baseline", GOLDEN / "candidate"
+        plan_sha, export_sha = PINS["candidate"]
+        # Both sets are valid, but each belongs to a different revision.
+        self.assert_refused(verify(baseline, plan_sha, export_sha), "export digest")
+        self.assert_refused(verify(baseline, plan_sha, PINS["baseline"][1]), "reviewed plan")
+        self.assert_refused(verify(candidate, plan_sha, export_sha, candidate=baseline / "candidate.json"),
+                            "shared candidate")
+
+    def test_ordinary_transfer_requires_directories_and_regular_files(self):
+        plan_sha, export_sha = PINS["candidate"]
+        for kind in ("bundle", "evidence", "metadata", "log", "unexpected-directory"):
+            with self.subTest(kind=kind):
+                out = self.root / kind
+                shutil.copytree(GOLDEN / "candidate", out)
+                bundle = out / "bundle"
+                if kind == "unexpected-directory":
+                    (bundle / "evidence" / "notes").mkdir()
+                else:
+                    paths = {"bundle": bundle, "evidence": bundle / "evidence",
+                             "metadata": bundle / "COMPLETE", "log": next((bundle / "evidence").glob("*.stdout.log"))}
+                    path = paths[kind]
+                    copy = out / "fixture-copy"
+                    path.rename(copy)
+                    path.symlink_to(copy, target_is_directory=copy.is_dir())
+                self.assert_refused(verify(out, plan_sha, export_sha))
+
     def test_missing_required_and_changed_artifacts(self):
         plan_sha, export_sha = PINS["candidate"]
         for mode in ("missing-log", "changed-log", "missing-receipt", "marker", "export-bytes",

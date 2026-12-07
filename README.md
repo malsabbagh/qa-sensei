@@ -107,9 +107,9 @@ shared candidate, task and suite with the handoff. Capture the export digest
 on the producer. In a fresh process on the reporting host, run the following command.
 
 ```sh
-qa-sensei verify-export --bundle BUNDLE --candidate EXPECTED_CANDIDATE \
-  --export EXPORT --export-sha256 EXPORT_SHA256 --plan-sha256 REVIEWED_PLAN_SHA256 \
-  --task-id TASK --suite SUITE
+qa-sensei verify-export --bundle "$BUNDLE" --candidate "$EXPECTED_CANDIDATE" \
+  --export "$EXPORT" --export-sha256 "$EXPORT_SHA256" --plan-sha256 "$REVIEWED_PLAN_SHA256" \
+  --task-id "$TASK" --suite "$SUITE"
 ```
 
 Exit 0 returns the original export bytes, including the QA verdict. Exit 2

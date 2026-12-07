@@ -1,6 +1,7 @@
 """Collect native baseline and candidate evidence with the installed wheel."""
 import argparse
 import hashlib
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,25 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "invoice-v1"
 ARCHIVED = ROOT / "fixtures" / "manager-m1" / "v1"
-CLI = Path(sys.executable).with_name("qa-sensei")
+
+
+def installed_cli():
+    """Use the script installed by this interpreter's wheel, never another qa-sensei on PATH."""
+    try:
+        dist = metadata.distribution("qa-sensei")
+    except metadata.PackageNotFoundError:
+        dist = None
+    if dist is not None:
+        for entry in dist.files or ():
+            if entry.name == "qa-sensei":
+                script = Path(dist.locate_file(entry))
+                if script.is_file() and os.access(script, os.X_OK):
+                    return script
+    raise RuntimeError(f"Install the qa-sensei wheel with {sys.executable} before running qualification: "
+                       "its recorded qa-sensei console script is missing or not executable.")
+
+
+CLI = installed_cli()
 WORKFLOW = "cart-pilot"
 TASK_SUITE = ("--task-id", "qa", "--suite", "invoice-total")
 EXPECTED = {"printed_total_cents": 725, "stored_total_cents": 725,

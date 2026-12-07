@@ -698,28 +698,40 @@ def cmd_export(a):
     write_all(sys.stdout.fileno(), data)
     return 0
 
+def check_transferred_root(bundle):
+    # Inspect the supplied directory before verify_bundle canonicalizes its location.
+    if not stat.S_ISDIR(os.lstat(bundle).st_mode):
+        raise E('transferred bundle must be a real directory')
+    allowed_files = {'COMPLETE', 'IN_PROGRESS', 'manifest.json', 'plan.json', 'receipt.json'}
+    with os.scandir(bundle) as entries:
+        for entry in entries:
+            if entry.name == 'evidence':
+                if not entry.is_dir(follow_symlinks=False):
+                    raise E('evidence must be a real directory')
+            elif entry.name not in allowed_files or not entry.is_file(follow_symlinks=False):
+                raise E('unexpected file in transferred bundle')
+
 def cmd_verify_export(a):
     raw = read_file(a.export)
     if sha_b(raw) != a.export_sha256:
         raise E('retained export digest mismatch')
     exported = validate('export', loads(raw))
     shared = validate('candidate', loads(read_file(a.candidate)))
-    receipt, plan, plan_sha = verify_bundle(a.bundle)
+    bundle = os.path.abspath(a.bundle)
+    check_transferred_root(bundle)
+    receipt, plan, plan_sha = verify_bundle(bundle)
     if plan_sha != a.plan_sha256:
         raise E('stale or unexpected reviewed plan')
-    # A transferred directory contains precisely the producer's metadata and logs.
-    # A matching IN_PROGRESS marker was already checked by verify_bundle.
-    allowed_root = {'COMPLETE', 'IN_PROGRESS', 'evidence', 'manifest.json', 'plan.json', 'receipt.json'}
-    allowed_logs = {os.path.basename(check[key]['path']) for check in receipt['checks'] for key in ('stdout', 'stderr')}
-    for directory, allowed in ((a.bundle, allowed_root), (os.path.join(a.bundle, 'evidence'), allowed_logs)):
-        with os.scandir(directory) as entries:
-            if any(entry.name not in allowed for entry in entries):
-                raise E('unexpected file in transferred bundle')
+    expected_logs = {os.path.basename(check[key]['path']) for check in receipt['checks'] for key in ('stdout', 'stderr')}
+    # verify_bundle already checked every expected stream's path, digest and size.
+    with os.scandir(os.path.join(bundle, 'evidence')) as entries:
+        if any(e.name not in expected_logs or not e.is_file(follow_symlinks=False) for e in entries):
+            raise E('unexpected file in transferred evidence')
     # The original export checked Git's binary diff. Offline, the caller pins
     # its base/diff in the expected candidate; the remaining fields are derivable.
     if shared != shared_identity(plan, shared['base_commit'], shared['diff_sha256']):
         raise E('shared candidate does not match the retained plan')
-    expected = native_export(a.bundle, receipt, shared, a.task_id, a.suite)
+    expected = native_export(bundle, receipt, shared, a.task_id, a.suite)
     # Only open the fixed names in the supplied bundle. Historical paths
     # describe the producing host; they are never followed or rewritten.
     origin = os.path.dirname(exported['native_receipt']['path'])

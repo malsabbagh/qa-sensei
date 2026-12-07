@@ -15,7 +15,7 @@ import qasensei
 import qasensei_contracts
 from qasensei_contracts import Invalid, PUBLIC, standalone, validate
 from test_handoff import GOLDEN
-from qualify_invoice import FIXTURE, completed, digest, freeze, git
+from qualify_invoice import CLI, FIXTURE, completed, digest, freeze, git
 
 
 def read(path):
@@ -65,6 +65,8 @@ class ContractConformance(unittest.TestCase):
             self.assertEqual(path, dist.locate_file(member).resolve())
         entry, = dist.entry_points.select(group="console_scripts", name="qa-sensei")
         self.assertIs(entry.load(), qasensei.main)
+        self.assertIn(CLI.resolve(), {Path(dist.locate_file(member)).resolve()
+                                     for member in dist.files if member.name == "qa-sensei"})
         self.assertEqual(self.samples["receipt"]["runner_sha256"], digest(Path(qasensei.__file__)))
 
     def test_offline_public_schemas_match_runtime_and_reject_closed_shape_violations(self):
