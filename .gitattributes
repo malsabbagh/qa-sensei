@@ -1,0 +1,2 @@
+fixtures/manager-m1/v1/** -text
+fixtures/invoice-v1/** text eol=lf

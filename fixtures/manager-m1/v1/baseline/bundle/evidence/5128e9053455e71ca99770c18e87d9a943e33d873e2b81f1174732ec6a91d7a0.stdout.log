@@ -1,0 +1,1 @@
+{"version": 1, "status": "passed", "observed": {"printed_total_cents": 325, "stored_total_cents": 325, "preserved_previous_invoices": true, "invoices_added": 1}, "effects": [{"kind": "invoice_append", "count": 1}]}

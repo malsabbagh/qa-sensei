@@ -40,6 +40,12 @@ reconciliation. A completed bundle can be fetched repeatedly without rerunning
 checks. Provider attempts, ReviewSensei accounting, publication and live ledger
 recovery are outside this component.
 
+The read-only `verify-export` command checks the retained native export against
+the frozen handoff and the complete bundle after transport. It preserves the
+producer's paths and returns the input file bytes. See the
+[native evidence contract](docs/native-evidence.md) for pins and integrity
+checks that can run without the producing repository.
+
 Independent CLI controls cover pass, behavioral failure despite exit zero,
 missing or duplicate-key observations, skip/flaky/not-run, bounded capture and
 timeout, stale or modified source, reviewed-plan mismatch, tampered logs and
