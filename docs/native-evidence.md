@@ -49,8 +49,10 @@ digests, sizes, metadata and original path layout. It returns the input export
 unchanged. A local `report` includes the current bundle location, which can
 change when evidence is moved.
 
-The live `candidate` and `export` commands verify the Git commit and tree and
-hash the bytes from `git diff --no-ext-diff --no-textconv --binary BASE COMMIT --`.
+The live `candidate` and `export` commands require an exact Git commit object
+for the baseline, not a tree, blob, or annotated tag object. They verify the
+candidate commit and tree and hash the bytes from
+`git diff --no-ext-diff --no-textconv --binary BASE COMMIT --`.
 Offline verification binds this base and diff to the previously pinned candidate
 and export. It derives the repository, commit, tree, clean status, empty
 untracked list, fixture map and environment from retained records. Paths inside
