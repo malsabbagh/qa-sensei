@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import unittest
 
-from qualify_invoice import ROOT, TASK_SUITE, collect_pair, command, completed, digest
+from qualify_invoice import ROOT, TASK_SUITE, collect_pair, command, completed, digest, git
 
 
 GOLDEN = ROOT / "fixtures" / "manager-m1" / "v1"
@@ -82,6 +82,35 @@ class NativeHandoff(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(result.stdout, raw)
         self.assertEqual(json.loads(completed("gate", "--bundle", out / "bundle"))["verdict"], "passed")
+
+    def test_live_candidate_and_export_require_an_exact_base_commit_object(self):
+        repo = collect_pair(self.root)
+        out = self.root / "candidate"
+        expected = (out / "candidate.json").read_bytes()
+        base = json.loads(expected)["base_commit"]
+        confirmed = self.root / "confirmed-candidate.json"
+        completed("candidate", "--plan", out / "bundle" / "plan.json",
+                  "--base-commit", base, "--out", confirmed)
+        self.assertEqual(confirmed.read_bytes(), expected)
+        git(repo, "tag", "-a", "fixture-base", "-m", "Disposable test tag", base)
+
+        for kind, object_id in (
+                ("tree", git(repo, "rev-parse", f"{base}^{{tree}}")),
+                ("blob", git(repo, "rev-parse", f"{base}:cart.json")),
+                ("tag", git(repo, "rev-parse", "refs/tags/fixture-base")),
+                ("missing", "0" * 40),
+                ("malformed", "not-an-object")):
+            with self.subTest(kind=kind):
+                if kind in ("tree", "blob", "tag"):
+                    self.assertEqual(git(repo, "cat-file", "-t", object_id), kind)
+                dest = self.root / f"{kind}-candidate.json"
+                self.assert_refused(command("candidate", "--plan", out / "bundle" / "plan.json",
+                                            "--base-commit", object_id, "--out", dest), "base commit")
+                self.assertFalse(dest.exists())
+                if kind != "malformed":
+                    dest.write_text(json.dumps(json.loads(expected) | {"base_commit": object_id}), encoding="utf-8")
+                    self.assert_refused(command("export", "--bundle", out / "bundle", "--candidate", dest,
+                                                *TASK_SUITE), "base commit")
 
     def test_stale_plan_and_wrong_candidate_or_task(self):
         out = GOLDEN / "candidate"

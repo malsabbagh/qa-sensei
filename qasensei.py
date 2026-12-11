@@ -649,6 +649,14 @@ def common_candidate(plan, base_commit):
     source = plan['candidate']
     if candidate(source['repository'], source['commit']) != source:
         raise E('candidate changed')
+    # A diff also accepts trees and peels annotated tags. Publish only an
+    # exact commit object ID in the shared base_commit field.
+    try:
+        object_type = git(source['repository'], ['--no-replace-objects', 'cat-file', '-t', base_commit]).strip()
+    except E as exc:
+        raise E('base commit must identify an existing Git commit') from exc
+    if object_type != b'commit':
+        raise E('base commit must identify an existing Git commit')
     diff = git(source['repository'], ['diff', '--no-ext-diff', '--no-textconv', '--binary', base_commit, source['commit'], '--'])
     return shared_identity(plan, base_commit, sha_b(diff))
 
