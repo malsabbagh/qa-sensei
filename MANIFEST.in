@@ -9,3 +9,4 @@ recursive-include fixtures/manager-m1/v1/baseline candidate.json export.json COM
 recursive-include fixtures/manager-m1/v1/candidate candidate.json export.json COMPLETE manifest.json receipt.json plan.json *.stdout.log *.stderr.log
 include tests/qualify_invoice.py tests/test_contracts.py tests/test_handoff.py tests/test_product.py
 include tests/test_evidence_bounds.py
+include fixtures/manager-m1/v1/evidence-limits.json

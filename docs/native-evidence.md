@@ -184,3 +184,10 @@ The installed test in `tests/test_evidence_bounds.py` generates 32 distinct
 stdout/stderr pairs from a local fixture, verifies 66 indexed entries after
 relocation, and checks refusal at the count and byte limits. It also checks
 that reading the bundle never dispatches another observation.
+
+The [machine-readable limits and refusal cases](../fixtures/manager-m1/v1/evidence-limits.json)
+identify the mutation, expected exit, status and diagnostic substring for
+each copy of the maximum bundle. The substrings describe this verifier
+revision. Consumers should rely on the exit status and typed result for
+control flow. Extra files, unbound streams and a missing index reference
+must block verification even if every remaining hash is correct.

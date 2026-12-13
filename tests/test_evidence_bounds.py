@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from qualify_invoice import command, completed, digest, git
+from qualify_invoice import ROOT, command, completed, digest, git
 
 
 # Keep both streams distinct for each invocation. One repeated empty stderr
@@ -91,11 +91,17 @@ class EvidenceBounds(unittest.TestCase):
         root, repo, bundle, _, verify, _ = self.make_bundle()
         manifest = json.loads((bundle / "manifest.json").read_bytes())
         marker = (bundle / "COMPLETE").read_bytes()
-        for case, reason in (("67-entries", "invalid length"), ("duplicate", "invalid or oversized artifact"),
-                             ("declared-oversize", "oversized artifact"), ("oversize", "exceeds retained byte limit"),
-                             ("wrong-size", "artifact hash mismatch"), ("changed", "artifact hash mismatch"),
-                             ("missing", ".stdout.log"), ("missing-marker", "unfinished bundle"),
-                             ("wrong-marker", "completion marker plan mismatch")):
+        profile = json.loads((ROOT / "fixtures/manager-m1/v1/evidence-limits.json").read_bytes())
+        self.assertEqual((profile["version"], profile["operation"]), (1, "verify-export"))
+        self.assertEqual(profile["native_profile"], {"checks": 32, "indexed_entries": 66,
+                         "max_leaf_bytes": 1048576, "marker": "COMPLETE", "marker_indexed": False})
+        expected = profile["refusal"]
+        self.assertEqual(expected, {"exit": 2, "status": "blocked", "verdict": "blocked", "additional_check_runs": 0})
+        self.assertEqual(set(profile["error_contains"]), {
+            "67-entries", "duplicate", "declared-oversize", "oversize", "wrong-size", "changed", "missing",
+            "missing-marker", "wrong-marker", "extra-file", "unbound-stream", "missing-ref",
+        })
+        for case, reason in profile["error_contains"].items():
             with self.subTest(case=case):
                 bad = root / case
                 shutil.copytree(bundle, bad)
@@ -123,11 +129,18 @@ class EvidenceBounds(unittest.TestCase):
                 elif case == "wrong-marker":
                     (bad / "COMPLETE").write_text(json.dumps(dict(json.loads(marker), plan_sha256="0" * 64)),
                                                   encoding="utf-8")
+                elif case == "extra-file":
+                    (bad / "unused.json").write_bytes(b"{}")
+                elif case == "unbound-stream":
+                    (bad / "evidence" / ("0" * 64 + ".stdout.log")).write_bytes(b"unbound")
+                elif case == "missing-ref":
+                    items.remove(stream)
                 if value != manifest:
                     index.write_text(json.dumps(value), encoding="utf-8")
                 result = command("verify-export", "--bundle", bad, *verify)
-                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertEqual(result.returncode, expected["exit"], result.stdout)
                 error = json.loads(result.stdout)
-                self.assertEqual(error["status"], "blocked")
+                self.assertEqual(error["status"], expected["status"])
+                self.assertEqual(error["verdict"], expected["verdict"])
                 self.assertIn(reason, error["error"])
         self.assertEqual((repo / ".observations").read_text().splitlines(), list(map(str, range(32))))

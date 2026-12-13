@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "operation": "verify-export",
+  "native_profile": {
+    "checks": 32,
+    "indexed_entries": 66,
+    "max_leaf_bytes": 1048576,
+    "marker": "COMPLETE",
+    "marker_indexed": false
+  },
+  "refusal": {
+    "exit": 2,
+    "status": "blocked",
+    "verdict": "blocked",
+    "additional_check_runs": 0
+  },
+  "error_contains": {
+    "67-entries": "invalid length",
+    "duplicate": "invalid or oversized artifact",
+    "declared-oversize": "oversized artifact",
+    "oversize": "exceeds retained byte limit",
+    "wrong-size": "artifact hash mismatch",
+    "changed": "artifact hash mismatch",
+    "missing": ".stdout.log",
+    "missing-marker": "unfinished bundle",
+    "wrong-marker": "completion marker plan mismatch",
+    "extra-file": "unexpected file in transferred bundle",
+    "unbound-stream": "unexpected file in transferred evidence",
+    "missing-ref": "receipt artifact manifest mismatch"
+  }
+}
