@@ -1,4 +1,5 @@
 """Exercise the maximum native evidence index through only the installed QA CLI."""
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -22,7 +23,7 @@ print("diagnostic", index, file=sys.stderr)
 
 
 class EvidenceBounds(unittest.TestCase):
-    def make_bundle(self):
+    def make_bundle(self, check_count=32):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -46,7 +47,7 @@ class EvidenceBounds(unittest.TestCase):
         self.assertFalse(plan.exists())
         self.assertFalse((repo / ".observations").exists())
 
-        checks.pop()
+        del checks[check_count:]
         source.write_text(json.dumps(spec), encoding="utf-8")
         completed("plan", "--spec", source, "--out", plan)
         plan_sha = digest(plan)
@@ -57,19 +58,23 @@ class EvidenceBounds(unittest.TestCase):
         export = root / "export.json"
         export.write_bytes(completed("export", "--bundle", bundle, *binding))
         verify = ("--export", export, "--export-sha256", digest(export), "--plan-sha256", plan_sha, *binding)
+        self.assertEqual(completed("verify-export", "--bundle", bundle, *verify), export.read_bytes())
+        self.assertEqual((repo / ".observations").read_text().splitlines(), list(map(str, range(check_count))))
         return root, repo, bundle, export, verify, plan_sha
 
-    def test_maximum_native_closure_survives_relocation(self):
-        root, repo, bundle, export, verify, plan_sha = self.make_bundle()
-        manifest = json.loads((bundle / "manifest.json").read_bytes())
-        entries = manifest["artifacts"]
-        self.assertEqual(len(entries), 66)
+    def assert_index_matches_files(self, bundle, entries, count):
+        self.assertEqual(len(entries), count)
         streams = {str(f.relative_to(bundle)) for f in (bundle / "evidence").iterdir()}
-        self.assertEqual(len(streams), 64)
+        self.assertEqual(len(streams), count - 2)
         self.assertEqual({e["path"] for e in entries}, {"plan.json", "receipt.json"} | streams)
         for item in entries:
             path = bundle / item["path"]
             self.assertEqual((path.stat().st_size, digest(path)), (item["size"], item["sha256"]))
+
+    def test_maximum_native_closure_survives_relocation(self):
+        root, repo, bundle, export, verify, plan_sha = self.make_bundle()
+        manifest = json.loads((bundle / "manifest.json").read_bytes())
+        self.assert_index_matches_files(bundle, manifest["artifacts"], 66)
         marker = (bundle / "COMPLETE").read_bytes()
         self.assertEqual(json.loads(marker)["plan_sha256"], plan_sha)
         self.assertEqual(json.loads(export.read_bytes())["coverage"], {"required": 32, "executed": 32, "not_run": 0})
@@ -87,60 +92,105 @@ class EvidenceBounds(unittest.TestCase):
 
         self.assertEqual((root / "retired/.observations").read_text().splitlines(), list(map(str, range(32))))
 
+    def mutate(self, bad, case, limit):
+        index = bad / "manifest.json"
+        original = index.read_bytes()
+        value = json.loads(original)
+        items = value["artifacts"]
+        stream = next(e for e in items if e["path"].endswith(".stdout.log"))
+        leaf = bad / stream["path"]
+        if case in ("67-entries", "unbound-stream"):
+            data = b'{"version":1,"status":"passed","observed":{"index":32},"effects":[]}\n'
+            path = f"evidence/{hashlib.sha256(data).hexdigest()}.stdout.log"
+            extra = bad / path
+            with extra.open("xb") as output:
+                output.write(data)
+            if case == "67-entries":
+                items.append({"path": path, "size": len(data), "sha256": digest(extra)})
+                items.sort(key=lambda entry: entry["path"])
+                self.assert_index_matches_files(bad, items, 67)
+        elif case == "duplicate":
+            # Leave every original reference intact and stay below the count limit.
+            items.insert(items.index(stream), stream.copy())
+            self.assertLess(len(items), 66)
+        elif case == "declared-oversize":
+            # The verifier must reject the declaration before comparing file bytes.
+            self.assertEqual((leaf.stat().st_size, digest(leaf)), (stream["size"], stream["sha256"]))
+            stream["size"] = limit + 1
+        elif case == "wrong-size":
+            stream["size"] += 1
+        elif case == "oversize":
+            # Keep the in-range declaration. Reject the actual size before hashing.
+            self.assertLessEqual(stream["size"], limit)
+            leaf.write_bytes(b"x" * (limit + 1))
+        elif case == "changed":
+            leaf.write_bytes(b"x" * stream["size"])
+        elif case == "missing":
+            leaf.unlink()
+        elif case == "missing-marker":
+            (bad / "COMPLETE").unlink()
+        elif case == "wrong-marker":
+            marker = bad / "COMPLETE"
+            marker.write_text(json.dumps(dict(json.loads(marker.read_bytes()), plan_sha256="0" * 64)),
+                              encoding="utf-8")
+        elif case == "extra-file":
+            (bad / "unused.json").write_bytes(b"{}")
+        elif case == "missing-ref":
+            # Only the original receipt still requires this stream. No loose file remains.
+            receipt = json.loads((bad / "receipt.json").read_bytes())
+            self.assertIn(stream, receipt["artifact_manifest"])
+            items.remove(stream)
+            leaf.unlink()
+            self.assert_index_matches_files(bad, items, 65)
+        else:
+            self.fail(f"Unknown transfer mutation: {case}")
+        if value != json.loads(original):
+            index.write_text(json.dumps(value), encoding="utf-8")
+        return stream["path"]
+
     def test_invalid_transfers_do_not_repeat_checks(self):
-        root, repo, bundle, _, verify, _ = self.make_bundle()
-        manifest = json.loads((bundle / "manifest.json").read_bytes())
-        marker = (bundle / "COMPLETE").read_bytes()
         profile = json.loads((ROOT / "fixtures/manager-m1/v1/evidence-limits.json").read_bytes())
         self.assertEqual((profile["version"], profile["operation"]), (1, "verify-export"))
-        self.assertEqual(profile["native_profile"], {"checks": 32, "indexed_entries": 66,
-                         "max_leaf_bytes": 1048576, "marker": "COMPLETE", "marker_indexed": False})
+        native = profile["native_profile"]
+        self.assertEqual(native, {
+            "checks": 32, "indexed_entries": 66, "max_bytes_per_indexed_entry": 1048576,
+            "max_plan_bytes": 262144, "max_combined_output_bytes_per_check": 1048576,
+            "marker": "COMPLETE", "marker_indexed": False,
+            "retained_bytes": {"indexed": "sum_entry_sizes", "additional": ["export", "manifest", "COMPLETE"]},
+        })
+        limits = json.loads(completed("capabilities", "--json"))["limits"]
+        self.assertEqual(native["checks"], limits["checks"])
+        self.assertEqual(native["max_plan_bytes"], limits["plan_bytes"])
+        self.assertEqual(native["max_combined_output_bytes_per_check"], limits["combined_output_bytes_per_check"])
         expected = profile["refusal"]
         self.assertEqual(expected, {"exit": 2, "status": "blocked", "verdict": "blocked", "additional_check_runs": 0})
-        self.assertEqual(set(profile["error_contains"]), {
+        exact, with_path = profile["error_equals"], profile["error_contains"]
+        self.assertEqual(set(with_path), {"wrong-size", "changed", "missing"})
+        self.assertTrue(exact.keys().isdisjoint(with_path))
+        cases = exact | with_path
+        self.assertEqual(set(cases), {
             "67-entries", "duplicate", "declared-oversize", "oversize", "wrong-size", "changed", "missing",
             "missing-marker", "wrong-marker", "extra-file", "unbound-stream", "missing-ref",
         })
-        for case, reason in profile["error_contains"].items():
+        maximum = self.make_bundle()
+        for case, reason in cases.items():
             with self.subTest(case=case):
+                sample = self.make_bundle(1) if case == "duplicate" else maximum
+                root, repo, bundle, _, verify, _ = sample
+                ledger = repo / ".observations"
+                before = ledger.read_bytes()
                 bad = root / case
                 shutil.copytree(bundle, bad)
-                index = bad / "manifest.json"
-                value = json.loads(index.read_bytes())
-                items = value["artifacts"]
-                stream = next(e for e in items if e["path"].endswith(".stdout.log"))
-                leaf = bad / stream["path"]
-                if case == "67-entries":
-                    items.append(dict(stream, path="evidence/extra.stdout.log"))
-                elif case == "duplicate":
-                    items[-1] = items[0]
-                elif case == "declared-oversize":
-                    stream["size"] = 1048577
-                elif case == "wrong-size":
-                    stream["size"] += 1
-                elif case == "oversize":
-                    leaf.write_bytes(b"x" * 1048577)
-                elif case == "changed":
-                    leaf.write_bytes(b"x" * stream["size"])
-                elif case == "missing":
-                    leaf.unlink()
-                elif case == "missing-marker":
-                    (bad / "COMPLETE").unlink()
-                elif case == "wrong-marker":
-                    (bad / "COMPLETE").write_text(json.dumps(dict(json.loads(marker), plan_sha256="0" * 64)),
-                                                  encoding="utf-8")
-                elif case == "extra-file":
-                    (bad / "unused.json").write_bytes(b"{}")
-                elif case == "unbound-stream":
-                    (bad / "evidence" / ("0" * 64 + ".stdout.log")).write_bytes(b"unbound")
-                elif case == "missing-ref":
-                    items.remove(stream)
-                if value != manifest:
-                    index.write_text(json.dumps(value), encoding="utf-8")
+                stream_path = self.mutate(bad, case, native["max_bytes_per_indexed_entry"])
                 result = command("verify-export", "--bundle", bad, *verify)
+                self.assertEqual(ledger.read_bytes(), before)
+                self.assertFalse((bad / ".observations").exists())
                 self.assertEqual(result.returncode, expected["exit"], result.stdout)
                 error = json.loads(result.stdout)
                 self.assertEqual(error["status"], expected["status"])
                 self.assertEqual(error["verdict"], expected["verdict"])
-                self.assertIn(reason, error["error"])
-        self.assertEqual((repo / ".observations").read_text().splitlines(), list(map(str, range(32))))
+                if case in with_path:
+                    self.assertIn(reason, error["error"])
+                    self.assertIn(stream_path, error["error"])
+                else:
+                    self.assertEqual(error["error"], reason)

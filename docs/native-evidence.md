@@ -161,12 +161,20 @@ the actual TaskAlong candidate and matching independent receipts.
 
 ## Manager evidence profiles
 
-For the native Manager format-1 handoff, retain the original export, manifest
-and completion marker and every indexed entry. Charge each retained byte to
-the applicable budget. The manifest's index contains the plan, receipt and
-up to 64 distinct streams. The `COMPLETE` marker is outside that index.
-The native verifier checks its state and plan identity. The retaining
-consumer must also bind the original marker bytes to its own receipt.
+For the native Manager format-1 handoff, add the sizes of the indexed files
+once each (plan, receipt and up to 64 distinct streams). Then add the byte
+lengths of the original export, manifest and `COMPLETE` marker. These three
+files are outside the 66-entry index. Include all of them in the retention
+budget. Any other retained inputs also consume storage.
+
+The verifier limits each indexed file to 1 MiB (1,048,576 bytes). The plan
+has a tighter limit of 256 KiB. A check's stdout and stderr together must
+fit in 1 MiB. An oversized declaration is refused before comparing the
+entry with the file. With an in-range declaration, the verifier checks the
+file size before hashing. Duplicate paths have a separate diagnostic.
+
+The verifier checks the completion marker's state and plan identity. The
+retaining consumer must also bind the original marker bytes to its own receipt.
 
 Manager's format-0 operator record has 16 top-level artifact slots of up
 to 1 MiB each. It records an operator attestation. It cannot establish
@@ -186,8 +194,11 @@ relocation, and checks refusal at the count and byte limits. It also checks
 that reading the bundle never dispatches another observation.
 
 The [machine-readable limits and refusal cases](../fixtures/manager-m1/v1/evidence-limits.json)
-identify the mutation, expected exit, status and diagnostic substring for
-each copy of the maximum bundle. The substrings describe this verifier
-revision. Consumers should rely on the exit status and typed result for
-control flow. Extra files, unbound streams and a missing index reference
-must block verification even if every remaining hash is correct.
+describe each mutation, exit, status, verdict and diagnostic for this verifier
+revision. Use the typed result and exit status for control flow. The duplicate
+case repeats a valid path in a one-check bundle with room in its index.
+The other cases start from the maximum bundle. The 67th entry points to
+a real stream with a matching size and digest. Leaving that stream off the
+index tests an unbound file. Removing an indexed stream and its file while
+keeping the original receipt tests a missing reference. Each refusal must
+leave the check ledger unchanged.
