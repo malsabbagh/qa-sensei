@@ -8,7 +8,7 @@ observation of 725 cents at both Git revisions. The baseline failed this criteri
 printing and persisting 325 cents.
 Multiplying by quantity produces the expected 725 cents. Each run appended one
 invoice. The commits belong to the local product fixture. The joint pilot on a
-TaskAlong candidate is pending.
+real Code Sensei candidate remains separate.
 
 | Directory | Product commit | QA verdict | SHA-256 of exact export bytes |
 | --- | --- | --- | --- |
@@ -68,3 +68,25 @@ directory, its export digest above and plan digest
 `5349c0a51a645f5dc494cec981c46dff3bc0700083d8ba8b78e956130e866541`.
 The baseline export is valid and its gate exits 1 for the observed failed
 criterion. See the [consumer contract](../../../docs/native-evidence.md).
+
+## Cross-product vectors
+
+Use [vectors.json](vectors.json) from a trusted, pinned checkout. Its version
+describes this fixture index only. The native candidate and export stay at v1.
+Each case names its directory. The six SHA-256 values cover original file
+bytes, including the final newline when present. The manifest supplies the
+remaining stream digests. Keep the original completion marker separate.
+
+For `candidate_normalized_sha256`, encode the parsed candidate as compact
+sorted UTF-8 JSON with finite numbers, unescaped Unicode and no final newline.
+The same rule applies to the fixture path-to-digest map, environment object
+and empty untracked list. Compare the whole candidate, including its source
+path. Never follow the historical checkout or executable paths.
+
+Both checks exited 0 and both exports verify with exit 0. The baseline gate
+exits 1 with a failed observation. A consumer can use that observation for
+an explicitly expected failing baseline only. The candidate gate exits 0
+with a passed observation. An incomplete required check yields gate exit 2
+and cannot satisfy either case. The installed handoff tests compare the
+native verifier to an independent standard-library reader, exercise changed
+identities and refuse unsupported live source profiles.
