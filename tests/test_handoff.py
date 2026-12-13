@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from qualify_invoice import ROOT, TASK_SUITE, collect_pair, command, completed, digest, git
+from qualify_invoice import FIXTURE, ROOT, TASK_SUITE, collect_pair, command, completed, digest, freeze, git
 
 
 GOLDEN = ROOT / "fixtures" / "manager-m1" / "v1"
@@ -83,8 +83,37 @@ class NativeHandoff(unittest.TestCase):
                 self.assertEqual((check["id"], check["outcome"]), (case["check_id"], case["outcome"]))
                 self.assertEqual(check["observed"]["printed_total_cents"], case["observed_cents"])
                 self.assertEqual(export["verdict"], case["verdict"])
+                self.assertEqual(vectors["proposed_result"]["by_verdict"][export["verdict"]],
+                                 {"assessment": case["verdict"], "gate_exit": case["gate_exit"]})
                 gate = completed("gate", "--bundle", out / "bundle", code=case["gate_exit"])
                 self.assertEqual(json.loads(gate)["verdict"], case["verdict"])
+
+    def test_verified_incomplete_export_is_not_a_behavioral_pass(self):
+        mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
+        self.assertEqual((mapping["schema"], mapping["task_role"]), ("sensei.result/1.0", "qa"))
+        self.assertEqual(mapping["by_verdict"]["incomplete"], {"assessment": "incomplete", "gate_exit": 2})
+        self.assertEqual(mapping["verified_export_exit"], 0)
+        repo = self.root / "product"
+        shutil.copytree(FIXTURE / "product", repo)
+        (repo / "invoice.py").write_text("raise SystemExit(5)\n", encoding="utf-8")
+        git(repo, "init", "--object-format=sha1", "-q")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "No usable invoice observation")
+        out = self.root / "result"
+        completed(*freeze(repo, out))
+        candidate = out / "candidate.json"
+        completed("candidate", "--plan", out / "plan.json", "--base-commit", git(repo, "rev-parse", "HEAD"),
+                  "--out", candidate)
+        raw = completed("export", "--bundle", out / "bundle", "--candidate", candidate, *TASK_SUITE)
+        (out / "export.json").write_bytes(raw)
+        replay = verify(out, digest(out / "plan.json"), digest(out / "export.json"))
+        self.assertEqual((replay.returncode, replay.stdout), (mapping["verified_export_exit"], raw))
+        result = json.loads(raw)
+        check, = result["checks"]
+        self.assertEqual((result["execution_status"], result["verdict"], check["outcome"]),
+                         ("completed", "incomplete", "blocked"))
+        gate = completed("gate", "--bundle", out / "bundle", code=mapping["by_verdict"]["incomplete"]["gate_exit"])
+        self.assertEqual(json.loads(gate)["verdict"], "incomplete")
 
     def test_live_source_profile_refuses_dirty_untracked_links_and_sha256(self):
         for kind, reason in (("dirty", "bytes differ from HEAD"), ("untracked", "untracked files"),

@@ -90,3 +90,16 @@ with a passed observation. An incomplete required check yields gate exit 2
 and cannot satisfy either case. The installed handoff tests compare the
 native verifier to an independent standard-library reader, exercise changed
 identities and refuse unsupported live source profiles.
+
+## Proposed result mapping
+
+The `proposed_result` section maps a limited set of fields for the future
+`sensei.result/1.0` adapter. It does not change the closed native export.
+An executed verifier can return the original bytes for all three verdicts.
+Preserve `execution_status` as execution, `verdict` as assessment and each
+check ID and outcome as a criterion with its retained evidence. A blocked
+invoice observation can leave execution completed and assessment incomplete.
+Never derive effect certainty, accounting, command identity or acceptance
+from the verifier exit. If the owner cannot supply the remaining evidence,
+hold the projection. A malformed, stale or incomplete transfer is a verifier
+refusal and cannot stand in for a verified incomplete assessment.

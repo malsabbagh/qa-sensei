@@ -43,5 +43,30 @@
       "verify_exit": 0,
       "gate_exit": 0
     }
+  },
+  "proposed_result": {
+    "schema": "sensei.result/1.0",
+    "task_role": "qa",
+    "fields": {
+      "execution": "execution_status",
+      "assessment": "verdict",
+      "criteria[].id": "checks[].id",
+      "criteria[].outcome": "checks[].outcome"
+    },
+    "by_verdict": {
+      "passed": {
+        "assessment": "passed",
+        "gate_exit": 0
+      },
+      "failed": {
+        "assessment": "failed",
+        "gate_exit": 1
+      },
+      "incomplete": {
+        "assessment": "incomplete",
+        "gate_exit": 2
+      }
+    },
+    "verified_export_exit": 0
   }
 }
