@@ -158,3 +158,29 @@ dispatch refusal and replay after removing access to the producing checkout.
 The [pinned golden pair](../fixtures/manager-m1/v1/README.md) comes from the
 earlier native producer. The joint TaskAlong/ReviewSensei/Manager pilot needs
 the actual TaskAlong candidate and matching independent receipts.
+
+## Manager evidence profiles
+
+For the native Manager format-1 handoff, retain the original export, manifest
+and completion marker and every indexed entry. Charge each retained byte to
+the applicable budget. The manifest's index contains the plan, receipt and
+up to 64 distinct streams. The `COMPLETE` marker is outside that index.
+The native verifier checks its state and plan identity. The retaining
+consumer must also bind the original marker bytes to its own receipt.
+
+Manager's format-0 operator record has 16 top-level artifact slots of up
+to 1 MiB each. It records an operator attestation. It cannot establish
+complete native evidence from a manifest without its referenced files.
+Refuse a full-evidence claim if the selected profile cannot preserve every
+required byte. Never truncate the index to fit the slot count.
+
+A proposed `sensei.result/1.0` projection can reference verified roots when
+the consumer also retains and checks the full dependency set separately.
+An inline-only consumer must count every required file against its own
+limits and refuse an unsupported transfer. The original native records
+remain authoritative.
+
+The installed test in `tests/test_evidence_bounds.py` generates 32 distinct
+stdout/stderr pairs from a local fixture, verifies 66 indexed entries after
+relocation, and checks refusal at the count and byte limits. It also checks
+that reading the bundle never dispatches another observation.
