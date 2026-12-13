@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "producer_commit": "83d1d97878b07d700a66c823648a5f0be4040b87",
+  "candidate_schema": "sensei.candidate/1.0",
+  "export_schema": "sensei.qa/1.0",
+  "workflow_id": "cart-pilot",
+  "task_id": "qa",
+  "suite": "invoice-total",
+  "cases": {
+    "baseline": {
+      "candidate_normalized_sha256": "068895c58f7d0debfbb1be5aa4969aca00ac715bc5efdce85e212ed71409c7e9",
+      "sha256": {
+        "candidate.json": "aec551f14259880def4e7251b60331f6533ba807fec0d9925986e17056e71115",
+        "export.json": "bd714e088be5269cd43833e945d8c5e25d7b30f75f6bdc607d50dc3ac6618c59",
+        "bundle/plan.json": "5349c0a51a645f5dc494cec981c46dff3bc0700083d8ba8b78e956130e866541",
+        "bundle/receipt.json": "a1ad348dbfcf3d027626370ac420ee718fdaba6274bf667da4cb6e2897e8f819",
+        "bundle/manifest.json": "66a88a8482867191b61ec012eac403aa284c88c56f3785a867f003541e8a13a7",
+        "bundle/COMPLETE": "196b32c2beb720163d386bd9365f49dce26f3eb3a4de614f07906783c9df0b60"
+      },
+      "check_id": "invoice-total",
+      "check_exit": 0,
+      "outcome": "failed",
+      "observed_cents": 325,
+      "verdict": "failed",
+      "verify_exit": 0,
+      "gate_exit": 1
+    },
+    "candidate": {
+      "candidate_normalized_sha256": "f2c78c08552a70fa77ebcbf444e83925cd5dfe776dc799bb42fff934693203a9",
+      "sha256": {
+        "candidate.json": "dcfba427feff25022ffd8f40ece95a957d0ce03daf53a894394c7aea29868e63",
+        "export.json": "a5f572467ed185a4102ca7caa0dca651895097df5575819a12fddfe33e3fc603",
+        "bundle/plan.json": "c035d22aab10b221b23153328a3067514f89b4ab46dc542981450457d85f459e",
+        "bundle/receipt.json": "3468e196c74b5ca90697328fe64aa12cd05d1e0027b6cd91274e12c9a994220a",
+        "bundle/manifest.json": "1f60ce88515f93919e85a3bcbb86560e0cf6d59b9794b6d1d36c86dd843bca0c",
+        "bundle/COMPLETE": "3de4e6dd07de3e3aae1f845d4cdc830bc5e0a76bf3b9249365650ddd9181556d"
+      },
+      "check_id": "invoice-total",
+      "check_exit": 0,
+      "outcome": "passed",
+      "observed_cents": 725,
+      "verdict": "passed",
+      "verify_exit": 0,
+      "gate_exit": 0
+    }
+  },
+  "proposed_result": {
+    "schema": "sensei.result/1.0",
+    "task_role": "qa",
+    "fields": {
+      "execution": "execution_status",
+      "assessment": "verdict",
+      "criteria[].id": "checks[].id",
+      "criteria[].outcome": "checks[].outcome"
+    },
+    "by_verdict": {
+      "passed": {
+        "assessment": "passed",
+        "gate_exit": 0
+      },
+      "failed": {
+        "assessment": "failed",
+        "gate_exit": 1
+      },
+      "incomplete": {
+        "assessment": "incomplete",
+        "gate_exit": 2
+      }
+    },
+    "verified_export_exit": 0
+  }
+}

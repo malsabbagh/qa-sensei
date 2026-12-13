@@ -3,10 +3,11 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 
-from qualify_invoice import ROOT, TASK_SUITE, collect_pair, command, completed, digest, git
+from qualify_invoice import FIXTURE, ROOT, TASK_SUITE, collect_pair, command, completed, digest, freeze, git
 
 
 GOLDEN = ROOT / "fixtures" / "manager-m1" / "v1"
@@ -35,6 +36,117 @@ class NativeHandoff(unittest.TestCase):
         self.assertEqual(record["status"], "blocked")
         if reason:
             self.assertIn(reason, record["error"])
+
+    def test_m1_vectors_match_native_verification_and_independent_reader(self):
+        vectors = json.loads((GOLDEN / "vectors.json").read_bytes())
+        self.assertEqual(vectors["version"], 1)
+        self.assertEqual(set(vectors["cases"]), set(PINS))
+        self.assertIn(vectors["producer_commit"], (GOLDEN / "README.md").read_text(encoding="utf-8"))
+        self.assertEqual((vectors["candidate_schema"], vectors["export_schema"]),
+                         ("sensei.candidate/1.0", "sensei.qa/1.0"))
+
+        # The independent reader uses only the documented v1 JSON profile and files.
+        def normalized(value):
+            raw = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+        for name, case in vectors["cases"].items():
+            with self.subTest(name=name):
+                out = GOLDEN / name
+                plan_sha, export_sha = PINS[name]
+                paths = ("candidate.json", "export.json", "bundle/plan.json", "bundle/receipt.json",
+                         "bundle/manifest.json", "bundle/COMPLETE")
+                self.assertEqual(case["sha256"], {p: digest(out / p) for p in paths})
+                self.assertEqual((case["sha256"]["bundle/plan.json"], case["sha256"]["export.json"]),
+                                 (plan_sha, export_sha))
+                plan = json.loads((out / "bundle/plan.json").read_bytes())
+                candidate = json.loads((out / "candidate.json").read_bytes())
+                fixtures = {f["path"]: f["sha256"] for c in plan["checks"] for f in c["fixtures"]}
+                self.assertEqual(candidate["schema"], vectors["candidate_schema"])
+                self.assertEqual(candidate["fixture_sha256"], normalized(fixtures))
+                self.assertEqual(candidate["environment_sha256"], normalized(plan["environment"]))
+                self.assertEqual(candidate["untracked_sha256"], normalized([]))
+                self.assertEqual(normalized(candidate), case["candidate_normalized_sha256"])
+                self.assertNotEqual(case["candidate_normalized_sha256"], case["sha256"]["candidate.json"])
+
+                replay = verify(out, plan_sha, export_sha)
+                self.assertEqual(replay.returncode, case["verify_exit"])
+                self.assertEqual(replay.stdout, (out / "export.json").read_bytes())
+                export = json.loads(replay.stdout)
+                self.assertEqual(export["schema"], vectors["export_schema"])
+                self.assertEqual(export["candidate"], candidate)
+                for field in ("workflow_id", "task_id", "suite"):
+                    self.assertEqual(export[field], vectors[field])
+                check, = export["checks"]
+                native, = json.loads((out / "bundle/receipt.json").read_bytes())["checks"]
+                self.assertEqual(native["exit_code"], case["check_exit"])
+                self.assertEqual((check["id"], check["outcome"]), (case["check_id"], case["outcome"]))
+                self.assertEqual(check["observed"]["printed_total_cents"], case["observed_cents"])
+                self.assertEqual(export["verdict"], case["verdict"])
+                self.assertEqual(vectors["proposed_result"]["by_verdict"][export["verdict"]],
+                                 {"assessment": case["verdict"], "gate_exit": case["gate_exit"]})
+                gate = completed("gate", "--bundle", out / "bundle", code=case["gate_exit"])
+                self.assertEqual(json.loads(gate)["verdict"], case["verdict"])
+
+    def test_verified_incomplete_export_is_not_a_behavioral_pass(self):
+        mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
+        self.assertEqual((mapping["schema"], mapping["task_role"]), ("sensei.result/1.0", "qa"))
+        self.assertEqual(mapping["by_verdict"]["incomplete"], {"assessment": "incomplete", "gate_exit": 2})
+        self.assertEqual(mapping["verified_export_exit"], 0)
+        repo = self.root / "product"
+        shutil.copytree(FIXTURE / "product", repo)
+        (repo / "invoice.py").write_text("raise SystemExit(5)\n", encoding="utf-8")
+        git(repo, "init", "--object-format=sha1", "-q")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "No usable invoice observation")
+        out = self.root / "result"
+        completed(*freeze(repo, out))
+        candidate = out / "candidate.json"
+        completed("candidate", "--plan", out / "plan.json", "--base-commit", git(repo, "rev-parse", "HEAD"),
+                  "--out", candidate)
+        raw = completed("export", "--bundle", out / "bundle", "--candidate", candidate, *TASK_SUITE)
+        (out / "export.json").write_bytes(raw)
+        replay = verify(out, digest(out / "plan.json"), digest(out / "export.json"))
+        self.assertEqual((replay.returncode, replay.stdout), (mapping["verified_export_exit"], raw))
+        result = json.loads(raw)
+        check, = result["checks"]
+        self.assertEqual((result["execution_status"], result["verdict"], check["outcome"]),
+                         ("completed", "incomplete", "blocked"))
+        gate = completed("gate", "--bundle", out / "bundle", code=mapping["by_verdict"]["incomplete"]["gate_exit"])
+        self.assertEqual(json.loads(gate)["verdict"], "incomplete")
+
+    def test_live_source_profile_refuses_dirty_untracked_links_and_sha256(self):
+        for kind, reason in (("dirty", "bytes differ from HEAD"), ("untracked", "untracked files"),
+                             ("symlink", "symlink or gitlink"), ("gitlink", "symlink or gitlink"),
+                             ("sha256", "candidate_commit")):
+            with self.subTest(kind=kind):
+                repo = self.root / kind
+                repo.mkdir()
+                git(repo, "init", "--object-format=" + ("sha256" if kind == "sha256" else "sha1"), "-q")
+                checker = repo / "check.py"
+                checker.write_text("raise AssertionError('planning never executes a check')\n", encoding="utf-8")
+                git(repo, "add", "check.py")
+                git(repo, "commit", "-qm", "Clean source")
+                if kind == "dirty":
+                    checker.write_text("raise AssertionError('changed')\n", encoding="utf-8")
+                elif kind == "untracked":
+                    (repo / "extra").touch()
+                elif kind == "symlink":
+                    (repo / "linked").symlink_to("check.py")
+                    git(repo, "add", "linked")
+                    git(repo, "commit", "-qm", "Tracked symlink")
+                elif kind == "gitlink":
+                    git(repo, "update-index", "--add", "--cacheinfo", "160000", git(repo, "rev-parse", "HEAD"), "sub")
+                    git(repo, "commit", "-qm", "Tracked gitlink")
+                spec = {"version": 1, "workflow_id": "source-profile", "repository": str(repo),
+                        "candidate_commit": git(repo, "rev-parse", "HEAD"),
+                        "checks": [{"id": "check", "required": True, "argv": [sys.executable, "check.py"],
+                                    "expected": {}, "fixtures": ["check.py"], "timeout_seconds": 10}]}
+                source = self.root / (kind + ".json")
+                source.write_text(json.dumps(spec), encoding="utf-8")
+                plan = self.root / (kind + "-plan.json")
+                self.assert_refused(command("plan", "--spec", source, "--out", plan), reason)
+                self.assertFalse(plan.exists())
 
     def test_versioned_goldens_preserve_exact_bytes(self):
         readme = (GOLDEN / "README.md").read_text(encoding="utf-8")
