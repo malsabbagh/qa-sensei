@@ -543,8 +543,10 @@ def verify_bundle(bundle):
         raise E('completion marker plan mismatch')
     arts = {}
     for e in man['artifacts']:
-        if e['path'] in arts or e['size'] > CAP:
-            raise E('invalid or oversized artifact')
+        if e['path'] in arts:
+            raise E('duplicate artifact path')
+        if e['size'] > CAP:
+            raise E('declared artifact size exceeds byte limit')
         actual = art_entry(bundle, e['path'], limit=CAP)
         if actual != e:
             raise E('artifact hash mismatch: ' + e['path'])

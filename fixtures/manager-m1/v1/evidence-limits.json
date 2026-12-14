@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "operation": "verify-export",
+  "native_profile": {
+    "checks": 32,
+    "indexed_entries": 66,
+    "max_bytes_per_indexed_entry": 1048576,
+    "max_plan_bytes": 262144,
+    "max_combined_output_bytes_per_check": 1048576,
+    "marker": "COMPLETE",
+    "marker_indexed": false,
+    "retained_bytes": {
+      "indexed": "sum_entry_sizes",
+      "additional": ["export", "manifest", "COMPLETE"]
+    }
+  },
+  "refusal": {
+    "exit": 2,
+    "status": "blocked",
+    "verdict": "blocked",
+    "additional_check_runs": 0
+  },
+  "error_equals": {
+    "67-entries": "manifest.artifacts has an invalid length",
+    "duplicate": "duplicate artifact path",
+    "declared-oversize": "declared artifact size exceeds byte limit",
+    "oversize": "artifact exceeds retained byte limit",
+    "missing-marker": "unfinished bundle",
+    "wrong-marker": "completion marker plan mismatch",
+    "extra-file": "unexpected file in transferred bundle",
+    "unbound-stream": "unexpected file in transferred evidence",
+    "missing-ref": "receipt artifact manifest mismatch"
+  },
+  "error_contains": {
+    "wrong-size": "artifact hash mismatch",
+    "changed": "artifact hash mismatch",
+    "missing": "[Errno 2]"
+  }
+}

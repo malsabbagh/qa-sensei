@@ -158,3 +158,47 @@ dispatch refusal and replay after removing access to the producing checkout.
 The [pinned golden pair](../fixtures/manager-m1/v1/README.md) comes from the
 earlier native producer. The joint TaskAlong/ReviewSensei/Manager pilot needs
 the actual TaskAlong candidate and matching independent receipts.
+
+## Manager evidence profiles
+
+For the native Manager format-1 handoff, add the sizes of the indexed files
+once each (plan, receipt and up to 64 distinct streams). Then add the byte
+lengths of the original export, manifest and `COMPLETE` marker. These three
+files are outside the 66-entry index. Include all of them in the retention
+budget. Any other retained inputs also consume storage.
+
+The verifier limits each indexed file to 1 MiB (1,048,576 bytes). The plan
+has a tighter limit of 256 KiB. A check's stdout and stderr together must
+fit in 1 MiB. An oversized declaration is refused before comparing the
+entry with the file. With an in-range declaration, the verifier checks the
+file size before hashing. Duplicate paths have a separate diagnostic.
+
+The verifier checks the completion marker's state and plan identity. The
+retaining consumer must also bind the original marker bytes to its own receipt.
+
+Manager's format-0 operator record has 16 top-level artifact slots of up
+to 1 MiB each. It records an operator attestation. It cannot establish
+complete native evidence from a manifest without its referenced files.
+Refuse a full-evidence claim if the selected profile cannot preserve every
+required byte. Never truncate the index to fit the slot count.
+
+A proposed `sensei.result/1.0` projection can reference verified roots when
+the consumer also retains and checks the full dependency set separately.
+An inline-only consumer must count every required file against its own
+limits and refuse an unsupported transfer. The original native records
+remain authoritative.
+
+The installed test in `tests/test_evidence_bounds.py` generates 32 distinct
+stdout/stderr pairs from a local fixture, verifies 66 indexed entries after
+relocation, and checks refusal at the count and byte limits. It also checks
+that reading the bundle never dispatches another observation.
+
+The [machine-readable limits and refusal cases](../fixtures/manager-m1/v1/evidence-limits.json)
+describe each mutation, exit, status, verdict and diagnostic for this verifier
+revision. Use the typed result and exit status for control flow. The duplicate
+case repeats a valid path in a one-check bundle with room in its index.
+The other cases start from the maximum bundle. The 67th entry points to
+a real stream with a matching size and digest. Leaving that stream off the
+index tests an unbound file. Removing an indexed stream and its file while
+keeping the original receipt tests a missing reference. Each refusal must
+leave the check ledger unchanged.
