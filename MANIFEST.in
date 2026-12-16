@@ -10,3 +10,4 @@ recursive-include fixtures/manager-m1/v1/candidate candidate.json export.json CO
 include tests/qualify_invoice.py tests/test_contracts.py tests/test_handoff.py tests/test_product.py
 include tests/test_evidence_bounds.py
 include fixtures/manager-m1/v1/evidence-limits.json
+include tests/qualify_manager.py tests/qualify_manager_bounds.py

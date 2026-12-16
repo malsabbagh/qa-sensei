@@ -22,8 +22,8 @@ print("diagnostic", index, file=sys.stderr)
 """
 
 
-class EvidenceBounds(unittest.TestCase):
-    def make_bundle(self, check_count=32):
+class BundleFixture(unittest.TestCase):
+    def make_bundle(self, check_count=32, *, task_id="qa"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -54,7 +54,7 @@ class EvidenceBounds(unittest.TestCase):
         candidate, bundle = root / "candidate.json", root / "bundle"
         completed("candidate", "--plan", plan, "--base-commit", head, "--out", candidate)
         completed("run", "--plan", plan, "--plan-sha256", plan_sha, "--out", bundle)
-        binding = ("--candidate", candidate, "--task-id", "qa", "--suite", "closure")
+        binding = ("--candidate", candidate, "--task-id", task_id, "--suite", "closure")
         export = root / "export.json"
         export.write_bytes(completed("export", "--bundle", bundle, *binding))
         verify = ("--export", export, "--export-sha256", digest(export), "--plan-sha256", plan_sha, *binding)
@@ -70,27 +70,6 @@ class EvidenceBounds(unittest.TestCase):
         for item in entries:
             path = bundle / item["path"]
             self.assertEqual((path.stat().st_size, digest(path)), (item["size"], item["sha256"]))
-
-    def test_maximum_native_closure_survives_relocation(self):
-        root, repo, bundle, export, verify, plan_sha = self.make_bundle()
-        manifest = json.loads((bundle / "manifest.json").read_bytes())
-        self.assert_index_matches_files(bundle, manifest["artifacts"], 66)
-        marker = (bundle / "COMPLETE").read_bytes()
-        self.assertEqual(json.loads(marker)["plan_sha256"], plan_sha)
-        self.assertEqual(json.loads(export.read_bytes())["coverage"], {"required": 32, "executed": 32, "not_run": 0})
-
-        # Transfer the evidence, then remove access to the original checkout and bundle.
-        transferred = root / "transferred"
-        shutil.copytree(bundle, transferred)
-        repo.rename(root / "retired")
-        bundle.rename(root / "original")
-        for _ in range(2):
-            self.assertEqual(completed("verify-export", "--bundle", transferred, *verify), export.read_bytes())
-            gate = json.loads(completed("gate", "--bundle", transferred))
-            self.assertEqual(gate["verdict"], "passed")
-        self.assertEqual((transferred / "COMPLETE").read_bytes(), marker)
-
-        self.assertEqual((root / "retired/.observations").read_text().splitlines(), list(map(str, range(32))))
 
     def mutate(self, bad, case, limit):
         index = bad / "manifest.json"
@@ -147,6 +126,29 @@ class EvidenceBounds(unittest.TestCase):
         if value != json.loads(original):
             index.write_text(json.dumps(value), encoding="utf-8")
         return stream["path"]
+
+
+class EvidenceBounds(BundleFixture):
+    def test_maximum_native_closure_survives_relocation(self):
+        root, repo, bundle, export, verify, plan_sha = self.make_bundle()
+        manifest = json.loads((bundle / "manifest.json").read_bytes())
+        self.assert_index_matches_files(bundle, manifest["artifacts"], 66)
+        marker = (bundle / "COMPLETE").read_bytes()
+        self.assertEqual(json.loads(marker)["plan_sha256"], plan_sha)
+        self.assertEqual(json.loads(export.read_bytes())["coverage"], {"required": 32, "executed": 32, "not_run": 0})
+
+        # Transfer the evidence, then remove access to the original checkout and bundle.
+        transferred = root / "transferred"
+        shutil.copytree(bundle, transferred)
+        repo.rename(root / "retired")
+        bundle.rename(root / "original")
+        for _ in range(2):
+            self.assertEqual(completed("verify-export", "--bundle", transferred, *verify), export.read_bytes())
+            gate = json.loads(completed("gate", "--bundle", transferred))
+            self.assertEqual(gate["verdict"], "passed")
+        self.assertEqual((transferred / "COMPLETE").read_bytes(), marker)
+
+        self.assertEqual((root / "retired/.observations").read_text().splitlines(), list(map(str, range(32))))
 
     def test_invalid_transfers_do_not_repeat_checks(self):
         profile = json.loads((ROOT / "fixtures/manager-m1/v1/evidence-limits.json").read_bytes())

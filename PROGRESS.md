@@ -1,6 +1,15 @@
 # Progress
 
-Snapshot: November 29, 2026. This is an alpha source component.
+This is an alpha source component.
+
+## December 16, 2026: installed Manager replay
+
+[Q2 qualification](docs/manager-q2.md) reproduced both the failing baseline
+and passing candidate from the same journal after the producer disappeared.
+An installed QA and Manager pair recovered both original exports byte for byte,
+with no new dispatches. The separate import controls accepted 66 indexed files
+and blocked all 15 malformed transfers. This is a deterministic fixture, not
+a live provider run or a qualification of the final four-tool environment.
 
 ## Portable QA qualification
 
@@ -26,9 +35,8 @@ interrupts delivery of a completed report and retrieves the same verdict twice.
 | Hosted Ubuntu, Python 3.11 and 3.14 | Both installed test suites passed at `3822319`. [Pull request run](https://github.com/malsabbagh/qa-sensei/actions/runs/46275369076) |
 
 The package declares Python 3.11 or newer. Qualification above covers the listed
-OS and interpreter combinations. The current scope covers trusted POSIX Python checks. Manager import/reconciliation and the
-joint TaskAlong and ReviewSensei candidate pilot require the other components'
-own receipts. The [native handoff contract](docs/native-evidence.md) lists the
+OS and interpreter combinations. The current scope covers trusted POSIX Python checks.
+The joint live candidate pilot still requires the other components' receipts. The [native handoff contract](docs/native-evidence.md) lists the
 complete invocation, exit codes, supported execution profile and retention limits.
 
 ## Implemented
