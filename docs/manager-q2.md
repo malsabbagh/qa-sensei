@@ -10,6 +10,9 @@ the QA bundles and the other tools. A correct replay must reproduce a real
 These are source builds, not package registry releases. This run used macOS
 arm64 (Darwin 25.5.0), CPython 3.14.6, build 1.6.1, setuptools 84.0.0 and
 `SOURCE_DATE_EPOCH=1700000000`. Record fresh hashes on every build.
+The timestamp pins wheel packaging, not the producer’s observations.
+The reader passes through this setting and `PYTHONHASHSEED` when supplied.
+It excludes `PYTHONPATH` to keep imports on the installed wheels.
 
 | Installed pair | Merged source | Wheel SHA-256 |
 | --- | --- | --- |
@@ -114,7 +117,8 @@ The [installed import control](../tests/qualify_manager_bounds.py) uses
 Manager's native `plan`, `init` and `dispatch` with an existing QA transfer.
 Small and full transfers passed. The full index held 66 files, including
 64 distinct streams. All [12 malformed transfers](../fixtures/manager-m1/v1/evidence-limits.json),
-including a real 67th entry, and three repinned exports with changed task,
-suite or candidate were blocked. No additional check ran. The separate
-format-0 test accepted 16 top-level artifacts as operator evidence only
-and refused 17. None of these cases grants current checkout readiness.
+including a real 67th entry, and five repinned exports were blocked. The
+latter changed the task, suite, both commit fields together, or each commit
+field independently. No additional check ran. The separate format-0 test
+accepted 16 top-level artifacts as operator evidence only and refused 17.
+None of these cases grants current checkout readiness.

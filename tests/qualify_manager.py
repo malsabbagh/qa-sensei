@@ -22,9 +22,13 @@ def digest(raw):
 
 def run(tool, operation, *args, cwd, code=0):
     scripts = Path(sysconfig.get_path("scripts"))
-    env = {k: os.environ[k] for k in ("HOME", "TMPDIR", "LANG", "PATH") if k in os.environ}
+    # Keep reproducibility settings, but do not let PYTHONPATH select an uninstalled checkout.
+    allowed = ("HOME", "TMPDIR", "LANG", "PATH", "SOURCE_DATE_EPOCH", "PYTHONHASHSEED")
+    env = {k: os.environ[k] for k in allowed if k in os.environ}
     env["PATH"] = str(scripts) + os.pathsep + env.get("PATH", os.defpath)
-    result = subprocess.run([scripts / tool, operation, *args], cwd=cwd, capture_output=True, timeout=60, env=env)
+    # The export contract covers raw stdout, including line endings. Never decode or strip it.
+    result = subprocess.run([scripts / tool, operation, *args], cwd=cwd, capture_output=True,
+                            text=False, timeout=60, env=env)
     require(result.returncode == code, f"{tool} {operation}: exit {result.returncode}, expected {code}")
     return result.stdout
 
@@ -74,15 +78,23 @@ def replay_side(db, row, settings, other_candidate, verdict, observation, gate_e
             "--plan-sha256", settings["plan_sha256"])
     binding = ("--candidate", expected, "--task-id", task, "--suite", settings["suite"])
     verified = run("qa-sensei", "verify-export", *args, *binding, cwd=folder)
-    require(verified == original, "Verifier must return the exact original export")
+    require(isinstance(verified, bytes) and verified == original, "Verifier must return the exact original export")
     data = json.loads(verified)
     check, = data["checks"]
     require(data["candidate"] == candidate and data["verdict"] == verdict and check["id"] == "sum"
             and check["outcome"] == verdict and check["observed"] == {"sum": observation}
             and check["expected"] == {"sum": 5}, "Unexpected addition observation or verdict")
+    # Report and gate have summary rows. Follow their digest to the retained observation.
+    raw_receipt = (bundle / "receipt.json").read_bytes()
+    observed, = json.loads(raw_receipt)["checks"]
+    require(observed["id"] == "sum" and observed["status"] == verdict and observed["exit_code"] == 0
+            and observed["observed"] == check["observed"], "Unexpected native sum observation")
     for op, status in (("report", 0), ("gate", gate_exit)):
         result = json.loads(run("qa-sensei", op, "--bundle", bundle, code=status, cwd=folder))
-        require(result["verdict"] == verdict and result["evidence_integrity"] == "passed", "Wrong native gate")
+        require(result["verdict"] == verdict and result["evidence_integrity"] == "passed"
+                and result["checks"] == [{"id": "sum", "required": True, "status": verdict}]
+                and result["counts"][verdict] == 1 and result["receipt"]["sha256"] == digest(raw_receipt),
+                f"Wrong native {op} for {task}")
 
     other = folder / "other-candidate.json"
     other.write_text(json.dumps(other_candidate), encoding="utf-8")
@@ -118,7 +130,8 @@ def replay(db):
             "Expected the baseline and frozen implementation from one workflow")
 
     summary = {}
-    for task, other, verdict, value, code in (("qualify", candidate, "failed", -1, 1), ("qa", baseline, "passed", 5, 0)):
+    sides = (("qualify", candidate, "failed", -1, 1), ("qa", baseline, "passed", 5, 0))
+    for task, other, verdict, value, code in sides:
         settings, = [d["settings"] for d in dispatches if d["task_id"] == task]
         recorded, = [r for r in receipts if r["task_id"] == task]
         require(recorded == rows[task]["receipt"], "QA report differs from original settlement")

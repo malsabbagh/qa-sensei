@@ -44,18 +44,29 @@ class ManagerTransfers(BundleFixture):
             return reply["data"]
 
         plan = manager("plan", "--native", "--input", save(dest / "request.json", request(repo)),
-                       "--behavior-authority-ref", "fixture:existing", "--implementation-authority-ref", "fixture:existing")
+                       "--behavior-authority-ref", "fixture:existing",
+                       "--implementation-authority-ref", "fixture:existing")
         db = dest / "journal.db"
         manager("init", "--native", "--db", db, "--plan", save(dest / "workflow.json", plan), "--operation-id", "init")
         bundle = shutil.copytree(source, dest / "bundle")
         export = dest / "export.json"
         export.write_bytes(original_export.read_bytes())
-        if case in ("task", "suite", "candidate"):
+        if case in ("task", "suite", "candidate", "nested-only", "top-only"):
             record = json.loads(export.read_bytes())
-            if case == "candidate":
-                record["candidate"]["commit"] = record["candidate_commit"] = "b" * 40
+            if case in ("task", "suite"):
+                key = "task_id" if case == "task" else "suite"
+                self.assertEqual(record[key], "qualify" if case == "task" else "closure")
+                record[key] = "other"
             else:
-                record["task_id" if case == "task" else "suite"] = "other"
+                original = record["candidate"]["commit"]
+                self.assertEqual(record["candidate_commit"], original)
+                replacement = ("1" if original[0] == "0" else "0") + original[1:]
+                if case != "top-only":
+                    record["candidate"]["commit"] = replacement
+                if case != "nested-only":
+                    record["candidate_commit"] = replacement
+                self.assertEqual(record["candidate"]["commit"] != original, case != "top-only")
+                self.assertEqual(record["candidate_commit"] != original, case != "nested-only")
             save(export, record)
         elif case != "complete":
             self.mutate(bundle, case, limit)
@@ -91,9 +102,10 @@ class ManagerTransfers(BundleFixture):
         self.assertEqual(len(cases), 12)
         maximum = self.make_bundle(task_id="qualify")
         small = self.make_bundle(1, task_id="qualify")
-        self.assert_index_matches_files(maximum[2], json.loads((maximum[2] / "manifest.json").read_bytes())["artifacts"], 66)
+        entries = json.loads((maximum[2] / "manifest.json").read_bytes())["artifacts"]
+        self.assert_index_matches_files(maximum[2], entries, 66)
         limit = profile["native_profile"]["max_bytes_per_indexed_entry"]
         self.check_transfer(small, "complete", limit)
-        for case in ("complete", *cases, "task", "suite", "candidate"):
+        for case in ("complete", *cases, "task", "suite", "candidate", "nested-only", "top-only"):
             with self.subTest(case=case):
                 self.check_transfer(small if case == "duplicate" else maximum, case, limit)

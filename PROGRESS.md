@@ -8,7 +8,7 @@ This is an alpha source component.
 and passing candidate from the same journal after the producer disappeared.
 An installed QA and Manager pair recovered both original exports byte for byte,
 with no new dispatches. The separate import controls accepted 66 indexed files
-and blocked all 15 malformed transfers. This is a deterministic fixture, not
+and blocked all 17 malformed transfers. This is a deterministic fixture, not
 a live provider run or a qualification of the final four-tool environment.
 
 ## Portable QA qualification
