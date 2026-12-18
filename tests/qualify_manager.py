@@ -109,7 +109,90 @@ def replay_side(db, row, settings, other_candidate, verdict, observation, gate_e
             "marker_sha256": digest(marker), "indexed_sha256": sorted(e["sha256"] for e in entries)}
 
 
-def replay(db):
+def normalized(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def check_keyed_subject(candidate, operation, freeze, accepted, review):
+    """Compare the full subject across trusted fixture receipts. Never authorize a live action."""
+    commits = {"base_commit", "commit", "tree"}
+    digests = {"untracked_sha256", "fixture_sha256", "environment_sha256", "diff_sha256"}
+    require(type(candidate) is dict and set(candidate) == commits | digests | {"repository", "schema", "dirty"}
+            and type(candidate["repository"]) is str and Path(candidate["repository"]).is_absolute()
+            and all(type(candidate[k]) is str and re.fullmatch("[0-9a-f]{40}", candidate[k]) for k in commits)
+            and all(type(candidate[k]) is str and re.fullmatch("[0-9a-f]{64}", candidate[k]) for k in digests),
+            "Need a complete SHA-1 fixture candidate")
+    subject = normalized(candidate)
+    require(candidate["schema"] == "sensei.candidate/1.0" and candidate["dirty"] is False
+            and candidate["untracked_sha256"] == digest(b"[]") and normalized(freeze["candidate"]) == subject,
+            "The Code checkpoint differs from QA's clean candidate")
+    binding = freeze["binding"]
+    require(binding["candidate_sha256"] == digest(subject) and binding["task_id"] == "implement"
+            and binding["workflow_id"] == "addition-pilot" and operation["component"] == "code-sensei"
+            and binding["operation_id"] == operation["operation_id"]
+            and binding["attempt_id"] == operation["attempt_id"]
+            and normalized(accepted["binding"]) == normalized(binding), "Inconsistent handoff or candidate binding")
+    for item in (freeze, accepted):
+        require(item["schema"] == "code-sensei.manager-handoff/1" and item["qualification"] == "synthetic"
+                and item["run_id"] == operation["component_run_ref"] and item["run_id"]
+                and item["publication"] is None and item["native_app_approval"] == "not_observed",
+                "Need two local observations of the original fixture run")
+    require(freeze["state"] == "candidate_observed" and freeze["independently_accepted"] is False
+            and accepted["state"] == "accepted" and accepted["independently_accepted"] is True
+            and accepted["frozen_sha256"] == digest(normalized(freeze)), "Invalid Code settlement")
+    linked = accepted["review"]
+    require(review["state"] == "passed" and review["effects"] == "confirmed" and review["obligations"] == []
+            and review["task_id"] == linked["task_id"] == "review"
+            and review["handoff_operation_id"] == linked["operation_id"]
+            and normalized(review["candidate"]) == subject and linked["receipt_sha256"] == digest(normalized(review)),
+            "Settlement did not reference the independent Review receipt for this candidate")
+    return {"candidate_sha256": digest(subject), "frozen_sha256": accepted["frozen_sha256"],
+            "review_receipt_sha256": linked["receipt_sha256"], "qualification": "synthetic"}
+
+
+def keyed_replay(db, report, dispatches, receipts, candidate):
+    """Recover Code's two observations via Manager's public, read-only artifact API."""
+    code, = [row for row in report["tasks"] if row["role"] == "code"]
+    settings, = [d["settings"] for d in dispatches if d["task_id"] == "implement"]
+    transition = [r for r in receipts if r["task_id"] in {"implement", "review"}]
+    require([r["task_id"] for r in transition] == ["implement", "review", "implement"],
+            "Need a separate keyed freeze, review and settlement")
+    initial, review, settled = transition
+    operation = code["native_operation"]
+    require(code["task_id"] == "implement" and code["attempts"] == 1 and code["state"] == "passed"
+            and initial["state"] == "blocked" and initial["obligations"] == ["awaiting_independent_review"]
+            and settled["state"] == "passed" and settled["obligations"] == [] and settled == code["receipt"]
+            and settings["run_id"] == operation["component_run_ref"]
+            and normalized(settings["candidate"]) == normalized(candidate), "Missing keyed Code transition")
+    for item in (initial, settled):
+        require(item["effects"] == "confirmed" and item["component_run_ref"] == operation["component_run_ref"]
+                and item["handoff_operation_id"] == operation["operation_id"]
+                and normalized(item["candidate"]) == normalized(candidate), "Changed freeze or settlement subject")
+    refs = {a["kind"]: a for a in settled["artifacts"]}
+    expected = {"code_freeze", "patch", "developer_tests", "candidate_manifest"}
+    first = {a["kind"]: a for a in initial["artifacts"]}
+    require(len(refs) == len(settled["artifacts"]) and set(refs) == expected | {"native_receipt"}
+            and len(first) == len(initial["artifacts"]) and set(first) == expected
+            and all(a["producer"] == "code-sensei" for a in refs.values())
+            and all(refs[k] == original for k, original in first.items()),
+            "Missing or replaced original Code checkpoint")
+    manifest = restore(db, refs["candidate_manifest"], db.parent / "code-candidate.json")
+    require(manifest == normalized(candidate), "Code candidate manifest differs from QA's subject")
+    packets = []
+    for kind in ("code_freeze", "native_receipt"):
+        raw = restore(db, refs[kind], db.parent / (kind + ".json"))
+        envelope = json.loads(raw)
+        data = envelope["data"]
+        require(envelope["command"] == "manager-handoff" and envelope["kind"] == "command_result"
+                and envelope["ok"] is True and envelope["errors"] == [] and envelope["disposition"] == "observed"
+                and envelope["run_id"] == data["run_id"] and envelope["state"] == data["state"],
+                "Unexpected keyed Code result")
+        packets.append(data)
+    return check_keyed_subject(candidate, operation, *packets, review)
+
+
+
+def replay(db, *, require_keyed=False):
     capabilities = json.loads(run("qa-sensei", "capabilities", "--json", cwd=db.parent))
     require("verify-export" in capabilities["operations"], "Installed QA lacks verify-export")
     before = digest(db.read_bytes())
@@ -130,6 +213,11 @@ def replay(db):
             "Expected the baseline and frozen implementation from one workflow")
 
     summary = {}
+    if require_keyed:
+        try:
+            summary["keyed"] = keyed_replay(db, report, dispatches, receipts, candidate)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("Incomplete keyed fixture evidence") from exc
     sides = (("qualify", candidate, "failed", -1, 1), ("qa", baseline, "passed", 5, 0))
     for task, other, verdict, value, code in sides:
         settings, = [d["settings"] for d in dispatches if d["task_id"] == task]
@@ -145,9 +233,16 @@ def replay(db):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("journal", type=Path, help="closed synthetic journal.db only, not a live database")
-    source = parser.parse_args().journal.resolve(strict=True)
+    parser.add_argument("--require-keyed", action="store_true",
+                        help="also bind both Code observations and the independent review to the candidate")
+    options = parser.parse_args()
+    source = options.journal.resolve(strict=True)
     require(source.is_file() and not any(Path(str(source) + suffix).exists() for suffix in ("-wal", "-journal")),
             "Need a closed, self-contained fixture")
     with TemporaryDirectory() as temp:
         local = shutil.copyfile(source, Path(temp).resolve() / "journal.db")
-        print(json.dumps(replay(local), sort_keys=True, indent=2))
+        try:
+            result = replay(local, require_keyed=options.require_keyed)
+        except RuntimeError as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, sort_keys=True, indent=2))

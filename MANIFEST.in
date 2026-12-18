@@ -11,3 +11,4 @@ include tests/qualify_invoice.py tests/test_contracts.py tests/test_handoff.py t
 include tests/test_evidence_bounds.py
 include fixtures/manager-m1/v1/evidence-limits.json
 include tests/qualify_manager.py tests/qualify_manager_bounds.py
+include tests/test_keyed_replay.py
