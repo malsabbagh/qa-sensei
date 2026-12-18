@@ -2,6 +2,14 @@
 
 This is an alpha source component.
 
+## Keyed candidate replay
+
+The [keyed fixture reader](docs/keyed-replay.md) compares the whole QA
+candidate with the original Code freeze, independent Review receipt and
+accepted Code run. A local two-tool replay recovered both native exports
+after the producer went offline. Ordinary journals keep their existing
+reader. The live product trial remains open.
+
 ## December 16, 2026: installed Manager replay
 
 [Q2 qualification](docs/manager-q2.md) reproduced both the failing baseline
