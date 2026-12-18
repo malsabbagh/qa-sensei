@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
-from qualify_manager import check_keyed_subject
+from qualify_manager import check_keyed_subject, keyed_replay
 
 
 def sha(value):
@@ -85,8 +85,21 @@ class KeyedReplay(unittest.TestCase):
                 self.verify(candidate=wrong, freeze=freeze, review=review, accepted=accepted)
 
     def test_settlement_without_a_distinct_checkpoint_is_explicitly_held(self):
-        from qualify_manager import keyed_replay
         report = {"tasks": [{"role": "code"}]}
-        with self.assertRaisesRegex(RuntimeError, "freeze"):
+        with self.assertRaisesRegex(RuntimeError, "^Need a separate keyed freeze, review and settlement$"):
             keyed_replay(None, report, [{"task_id": "implement", "settings": {}}],
                          [{"task_id": "implement"}, {"task_id": "review"}], self.candidate)
+
+    def test_missing_or_repeated_code_evidence_is_not_a_single_observation(self):
+        code = {"role": "code"}
+        dispatch = {"task_id": "implement", "settings": {}}
+        for count in (0, 2):
+            with self.subTest(tasks=count), self.assertRaisesRegex(RuntimeError, "^Expected one Code task$"):
+                keyed_replay(None, {"tasks": [code] * count}, [dispatch], [], self.candidate)
+            with self.subTest(dispatches=count), self.assertRaisesRegex(RuntimeError, "^Expected one Code dispatch$"):
+                keyed_replay(None, {"tasks": [code]}, [dispatch] * count, [], self.candidate)
+
+    def test_normalization_refuses_nonfinite_observations(self):
+        for value in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "^Expected finite fixture JSON$"):
+                self.verify(freeze=self.freeze | {"usage": value})

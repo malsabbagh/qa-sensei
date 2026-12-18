@@ -110,7 +110,10 @@ def replay_side(db, row, settings, other_candidate, verdict, observation, gate_e
 
 
 def normalized(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    except ValueError as exc:
+        raise RuntimeError("Expected finite fixture JSON") from exc
 
 
 def check_keyed_subject(candidate, operation, freeze, accepted, review):
@@ -152,8 +155,11 @@ def check_keyed_subject(candidate, operation, freeze, accepted, review):
 
 def keyed_replay(db, report, dispatches, receipts, candidate):
     """Recover Code's two observations via Manager's public, read-only artifact API."""
-    code, = [row for row in report["tasks"] if row["role"] == "code"]
-    settings, = [d["settings"] for d in dispatches if d["task_id"] == "implement"]
+    tasks = [row for row in report["tasks"] if row["role"] == "code"]
+    launches = [d for d in dispatches if d["task_id"] == "implement"]
+    require(len(tasks) == 1, "Expected one Code task")
+    require(len(launches) == 1, "Expected one Code dispatch")
+    code, settings = tasks[0], launches[0]["settings"]
     transition = [r for r in receipts if r["task_id"] in {"implement", "review"}]
     require([r["task_id"] for r in transition] == ["implement", "review", "implement"],
             "Need a separate keyed freeze, review and settlement")
@@ -216,7 +222,7 @@ def replay(db, *, require_keyed=False):
     if require_keyed:
         try:
             summary["keyed"] = keyed_replay(db, report, dispatches, receipts, candidate)
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError("Incomplete keyed fixture evidence") from exc
     sides = (("qualify", candidate, "failed", -1, 1), ("qa", baseline, "passed", 5, 0))
     for task, other, verdict, value, code in sides:

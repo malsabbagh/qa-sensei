@@ -46,6 +46,10 @@ and copy its closed journal before the test removes it.
 
 ```sh
 set -eu
+: "${MANAGER_SOURCE:?Set MANAGER_SOURCE to the pinned Manager checkout}"
+: "${CODE_SENSEI_FIXTURE_SOURCE:?Set CODE_SENSEI_FIXTURE_SOURCE to the pinned Code checkout}"
+: "${QA_SOURCE:?Set QA_SOURCE to the unpacked QA source}"
+: "${READER:?Set READER to the isolated reader Python}"
 export MANAGER_CLI="$(command -v manager-sensei)"
 export MANAGER_REQUIRE_PILOT=1
 export CODE_SENSEI_FIXTURE_SOURCE MANAGER_SOURCE
@@ -66,7 +70,7 @@ try:
 finally:
     case.doCleanups()
 PY
-"$READER" -I "$QA_SOURCE/tests/qualify_manager.py" --require-keyed keyed.db
+"$READER" -I -B "$QA_SOURCE/tests/qualify_manager.py" --require-keyed keyed.db
 ```
 
 Use ordinary closed addition journals without `--require-keyed`. Requiring
