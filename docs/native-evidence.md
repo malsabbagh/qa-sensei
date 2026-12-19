@@ -79,6 +79,32 @@ carry distinct reasons. Required skipped, flaky and not-run checks retain their
 own statuses. A completed invoice fixture records one observed append in its
 effect trace. The runner accepts the trusted oracle's account of effects.
 
+### Mixed invoice outcomes
+
+The [proposed field mapping](../fixtures/manager-m1/v1/README.md#proposed-result-mapping)
+keeps each check's ID and outcome together. In the synthetic baseline below,
+both checkers exit 0 and report success. QA compares their observations with
+the expected 725 cents.
+
+| Check | Observed cents | Criterion outcome |
+| --- | --- | --- |
+| `invoice-total` | 325 printed and stored | `failed` |
+| `cart-total` | 725 from unit prices and quantities | `passed` |
+
+After the checkout and original bundle paths go offline, `verify-export`
+exits 0 and returns the original bytes. Execution is `completed`, assessment
+is `failed` and `gate` exits 1. Both outcomes reference the same native
+receipt. This checks the QA fields of a proposed result. Manager acceptance
+remains a separate step.
+
+With the wheel installed, run the fixture from the QA source directory.
+
+```sh
+python -I -m unittest discover -s tests -p test_handoff.py -k test_mixed_invoice_outcomes_survive_offline_replay -v
+```
+
+### Bundle lifetime
+
 A run exclusively creates its output directory. An interrupt during a check can
 leave real effects and incomplete evidence. The unfinished bundle reports
 `status: blocked` and the path stays reserved. Repeating `run` at that path

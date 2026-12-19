@@ -66,12 +66,13 @@ def git(repo, *args):
     return result.stdout.strip()
 
 
-def freeze(repo, out, interrupt=False):
+def freeze(repo, out, interrupt=False, *, extra_checks=()):
     out.mkdir()
     checks = [{"id": "invoice-total", "required": True,
                "argv": [sys.executable, "check_invoice.py"],
                "expected": EXPECTED, "fixtures": ["check_invoice.py", "cart.json"],
                "timeout_seconds": 10}]
+    checks.extend(extra_checks)
     if interrupt:
         checks.append({"id": "checkpoint", "required": True,
                        "argv": [sys.executable, "wait_for_interrupt.py"], "expected": {},

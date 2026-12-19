@@ -88,6 +88,72 @@ class NativeHandoff(unittest.TestCase):
                 gate = completed("gate", "--bundle", out / "bundle", code=case["gate_exit"])
                 self.assertEqual(json.loads(gate)["verdict"], case["verdict"])
 
+    def test_mixed_invoice_outcomes_survive_offline_replay(self):
+        # One frozen baseline. Both checkers report success, but only the cart
+        # calculation agrees with the expected total after applying quantities.
+        repo = self.root / "product"
+        shutil.copytree(FIXTURE / "product", repo)
+        (repo / "check_cart.py").write_text(
+            'import json\n'
+            'from pathlib import Path\n'
+            'cart = json.loads(Path("cart.json").read_bytes())\n'
+            'total = sum(item["unit_cents"] * item["quantity"] for item in cart)\n'
+            'print(json.dumps({"version": 1, "status": "passed", "observed": {"cart_cents": total}, "effects": []}))\n',
+            encoding="utf-8")
+        git(repo, "init", "--object-format=sha1", "-q")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "Baseline invoice and independent cart check")
+        cart = {"id": "cart-total", "required": True, "argv": [sys.executable, "check_cart.py"],
+                "expected": {"cart_cents": 725}, "fixtures": ["check_cart.py", "cart.json"], "timeout_seconds": 10}
+        out = self.root / "producer"
+        run = freeze(repo, out, extra_checks=[cart])
+        plan_sha = digest(out / "plan.json")
+        candidate = self.root / "expected-candidate.json"
+        completed("candidate", "--plan", out / "plan.json", "--base-commit", git(repo, "rev-parse", "HEAD"),
+                  "--out", candidate)
+        expected_candidate = json.loads(candidate.read_bytes())
+        completed(*run)
+        raw = completed("export", "--bundle", out / "bundle", "--candidate", candidate, *TASK_SUITE)
+        (out / "export.json").write_bytes(raw)
+        export_sha = hashlib.sha256(raw).hexdigest()
+        receipt_sha = digest(out / "bundle/receipt.json")
+
+        repo.rename(self.root / "offline")
+        retained = out.rename(self.root / "retained")
+        replay = verify(retained, plan_sha, export_sha, candidate=candidate)
+        self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+        self.assertEqual(replay.stdout, raw)
+        result = json.loads(replay.stdout)
+        self.assertEqual(result["candidate"], expected_candidate)
+        receipt = json.loads((retained / "bundle/receipt.json").read_bytes())
+        self.assertCountEqual([(c["id"], c["exit_code"], c["reported_status"], c["status"], c["reason"])
+                               for c in receipt["checks"]],
+                              [("invoice-total", 0, "passed", "failed", "expected_mismatch"),
+                               ("cart-total", 0, "passed", "passed", None)])
+        self.assertEqual(result["native_receipt"]["sha256"], receipt_sha)
+        self.assertEqual(result["coverage"], {"required": 2, "executed": 2, "not_run": 0})
+        for check in result["checks"]:
+            self.assertEqual((check["execution"], check["evidence_refs"]), ("completed", [receipt_sha]))
+        checks = {c["id"]: c for c in result["checks"]}
+        invoice = checks["invoice-total"]
+        for key in ("printed_total_cents", "stored_total_cents"):
+            self.assertEqual((invoice["expected"][key], invoice["observed"][key]), (725, 325))
+        self.assertEqual(checks["cart-total"]["observed"], {"cart_cents": 725})
+
+        mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
+        fields = mapping["fields"]
+        self.assertEqual(fields, {"execution": "execution_status", "assessment": "verdict",
+                                  "criteria[].id": "checks[].id", "criteria[].outcome": "checks[].outcome"})
+        self.assertEqual((result[fields["execution"]], result[fields["assessment"]]), ("completed", "failed"))
+        self.assertEqual(mapping["by_verdict"][result["verdict"]], {"assessment": "failed", "gate_exit": 1})
+        check_id = fields["criteria[].id"].removeprefix("checks[].")
+        outcome = fields["criteria[].outcome"].removeprefix("checks[].")
+        criteria = [(c[check_id], c[outcome]) for c in result["checks"]]
+        self.assertCountEqual(criteria, [("invoice-total", "failed"), ("cart-total", "passed")])
+        gate = json.loads(completed("gate", "--bundle", retained / "bundle", code=1))
+        self.assertEqual(gate["verdict"], "failed")
+        self.assertCountEqual([(c["id"], c["status"]) for c in gate["checks"]], criteria)
+
     def test_verified_incomplete_export_is_not_a_behavioral_pass(self):
         mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
         self.assertEqual((mapping["schema"], mapping["task_role"]), ("sensei.result/1.0", "qa"))

@@ -2,6 +2,13 @@
 
 This is an alpha source component.
 
+## Mixed invoice outcomes
+
+The [installed replay test](docs/native-evidence.md#mixed-invoice-outcomes)
+checks a failed invoice total and a passing cart calculation in one export.
+The proposed mapping preserves both outcomes when the overall verdict is
+`failed`. The archived single-check vectors and native schemas are unchanged.
+
 ## Keyed candidate replay
 
 The [keyed fixture reader](docs/keyed-replay.md) compares the whole QA
