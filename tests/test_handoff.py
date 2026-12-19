@@ -188,6 +188,9 @@ class NativeHandoff(unittest.TestCase):
         self.assertEqual((replay.returncode, replay.stdout), (mapping["verified_export_exit"], raw))
         result = json.loads(raw)
         check, = result["checks"]
+        self.assertEqual((result["workflow_id"], result["task_id"], result["suite"], check["id"]),
+                         ("cart-pilot", "qa", "invoice-total", "invoice-total"))
+        self.assertEqual(result["candidate_commit"], git(self.root / "product", "rev-list", "--max-parents=0", "HEAD"))
         self.assertEqual((result["execution_status"], result["verdict"], check["outcome"]),
                          ("completed", "incomplete", "blocked"))
         gate = completed("gate", "--bundle", out / "bundle", code=mapping["by_verdict"]["incomplete"]["gate_exit"])
@@ -208,8 +211,10 @@ class NativeHandoff(unittest.TestCase):
 
         # The producer and checkout are gone. Only the last file is still in transit.
         def snapshot():
-            return {p.relative_to(self.root): digest(p) if p.is_file() else None
-                    for p in self.root.rglob("*")}
+            entries = list(received.rglob("*"))
+            files = {p.relative_to(received): digest(p) for p in entries if p.is_file()}
+            directories = {p.relative_to(received) for p in entries if p.is_dir()}
+            return digest(candidate), files, directories
 
         partial = snapshot()
 
