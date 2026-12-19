@@ -82,9 +82,11 @@ effect trace. The runner accepts the trusted oracle's account of effects.
 ### Mixed invoice outcomes
 
 The [proposed field mapping](../fixtures/manager-m1/v1/README.md#proposed-result-mapping)
-keeps each check's ID and outcome together. In the synthetic baseline below,
-both checkers exit 0 and report success. QA compares their observations with
-the expected 725 cents.
+keeps each check's ID and outcome together. The mixed test copies a
+[read-only cart check](../fixtures/invoice-v1/check_cart.py) into a disposable
+baseline before committing it. The archived product tree stays unchanged.
+Both checkers exit 0 and report success. QA compares their observations
+with the expected 725 cents.
 
 | Check | Observed cents | Criterion outcome |
 | --- | --- | --- |

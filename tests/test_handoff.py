@@ -93,13 +93,9 @@ class NativeHandoff(unittest.TestCase):
         # calculation agrees with the expected total after applying quantities.
         repo = self.root / "product"
         shutil.copytree(FIXTURE / "product", repo)
-        (repo / "check_cart.py").write_text(
-            'import json\n'
-            'from pathlib import Path\n'
-            'cart = json.loads(Path("cart.json").read_bytes())\n'
-            'total = sum(item["unit_cents"] * item["quantity"] for item in cart)\n'
-            'print(json.dumps({"version": 1, "status": "passed", "observed": {"cart_cents": total}, "effects": []}))\n',
-            encoding="utf-8")
+        # Keep the extra checker out of the product tree shared by the archived commits.
+        self.assertFalse((repo / "check_cart.py").exists())
+        shutil.copyfile(FIXTURE / "check_cart.py", repo / "check_cart.py")
         git(repo, "init", "--object-format=sha1", "-q")
         git(repo, "add", ".")
         git(repo, "commit", "-qm", "Baseline invoice and independent cart check")
@@ -125,31 +121,42 @@ class NativeHandoff(unittest.TestCase):
         self.assertEqual(replay.stdout, raw)
         result = json.loads(replay.stdout)
         self.assertEqual(result["candidate"], expected_candidate)
-        receipt = json.loads((retained / "bundle/receipt.json").read_bytes())
+        receipt_bytes = (retained / "bundle/receipt.json").read_bytes()
+        self.assertEqual(hashlib.sha256(receipt_bytes).hexdigest(), receipt_sha)
+        receipt = json.loads(receipt_bytes)
         self.assertCountEqual([(c["id"], c["exit_code"], c["reported_status"], c["status"], c["reason"])
                                for c in receipt["checks"]],
                               [("invoice-total", 0, "passed", "failed", "expected_mismatch"),
                                ("cart-total", 0, "passed", "passed", None)])
         self.assertEqual(result["native_receipt"]["sha256"], receipt_sha)
         self.assertEqual(result["coverage"], {"required": 2, "executed": 2, "not_run": 0})
+
+        mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
+        fields = mapping["fields"]
+        for field, key in (("execution", "execution_status"), ("assessment", "verdict")):
+            self.assertEqual(fields[field], key)
+            self.assertIn(key, result)
+        self.assertEqual((result[fields["execution"]], result[fields["assessment"]]), ("completed", "failed"))
+        self.assertEqual(mapping["by_verdict"][result["verdict"]], {"assessment": "failed", "gate_exit": 1})
+
+        for key in ("id", "outcome"):
+            self.assertEqual(fields[f"criteria[].{key}"], f"checks[].{key}")
+        check_id = fields["criteria[].id"].removeprefix("checks[].")
+        outcome = fields["criteria[].outcome"].removeprefix("checks[].")
+        criteria = []
         for check in result["checks"]:
+            self.assertIn(check_id, check)
+            self.assertIn(outcome, check)
             self.assertEqual((check["execution"], check["evidence_refs"]), ("completed", [receipt_sha]))
+            criteria.append((check[check_id], check[outcome]))
+        self.assertCountEqual(criteria, [("invoice-total", "failed"), ("cart-total", "passed")])
+
         checks = {c["id"]: c for c in result["checks"]}
         invoice = checks["invoice-total"]
         for key in ("printed_total_cents", "stored_total_cents"):
             self.assertEqual((invoice["expected"][key], invoice["observed"][key]), (725, 325))
         self.assertEqual(checks["cart-total"]["observed"], {"cart_cents": 725})
 
-        mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
-        fields = mapping["fields"]
-        self.assertEqual(fields, {"execution": "execution_status", "assessment": "verdict",
-                                  "criteria[].id": "checks[].id", "criteria[].outcome": "checks[].outcome"})
-        self.assertEqual((result[fields["execution"]], result[fields["assessment"]]), ("completed", "failed"))
-        self.assertEqual(mapping["by_verdict"][result["verdict"]], {"assessment": "failed", "gate_exit": 1})
-        check_id = fields["criteria[].id"].removeprefix("checks[].")
-        outcome = fields["criteria[].outcome"].removeprefix("checks[].")
-        criteria = [(c[check_id], c[outcome]) for c in result["checks"]]
-        self.assertCountEqual(criteria, [("invoice-total", "failed"), ("cart-total", "passed")])
         gate = json.loads(completed("gate", "--bundle", retained / "bundle", code=1))
         self.assertEqual(gate["verdict"], "failed")
         self.assertCountEqual([(c["id"], c["status"]) for c in gate["checks"]], criteria)
