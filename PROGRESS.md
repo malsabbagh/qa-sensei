@@ -2,6 +2,15 @@
 
 This is an alpha source component.
 
+## Standalone QA readback
+
+The [installed handoff test](tests/test_handoff.py) delivers the original
+`COMPLETE` file last, after the producer checkout is gone. Until it arrives,
+`report`, `gate` and `verify-export` refuse the unfinished bundle. After it
+arrives, the original export replays byte for byte and the verdict remains
+`incomplete`. Both gate calls exit 2. The test compares the retained files
+after each read. QA CI checks that ManagerSensei is absent.
+
 ## Mixed invoice outcomes
 
 The [installed replay test](docs/native-evidence.md#mixed-invoice-outcomes)

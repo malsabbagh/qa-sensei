@@ -161,24 +161,29 @@ class NativeHandoff(unittest.TestCase):
         self.assertEqual(gate["verdict"], "failed")
         self.assertCountEqual([(c["id"], c["status"]) for c in gate["checks"]], criteria)
 
-    def test_verified_incomplete_export_is_not_a_behavioral_pass(self):
-        mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
-        self.assertEqual((mapping["schema"], mapping["task_role"]), ("sensei.result/1.0", "qa"))
-        self.assertEqual(mapping["by_verdict"]["incomplete"], {"assessment": "incomplete", "gate_exit": 2})
-        self.assertEqual(mapping["verified_export_exit"], 0)
-        repo = self.root / "product"
+    @staticmethod
+    def incomplete_invoice(root):
+        repo = root / "product"
         shutil.copytree(FIXTURE / "product", repo)
         (repo / "invoice.py").write_text("raise SystemExit(5)\n", encoding="utf-8")
         git(repo, "init", "--object-format=sha1", "-q")
         git(repo, "add", ".")
         git(repo, "commit", "-qm", "No usable invoice observation")
-        out = self.root / "result"
+        out = root / "result"
         completed(*freeze(repo, out))
         candidate = out / "candidate.json"
         completed("candidate", "--plan", out / "plan.json", "--base-commit", git(repo, "rev-parse", "HEAD"),
                   "--out", candidate)
         raw = completed("export", "--bundle", out / "bundle", "--candidate", candidate, *TASK_SUITE)
         (out / "export.json").write_bytes(raw)
+        return out, raw
+
+    def test_verified_incomplete_export_is_not_a_behavioral_pass(self):
+        mapping = json.loads((GOLDEN / "vectors.json").read_bytes())["proposed_result"]
+        self.assertEqual((mapping["schema"], mapping["task_role"]), ("sensei.result/1.0", "qa"))
+        self.assertEqual(mapping["by_verdict"]["incomplete"], {"assessment": "incomplete", "gate_exit": 2})
+        self.assertEqual(mapping["verified_export_exit"], 0)
+        out, raw = self.incomplete_invoice(self.root)
         replay = verify(out, digest(out / "plan.json"), digest(out / "export.json"))
         self.assertEqual((replay.returncode, replay.stdout), (mapping["verified_export_exit"], raw))
         result = json.loads(raw)
@@ -187,6 +192,54 @@ class NativeHandoff(unittest.TestCase):
                          ("completed", "incomplete", "blocked"))
         gate = completed("gate", "--bundle", out / "bundle", code=mapping["by_verdict"]["incomplete"]["gate_exit"])
         self.assertEqual(json.loads(gate)["verdict"], "incomplete")
+
+    def test_standalone_transfer_distinguishes_unfinished_from_incomplete(self):
+        received = self.root / "received"
+        received.mkdir()
+        bundle = received / "bundle"
+        candidate = self.root / "expected-candidate.json"
+        with tempfile.TemporaryDirectory() as producer:
+            out, raw = self.incomplete_invoice(Path(producer).resolve())
+            plan_sha, export_sha = digest(out / "plan.json"), digest(out / "export.json")
+            shutil.copyfile(out / "candidate.json", candidate)
+            shutil.copyfile(out / "export.json", received / "export.json")
+            shutil.copytree(out / "bundle", bundle, ignore=shutil.ignore_patterns("COMPLETE"))
+            marker = (out / "bundle" / "COMPLETE").read_bytes()
+
+        # The producer and checkout are gone. Only the last file is still in transit.
+        def snapshot():
+            return {p.relative_to(self.root): digest(p) if p.is_file() else None
+                    for p in self.root.rglob("*")}
+
+        partial = snapshot()
+
+        def assert_unfinished(reply):
+            self.assert_refused(reply, "unfinished bundle")
+            self.assertEqual(json.loads(reply.stdout)["verdict"], "blocked")
+            self.assertEqual(snapshot(), partial)
+
+        for operation in ("report", "gate"):
+            assert_unfinished(command(operation, "--bundle", bundle))
+        assert_unfinished(verify(received, plan_sha, export_sha, candidate=candidate))
+
+        # Both gates exit 2. Only this one can report a verified behavioral verdict.
+        (bundle / "COMPLETE").write_bytes(marker)
+        retained = snapshot()
+        replay = verify(received, plan_sha, export_sha, candidate=candidate)
+        self.assertEqual((replay.returncode, replay.stdout), (0, raw))
+        self.assertEqual(snapshot(), retained)
+        report = completed("report", "--bundle", bundle)
+        self.assertEqual(snapshot(), retained)
+        self.assertEqual(completed("gate", "--bundle", bundle, code=2), report)
+        self.assertEqual(snapshot(), retained)
+        value = json.loads(report)
+        self.assertEqual((value["execution_status"], value["verdict"]), ("completed", "incomplete"))
+        self.assertEqual(value["checks"], [{"id": "invoice-total", "status": "blocked", "required": True}])
+        export = json.loads(raw)
+        self.assertEqual(value["candidate_commit"], export["candidate"]["commit"])
+        self.assertEqual(value["receipt"]["sha256"], export["native_receipt"]["sha256"])
+        self.assertEqual(value["plan_sha256"], plan_sha)
+        self.assertEqual(value["bundle"], str(bundle))
 
     def test_live_source_profile_refuses_dirty_untracked_links_and_sha256(self):
         for kind, reason in (("dirty", "bytes differ from HEAD"), ("untracked", "untracked files"),

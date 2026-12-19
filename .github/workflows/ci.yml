@@ -28,6 +28,14 @@ jobs:
           tar -xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/qa-test-source"
           cd "$RUNNER_TEMP"
           unset PYTHONPATH
+          python -I - <<'PY'
+          from importlib import metadata, util
+          from shutil import which
+          if (which("manager-sensei") or util.find_spec("manager_sensei") is not None
+                  or any(metadata.distributions(name="manager-sensei"))):
+              raise SystemExit("Standalone QA controls require an environment without ManagerSensei")
+          print("Standalone QA confirmed ManagerSensei is absent")
+          PY
           qa-sensei capabilities --json
           QA_SENSEI_CLI="$(command -v qa-sensei)" python -I qa-test-source/test_qasensei.py -v
           python -I -m unittest discover -s qa-test-source/tests -p 'test_*.py' -v
