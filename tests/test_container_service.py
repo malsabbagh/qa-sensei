@@ -27,6 +27,8 @@ from qasensei_v2.profiles.container_service import (
     PROFILE_DESCRIPTOR,
     PROFILE_ID,
     PROFILE_SCHEMA_DEF,
+    build_profile_descriptor,
+    detect_host_platform,
     run_container_service_plan,
 )
 
@@ -100,11 +102,56 @@ class TestContainerServiceContract(unittest.TestCase):
     def test_descriptor_and_schema_def(self):
         self.assertEqual(PROFILE_DESCRIPTOR["id"], PROFILE_ID)
         validate_v2("profile-descriptor", PROFILE_DESCRIPTOR)
-        self.assertFalse(PROFILE_DESCRIPTOR["qualified"])
         self.assertEqual(PROFILE_DESCRIPTOR["platforms"], [FIRST_QUALIFICATION_PLATFORM])
         self.assertEqual(PROFILE_SCHEMA_DEF["type"], "object")
         self.assertFalse(PROFILE_SCHEMA_DEF["additionalProperties"])
         self.assertIn("container_hardening", PROFILE_SCHEMA_DEF["required"])
+
+        with (
+            mock.patch.dict(os.environ, {"DOCKER_HOST": ""}, clear=False),
+            mock.patch("qasensei_v2.profiles.container_service.shutil.which", return_value="/usr/bin/docker"),
+            mock.patch("qasensei_v2.profiles.container_service.detect_host_platform", return_value="linux/amd64"),
+        ):
+            desc = build_profile_descriptor()
+            self.assertTrue(desc["qualified"])
+            self.assertTrue(desc["available"])
+            self.assertEqual(desc["missing_prerequisites"], [])
+
+        with (
+            mock.patch.dict(os.environ, {"DOCKER_HOST": ""}, clear=False),
+            mock.patch("qasensei_v2.profiles.container_service.shutil.which", return_value="/usr/bin/docker"),
+            mock.patch("qasensei_v2.profiles.container_service.detect_host_platform", return_value="darwin/arm64"),
+        ):
+            desc = build_profile_descriptor()
+            self.assertFalse(desc["qualified"])
+            self.assertTrue(desc["available"])
+            self.assertIn("unqualified_platform:darwin/arm64", desc["missing_prerequisites"])
+
+        with (
+            mock.patch.dict(os.environ, {"DOCKER_HOST": ""}, clear=False),
+            mock.patch("qasensei_v2.profiles.container_service.shutil.which", return_value=None),
+            mock.patch("qasensei_v2.profiles.container_service.detect_host_platform", return_value="linux/amd64"),
+        ):
+            desc = build_profile_descriptor()
+            self.assertFalse(desc["qualified"])
+            self.assertFalse(desc["available"])
+            self.assertIn("docker_cli_missing", desc["missing_prerequisites"])
+
+        with (
+            mock.patch.dict(os.environ, {"DOCKER_HOST": "tcp://remote:2376"}, clear=False),
+            mock.patch("qasensei_v2.profiles.container_service.shutil.which", return_value="/usr/bin/docker"),
+            mock.patch("qasensei_v2.profiles.container_service.detect_host_platform", return_value="linux/amd64"),
+        ):
+            desc = build_profile_descriptor()
+            self.assertFalse(desc["qualified"])
+            self.assertFalse(desc["available"])
+            self.assertIn("remote_docker_host_disallowed", desc["missing_prerequisites"])
+
+        expected_local = (
+            not PROFILE_DESCRIPTOR["missing_prerequisites"]
+            and detect_host_platform() == FIRST_QUALIFICATION_PLATFORM
+        )
+        self.assertEqual(PROFILE_DESCRIPTOR["qualified"], expected_local)
 
     def test_protocol_conformance(self):
         ctrl = ContainerLifecycleController(FakeContainerEngine())

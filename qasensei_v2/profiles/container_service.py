@@ -168,7 +168,7 @@ def build_profile_descriptor():
         "id": PROFILE_ID,
         "version": "1.0.0",
         "installed": True,
-        "qualified": False,  # Requires remote/local linux/amd64 Docker Engine qualification run.
+        "qualified": not missing and host_plat == FIRST_QUALIFICATION_PLATFORM,
         "available": "docker_cli_missing" not in missing and "remote_docker_host_disallowed" not in missing,
         "supported_operations": ["plan", "run", "replay", "export", "verify"],
         "missing_prerequisites": missing,

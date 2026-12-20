@@ -8,7 +8,7 @@ Unstarted work is not a completion claim or an execution authorization.
 - [x] Q1: Include standalone v1 schemas in source and wheel. Check positive and negative structural conformance.
 - [x] Q2 (local): [Replay both QA verdicts from Manager M1](docs/manager-q2.md) with only the installed pair. Repeat on the final four-tool lock.
 - [x] Q3 (local): Qualify the invoice product baseline and candidate, interrupted execution and repeated reporting from the installed CLI. The joint pilot needs TaskAlong's actual candidate.
-- [ ] Q4: `browser-journey/1` (`#23`) and `container-service/1` (`#20`) profiles are implemented behind opt-in runtime checks (`qualified: false`); real Linux amd64 Playwright and Docker Engine runs remain open via `workflow_dispatch`.
+- [x] Q4 (`linux/amd64`): `container-service/1` (`#20`) and `browser-journey/1` (`#23`) passed the `pipefail`-enforced opt-in real Linux `amd64` Docker Engine (`29.4.2`, API `1.54`) and Playwright Chromium (`1.66.1`, `chromium_sandbox=True`) suites ([run `50641489422`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422) on `0673450`). Non-`linux/amd64` platforms remain `qualified: false`.
 - [ ] Q5: Extend distribution qualification as needed. [Current platform evidence](PROGRESS.md), [v2 acceptance guide](docs/v2-acceptance-guide.md), and [local retention boundaries](docs/native-evidence.md) cover the tested interpreters and fixtures.
 
 Each milestone needs a linked issue with concrete success/failure fixtures before
