@@ -366,7 +366,10 @@ class TestLocalSocketRealHTTP(unittest.TestCase):
             ("faulty-memory", False, True, False),
         ):
             with self.subTest(mode=mode):
-                engine = LocalSocketEngine(mode=mode)
+                engine = LocalSocketEngine(
+                    mode=mode,
+                    fixture_dir=str(Path(__file__).resolve().parent.parent / "fixtures" / "notes-service-v2"),
+                )
                 jpath = str(Path(self.tmpdir.name) / f"ls-j-{mode}.json")
                 ctrl = ContainerLifecycleController(engine, journal_path=jpath)
                 deadline = time.monotonic() + 60.0
@@ -413,7 +416,13 @@ class TestLocalSocketRealHTTP(unittest.TestCase):
         bdir = Path(self.tmpdir.name) / "ls-bundle"
         jpath = str(Path(self.tmpdir.name) / "ls-plan-journal.json")
         res = run_container_service_plan(
-            _make_plan(mode="B", runtime_extra={"engine": "local_socket"}),
+            _make_plan(
+                mode="B",
+                runtime_extra={
+                    "engine": "local_socket",
+                    "fixture_dir": str(Path(__file__).resolve().parent.parent / "fixtures" / "notes-service-v2"),
+                },
+            ),
             bdir,
             journal_path=jpath,
         )

@@ -601,8 +601,13 @@ class DockerEngine:
         return {"blocked": blocked, "detail": "outbound_blocked" if blocked else "outbound_reachable"}
 
 
-def _load_fixture_module(name):
-    fixture_path = Path(__file__).resolve().parents[2] / "fixtures" / "notes-service-v2" / f"{name}.py"
+def _load_fixture_module(name, fixture_dir=None):
+    base = (
+        Path(fixture_dir)
+        if fixture_dir is not None
+        else Path(__file__).resolve().parents[2] / "fixtures" / "notes-service-v2"
+    )
+    fixture_path = base / f"{name}.py"
     spec = importlib.util.spec_from_file_location(f"qasensei_notes_fixture_{name}", fixture_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -612,12 +617,12 @@ def _load_fixture_module(name):
 class LocalSocketEngine:
     """Real HTTP local-socket engine running notes-service-v2 servers on 127.0.0.1:0 (no Docker)."""
 
-    def __init__(self, *, mode="B", volatile_datastore=False, platform=FIRST_QUALIFICATION_PLATFORM):
+    def __init__(self, *, mode="B", volatile_datastore=False, platform=FIRST_QUALIFICATION_PLATFORM, fixture_dir=None):
         self.mode = mode
         self.volatile_datastore = bool(volatile_datastore)
         self.platform = platform
-        self._app_mod = _load_fixture_module("app")
-        self._ds_mod = _load_fixture_module("datastore")
+        self._app_mod = _load_fixture_module("app", fixture_dir=fixture_dir)
+        self._ds_mod = _load_fixture_module("datastore", fixture_dir=fixture_dir)
         self._networks = {}
         self._volumes = {}
         self._containers = {}
@@ -1949,7 +1954,11 @@ def run_container_service_plan(plan, bundle_dir, captures_dir=None, *, engine=No
 
     if engine is None:
         if runtime_profile.get("engine") == "local_socket":
-            engine = LocalSocketEngine(mode=mode, platform=platform)
+            engine = LocalSocketEngine(
+                mode=mode,
+                platform=platform,
+                fixture_dir=runtime_profile.get("fixture_dir"),
+            )
         else:
             engine = DockerEngine()
 
