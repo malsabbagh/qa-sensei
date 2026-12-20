@@ -72,6 +72,7 @@ jobs:
         env:
           QA_SENSEI_REAL_DOCKER: "1"
         run: |
+          set -euo pipefail
           cd "$RUNNER_TEMP"
           unset PYTHONPATH
           python -I -m unittest discover -s qa-docker-src/tests -p 'test_container_service.py' -k TestRealDockerEngineOptIn -v 2>&1 | tee "$RUNNER_TEMP/docker.log"
@@ -102,6 +103,7 @@ jobs:
         env:
           QA_SENSEI_REAL_BROWSER: "1"
         run: |
+          set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           cd "$RUNNER_TEMP"
           unset PYTHONPATH
