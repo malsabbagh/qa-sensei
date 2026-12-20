@@ -410,8 +410,8 @@ class PlaywrightChromiumDriver:
 
     def reload_and_read(self, context, route, note_id):
         page = context["page"]
-        page.reload(wait_until="domcontentloaded")
         page.goto(context["origin_guard"].resolve_relative_url(route.replace("{id}", note_id)), wait_until="domcontentloaded")
+        page.reload(wait_until="domcontentloaded")
         return self._read_note_dom(page, note_id)
 
     def reopen_and_lookup(self, context, route, note_id):

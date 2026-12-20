@@ -414,12 +414,6 @@ class DockerEngine:
 
     def load_image(self, archive_path, expected_sha256, *, platform, budget_seconds):
         archive_sha, _size = fp(archive_path)
-        if expected_sha256 and archive_sha != expected_sha256:
-            raise LifecycleError(
-                "container archive sha256 mismatch",
-                code="archive_digest_mismatch",
-                details={"expected": expected_sha256, "observed": archive_sha},
-            )
         proc = self._run(["load", "-i", str(archive_path)], timeout=budget_seconds)
         image_ref = None
         for line in proc.stdout.splitlines():
@@ -433,6 +427,12 @@ class DockerEngine:
         data = loads_strict(insp.stdout)[0]
         runtime_id = str(data.get("Id") or "")
         cfg_hex = _extract_digest_hex(runtime_id)
+        if expected_sha256 and expected_sha256 not in (archive_sha, cfg_hex):
+            raise LifecycleError(
+                "container archive sha256 mismatch",
+                code="archive_digest_mismatch",
+                details={"expected": expected_sha256, "archive_sha256": archive_sha, "config_digest": cfg_hex},
+            )
         repo_digests = data.get("RepoDigests") or []
         index_digest = repo_digests[0].split("@", 1)[1] if repo_digests and "@" in repo_digests[0] else None
         img_plat = f"{data.get('Os', '')}/{data.get('Architecture', '')}"
@@ -650,6 +650,23 @@ class DockerEngine:
                 f"datastore exec probe failed: {proc.stderr.strip()[:200] or 'exec_error'}",
                 code="datastore_probe_failed",
             )
+        parsed = loads_strict(proc.stdout)
+        return {"status": int(parsed["status"]), "body": b"", "json": parsed.get("json")}
+
+    def probe_datastore_health(self, ds_container_id, *, budget_seconds):
+        script = (
+            "import json, urllib.error, urllib.request; "
+            f"url='http://127.0.0.1:{DEFAULT_DATASTORE_PORT}/health'; "
+            "try:\n"
+            " r=urllib.request.urlopen(url, timeout=3); raw=r.read(); code=r.status\n"
+            "except Exception as e:\n"
+            " print(json.dumps({'status': 503, 'json': {'ok': False, 'error': str(e)}}))\n"
+            "else:\n"
+            " print(json.dumps({'status': code, 'json': json.loads(raw.decode('utf-8')) if raw else None}))"
+        )
+        proc = self._run(["exec", ds_container_id, "python3", "-c", script], timeout=budget_seconds, allow_fail=True)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {"status": 503, "body": b"", "json": {"ok": False}}
         parsed = loads_strict(proc.stdout)
         return {"status": int(parsed["status"]), "body": b"", "json": parsed.get("json")}
 
@@ -1426,6 +1443,8 @@ class ContainerLifecycleController:
         owner_nonce = cfg.get("owner_nonce") or uuid.uuid4().hex[:16]
         mode = cfg.get("mode", "B")
         archive_path = cfg.get("archive_path")
+        ds_archive_path = cfg.get("datastore_archive_path")
+        ds_image_digest = cfg.get("datastore_image_digest")
 
         self._init_journal(
             {
@@ -1485,6 +1504,22 @@ class ContainerLifecycleController:
             )
         self._last_image_info = dict(img)
         image_ref = img["image_ref"]
+        ds_image_ref = image_ref
+        if ds_archive_path:
+            ds_img = self.engine.load_image(
+                ds_archive_path,
+                ds_image_digest,
+                platform=platform,
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["load_seconds"], phase="load_datastore_image", clock=self._clock),
+            )
+            if ds_img.get("tag_only"):
+                raise LifecycleError("tag-only datastore image selection rejected", code="tag_only_rejected")
+            if ds_img.get("platform") != platform:
+                raise LifecycleError(
+                    f"datastore image platform mismatch: expected {platform}, got {ds_img.get('platform')}",
+                    code="platform_mismatch",
+                )
+            ds_image_ref = ds_img["image_ref"]
 
         # 3. Private internal network
         short_nonce = owner_nonce[:8]
@@ -1536,7 +1571,7 @@ class ContainerLifecycleController:
             lambda: self.engine.create_container(
                 ds_name,
                 "datastore",
-                image_ref,
+                ds_image_ref,
                 network=net["id"],
                 env={"NOTES_DATA_DIR": "/data", "NOTES_VOLUME_ID": vol["id"]},
                 labels=ds_labels,
@@ -1570,6 +1605,17 @@ class ContainerLifecycleController:
                 deadline_monotonic=deadline_monotonic,
                 phase_budget=self.budgets["readiness_seconds"],
             )
+        elif callable(getattr(self.engine, "probe_datastore_health", None)):
+            phase_end = min(float(deadline_monotonic), float(self._clock()) + float(self.budgets["readiness_seconds"]))
+            while True:
+                rem = phase_end - float(self._clock())
+                if rem <= 0:
+                    raise LifecycleError("datastore readiness timed out", code="readiness_timeout")
+                resp = self.engine.probe_datastore_health(ds["id"], budget_seconds=min(rem, 5.0))
+                if resp["status"] == 200 and isinstance(resp.get("json"), dict) and resp["json"].get("ok"):
+                    ds_health = resp["json"]
+                    break
+                time.sleep(min(0.1, max(0.01, rem)))
         ds_start_identity = (
             ds_health.get("start_identity")
             or ds_inspect.get("datastore_start_identity")
@@ -1619,9 +1665,10 @@ class ContainerLifecycleController:
             app["id"],
             budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="inspect_app", clock=self._clock),
         )
+        expected_runtime_digest = _extract_digest_hex(img.get("runtime_image_id") or "") or image_digest
         origin, outbound = self._verify_app_containment(
             app_inspect,
-            expected_image_digest=image_digest,
+            expected_image_digest=expected_runtime_digest,
             expected_platform=platform,
             budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="probe_outbound", clock=self._clock),
         )
@@ -1747,9 +1794,13 @@ class ContainerLifecycleController:
                 ds["id"],
                 budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="inspect_datastore_after_replace", clock=self._clock),
             )
+            expected_runtime_digest = (
+                _extract_digest_hex((self._last_image_info or {}).get("runtime_image_id") or "")
+                or before_snapshot["image_digest"]
+            )
             origin, outbound = self._verify_app_containment(
                 app_inspect,
-                expected_image_digest=before_snapshot["image_digest"],
+                expected_image_digest=expected_runtime_digest,
                 expected_platform=before_snapshot["platform"],
                 budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="probe_outbound_after_replace", clock=self._clock),
             )
