@@ -1,0 +1,834 @@
+"""Closed Draft 2020-12 JSON Schemas and stdlib-only validator for QA-Sensei v2."""
+from importlib import resources
+import json
+import math
+from pathlib import Path
+import re
+
+from .common import (
+    CAPTURE_STATUSES,
+    CLEANUP_STATUSES,
+    CRITERION_PLAN_STATUSES,
+    CRITERION_RESULTS,
+    LINEAGE_STATUSES,
+    MAX_CAPTURES,
+    MAX_CHECKS,
+    MAX_CRITERIA,
+    MAX_INDEXED,
+    MAX_OBLIGATIONS,
+    MAX_TOP_LEVEL_REFS,
+    OUTCOMES,
+    SCOPES,
+    STAGES,
+    VERDICTS,
+    sha256_bytes,
+)
+from .lifecycle import HANDLE_SCHEMA, HANDLE_STATUSES
+
+DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+
+def _record(**properties):
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def _array(items, low=None, high=None):
+    result = {"type": "array", "items": items}
+    if low is not None:
+        result["minItems"] = low
+    if high is not None:
+        result["maxItems"] = high
+    return result
+
+
+def _ref(name):
+    return {"$ref": "#/$defs/" + name}
+
+
+def _fixed(value):
+    return {"const": value}
+
+
+def _choice(*values):
+    return {"enum": list(values)}
+
+
+def _relative_path(excluded_segment):
+    end = r"(?![\s\S])"
+    segment = rf"(?!{excluded_segment}(?:/|{end}))[^/]+"
+    return {"type": "string", "pattern": rf"^{segment}(?:/{segment})*{end}"}
+
+
+STRING = {"type": "string"}
+TEXT = {"type": "string", "minLength": 1}
+NULLABLE_TEXT = {"type": ["string", "null"]}
+BOOL = {"type": "boolean"}
+NULLABLE_BOOL = {"type": ["boolean", "null"]}
+OBJECT = {"type": "object"}
+NULLABLE_OBJECT = {"type": ["object", "null"]}
+UINT = {"type": "integer", "minimum": 0}
+POS_INT = {"type": "integer", "minimum": 1}
+NUMBER = {"type": "number", "minimum": 0}
+SHA = {"type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}
+NULLABLE_SHA = {"anyOf": [SHA, {"type": "null"}]}
+OID = {"type": "string", "maxLength": 40, "pattern": "^[0-9a-f]{40}$"}
+ABS = {"type": "string", "pattern": "^/"}
+LOOPBACK_ORIGIN = {"type": "string", "pattern": r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})$"}
+FIXTURE = _relative_path(r"\.\.")
+REL = _relative_path(r"\.{1,2}")
+
+SHA_MAP = {"type": "object", "propertyNames": TEXT, "additionalProperties": SHA}
+FIXTURE_DIGESTS = {"type": "object", "propertyNames": FIXTURE, "additionalProperties": SHA}
+
+VERDICT = _choice(*VERDICTS)
+STATUS = _choice(*OUTCOMES)
+SCOPE = _choice(*SCOPES)
+STAGE = _choice(*STAGES)
+PLAN_STATUS = _choice(*CRITERION_PLAN_STATUSES)
+CRITERION_RESULT = _choice(*CRITERION_RESULTS)
+LINEAGE_STATUS = _choice(*LINEAGE_STATUSES)
+CLEANUP_STATUS = _choice(*CLEANUP_STATUSES)
+CAPTURE_STATUS = _choice(*CAPTURE_STATUSES)
+EXECUTION_STATUS = _choice("completed", "not_run")
+
+DEFS_V2 = {
+    "file": _record(path=REL, sha256=SHA, size=UINT),
+    "counts": _record(**{status: UINT for status in OUTCOMES}),
+    "criterion-counts": _record(passed=UINT, failed=UINT, not_verified=UINT, deferred=UINT),
+    "candidate": _record(
+        schema=_fixed("sensei.candidate/1.0"),
+        repository=ABS,
+        base_commit=OID,
+        commit=OID,
+        tree=OID,
+        diff_sha256=SHA,
+        dirty=_fixed(False),
+        untracked_sha256=SHA,
+        fixture_sha256=SHA,
+        environment_sha256=SHA,
+    ),
+    "nullable-candidate": {"anyOf": [_ref("candidate"), {"type": "null"}]},
+    "settled-effect": _record(kind=TEXT, count=UINT),
+    "unresolved-effect": _record(
+        kind=TEXT,
+        count=UINT,
+        status=_fixed("unresolved"),
+        recovery_ref=TEXT,
+    ),
+    "effect": {"anyOf": [_ref("settled-effect"), _ref("unresolved-effect")]},
+    "unresolved-obligation": _record(
+        kind=TEXT,
+        count=UINT,
+        status=_fixed("unresolved"),
+        recovery_ref=TEXT,
+    ),
+    "profile-descriptor": _record(
+        id=TEXT,
+        version=TEXT,
+        installed=BOOL,
+        qualified=BOOL,
+        available=BOOL,
+        supported_operations=_array(TEXT),
+        missing_prerequisites=_array(TEXT),
+        effects=_array(TEXT),
+        limits=OBJECT,
+        platforms=_array(TEXT),
+    ),
+    "limits": _record(
+        cap_bytes=UINT,
+        plan_bytes=UINT,
+        observation_bytes_per_check=UINT,
+        design_bytes=UINT,
+        max_checks=UINT,
+        max_indexed=UINT,
+        max_top_level_refs=UINT,
+        max_criteria=UINT,
+        max_obligations=UINT,
+        max_captures=UINT,
+        max_capture_bytes=UINT,
+        max_capture_total_bytes=UINT,
+        timeout_seconds_per_check=UINT,
+    ),
+    "inventory-criterion": _record(
+        criterion_id=TEXT,
+        feature_or_story=TEXT,
+        owner=TEXT,
+        requirement_digest=SHA,
+        requirement_ref=TEXT,
+        scope=SCOPE,
+        summary=TEXT,
+        text_ref=TEXT,
+        waivable=BOOL,
+    ),
+    "deferred-criterion": _record(
+        criterion_id=TEXT,
+        owner=TEXT,
+        authority_ref=TEXT,
+        reason=TEXT,
+        scope=SCOPE,
+    ),
+    "check-design": _record(
+        check_id=TEXT,
+        profile=TEXT,
+        profile_digest=SHA,
+        purpose=TEXT,
+        actions=_array({"anyOf": [OBJECT, TEXT]}),
+        setup=OBJECT,
+        depends_on=_array(TEXT),
+        fixture_hashes=FIXTURE_DIGESTS,
+        inputs=_array(OBJECT),
+        outputs=_array(OBJECT),
+        expected=OBJECT,
+        comparator=TEXT,
+        required_evidence=_array(TEXT),
+        effects=_array(TEXT),
+        timeout_seconds=NUMBER,
+        resource_limits=OBJECT,
+        teardown=OBJECT,
+    ),
+    "bound-check": _record(
+        check_id=TEXT,
+        id=TEXT,
+        profile=TEXT,
+        profile_id=TEXT,
+        profile_digest=SHA,
+        criterion_ids=_array(TEXT, 0, MAX_CRITERIA),
+        required=BOOL,
+        purpose=TEXT,
+        actions=_array({"anyOf": [OBJECT, TEXT]}),
+        setup=OBJECT,
+        depends_on=_array(TEXT),
+        fixture_hashes=FIXTURE_DIGESTS,
+        inputs=_array(OBJECT),
+        outputs=_array(OBJECT),
+        expected=OBJECT,
+        comparator=TEXT,
+        required_evidence=_array(TEXT),
+        effects=_array(TEXT),
+        allowed_effects=_array(TEXT),
+        timeout_seconds=NUMBER,
+        timeouts=OBJECT,
+        resource_limits=OBJECT,
+        teardown=OBJECT,
+    ),
+    "obligation": {
+        "type": "object",
+        "properties": {
+            "obligation_id": TEXT,
+            "purpose": TEXT,
+            "scope": SCOPE,
+            "stage": STAGE,
+            "subject_rule": {"anyOf": [TEXT, OBJECT]},
+            "check_ids": _array(TEXT, 0, MAX_CHECKS),
+            "required_check_ids": _array(TEXT, 0, MAX_CHECKS),
+            "expected_verdict": VERDICT,
+            "expected_witness": {"anyOf": [TEXT, OBJECT, {"type": "null"}]},
+            "target_values": OBJECT,
+        },
+        "required": [
+            "obligation_id",
+            "purpose",
+            "scope",
+            "stage",
+            "subject_rule",
+            "check_ids",
+            "expected_verdict",
+            "expected_witness",
+            "target_values",
+        ],
+        "additionalProperties": False,
+    },
+    "coverage-entry": _record(
+        criterion_id=TEXT,
+        scope=SCOPE,
+        criterion_plan_status=PLAN_STATUS,
+        result=CRITERION_RESULT,
+        check_ids=_array(TEXT),
+        deferral_ref=NULLABLE_TEXT,
+        missing=_array(TEXT),
+    ),
+    "refusal": _record(
+        code=TEXT,
+        message=TEXT,
+        offending_id=NULLABLE_TEXT,
+    ),
+    "subject-artifact": _record(
+        kind=TEXT,
+        platform=TEXT,
+        algorithm=TEXT,
+        digest_scope=TEXT,
+        expected_sha256=NULLABLE_SHA,
+    ),
+    "subject": _record(
+        kind=TEXT,
+        label=TEXT,
+        source_qualified=BOOL,
+        candidate_ref=NULLABLE_TEXT,
+        artifact=_ref("subject-artifact"),
+    ),
+    "observed-artifact": _record(
+        kind=TEXT,
+        os_arch=TEXT,
+        algorithm=TEXT,
+        digest_scope=TEXT,
+        observed_artifact_sha256=NULLABLE_SHA,
+        reason=NULLABLE_TEXT,
+        image_details=NULLABLE_OBJECT,
+    ),
+    "capture": _record(
+        capture_id=TEXT,
+        role=TEXT,
+        rel_path=REL,
+        media_type=TEXT,
+        size=UINT,
+        sha256=SHA,
+        optional=BOOL,
+    ),
+    "check-receipt-v2": _record(
+        id=TEXT,
+        check_spec_sha256=SHA,
+        criterion_ids=_array(TEXT, 0, MAX_CRITERIA),
+        required=BOOL,
+        started_at=TEXT,
+        ended_at=TEXT,
+        exit_code={"type": ["integer", "null"]},
+        timeout=BOOL,
+        output_capped=BOOL,
+        expected=OBJECT,
+        observed=OBJECT,
+        effects=_array(_ref("effect")),
+        reported_status=_choice(None, *OUTCOMES),
+        status=STATUS,
+        reason=NULLABLE_TEXT,
+        stdout=_ref("file"),
+        stderr=_ref("file"),
+    ),
+    "report-check": _record(
+        id=TEXT,
+        required=BOOL,
+        status=STATUS,
+        criterion_ids=_array(TEXT, 0, MAX_CRITERIA),
+        reason=NULLABLE_TEXT,
+    ),
+    "report-criterion": _record(
+        criterion_id=TEXT,
+        scope=SCOPE,
+        criterion_plan_status=PLAN_STATUS,
+        deferral_decision={"anyOf": [TEXT, OBJECT, {"type": "null"}]},
+        check_ids=_array(TEXT),
+        result=CRITERION_RESULT,
+    ),
+    "v2-ref": _record(
+        role=TEXT,
+        producer=TEXT,
+        media_type=TEXT,
+        locator=TEXT,
+        bytes=UINT,
+        sha256=SHA,
+    ),
+    # 17 Public v2 schemas:
+    "capabilities": _record(
+        schema=_fixed("sensei.qa.capabilities/2.0"),
+        cli_version=TEXT,
+        schema_digests=SHA_MAP,
+        default_profile=TEXT,
+        profiles=_array(_ref("profile-descriptor"), 1),
+        formats=_fixed([1, 2]),
+        canonical_outcomes=_array(STATUS, 1),
+        verdicts=_array(VERDICT, 1),
+        criterion_plan_statuses=_array(PLAN_STATUS, 1),
+        criterion_results=_array(CRITERION_RESULT, 1),
+        lineage_statuses=_array(LINEAGE_STATUS, 1),
+        cleanup_statuses=_array(CLEANUP_STATUS, 1),
+        capture_statuses=_array(CAPTURE_STATUS, 1),
+        limits=_ref("limits"),
+    ),
+    "requirement-inventory": _record(
+        schema=_fixed("sensei.qa.inventory/1.0"),
+        initiative_id=TEXT,
+        criteria=_array(_ref("inventory-criterion"), 1, MAX_CRITERIA),
+    ),
+    "oracle-draft": _record(
+        schema=_fixed("sensei.qa.oracle-draft/1.0"),
+        initiative_id=TEXT,
+        selected_scope=SCOPE,
+        selected_criteria=_array(TEXT, 0, MAX_CRITERIA),
+        mappings=_array(OBJECT),
+        deferrals=_array(_ref("deferred-criterion"), 0, MAX_CRITERIA),
+        decisions=_array(OBJECT),
+        checks=_array(_ref("check-design"), 0, 64),
+        obligations=_array(_ref("obligation"), 0, MAX_OBLIGATIONS),
+        questions=_array(TEXT),
+    ),
+    "oracle-preview": _record(
+        schema=_fixed("sensei.qa.oracle-preview/1.0"),
+        design_sha256=SHA,
+        initiative_id=TEXT,
+        selected_scope=SCOPE,
+        coverage=_array(_ref("coverage-entry"), 0, MAX_CRITERIA),
+        deferred_work=_array(_ref("deferred-criterion"), 0, MAX_CRITERIA),
+        questions=_array(TEXT),
+        refusals=_array(_ref("refusal")),
+        valid_for_freeze=BOOL,
+    ),
+    "oracle": _record(
+        schema=_fixed("sensei.qa.oracle/1.0"),
+        initiative_id=TEXT,
+        selected_scope=SCOPE,
+        design_sha256=SHA,
+        approval_ref=TEXT,
+        inventory=_ref("requirement-inventory"),
+        selected_criteria=_array(TEXT, 0, MAX_CRITERIA),
+        coverage=_array(_ref("coverage-entry"), 0, MAX_CRITERIA),
+        deferred_work=_array(_ref("deferred-criterion"), 0, MAX_CRITERIA),
+        checks=_array(_ref("check-design"), 0, 64),
+        obligations=_array(_ref("obligation"), 0, MAX_OBLIGATIONS),
+        decisions=_array(OBJECT),
+        policy=OBJECT,
+        policy_sha256=SHA,
+        catalog=OBJECT,
+        catalog_sha256=SHA,
+        limits=OBJECT,
+    ),
+    "oracle-ack": _record(
+        schema=_fixed("sensei.qa.oracle-ack/1.0"),
+        oracle_sha256=SHA,
+        design_sha256=SHA,
+        initiative_id=TEXT,
+        selected_scope=SCOPE,
+        criterion_count=UINT,
+        obligation_count=UINT,
+        check_count=UINT,
+        output_path=NULLABLE_TEXT,
+    ),
+    "plan-v2": _record(
+        schema=_fixed("sensei.qa.plan/2.0"),
+        oracle_sha256=SHA,
+        design_sha256=SHA,
+        initiative_id=TEXT,
+        obligation_id=TEXT,
+        operation_id=TEXT,
+        scope=SCOPE,
+        stage=STAGE,
+        run_key=TEXT,
+        task_id=STRING,
+        suite=STRING,
+        phase=STRING,
+        profile_id=TEXT,
+        profile_digest=SHA,
+        expected_verdict=VERDICT,
+        expected_witness={"anyOf": [TEXT, OBJECT, {"type": "null"}]},
+        subject=_ref("subject"),
+        subject_digest=SHA,
+        candidate=_ref("nullable-candidate"),
+        baseline_permission=NULLABLE_OBJECT,
+        build_evidence_refs=_array(TEXT),
+        fixture_digests=FIXTURE_DIGESTS,
+        runtime_profile=OBJECT,
+        environment=OBJECT,
+        environment_sha256=SHA,
+        check_ids=_array(TEXT, 1, MAX_CHECKS),
+        checks=_array(_ref("bound-check"), 1, MAX_CHECKS),
+        criterion_ids=_array(TEXT, 0, MAX_CRITERIA),
+        deferred_work=_array(_ref("deferred-criterion"), 0, MAX_CRITERIA),
+        limits=OBJECT,
+    ),
+    "receipt-v2": _record(
+        schema=_fixed("sensei.qa.receipt/2.0"),
+        kind=_fixed("qa_report"),
+        producer=_fixed("qasensei"),
+        run_key=TEXT,
+        task_id=STRING,
+        suite=STRING,
+        workflow_id=TEXT,
+        operation_id=TEXT,
+        scope=SCOPE,
+        stage=STAGE,
+        obligation_id=TEXT,
+        profile_id=TEXT,
+        plan_sha256=SHA,
+        oracle_sha256=SHA,
+        subject_digest=NULLABLE_SHA,
+        source=NULLABLE_OBJECT,
+        candidate=_ref("nullable-candidate"),
+        candidate_unchanged=BOOL,
+        artifact=NULLABLE_OBJECT,
+        declared_captures=_array(_ref("capture"), 0, MAX_CAPTURES),
+        started_at=TEXT,
+        ended_at=TEXT,
+        execution_phase=_choice("completed", "pre_dispatch_refused"),
+        cleanup_status=CLEANUP_STATUS,
+        unresolved_obligations=_array(_ref("unresolved-obligation")),
+        checks=_array(_ref("check-receipt-v2"), 1, MAX_CHECKS),
+        counts=_ref("counts"),
+        verdict=VERDICT,
+        error=NULLABLE_TEXT,
+    ),
+    "manifest-v2": _record(
+        schema=_fixed("sensei.qa.manifest/2.0"),
+        kind=_fixed("qa_bundle_manifest"),
+        plan_sha256=SHA,
+        receipt_sha256=SHA,
+        artifacts=_array(_ref("file"), 2, MAX_INDEXED),
+    ),
+    "running-marker-v2": _record(
+        schema=_fixed("sensei.qa.marker/2.0"),
+        kind=_fixed("qa_run_marker"),
+        state=_fixed("running"),
+        run_key=TEXT,
+        started_at=TEXT,
+        plan_sha256=SHA,
+    ),
+    "complete-marker-v2": _record(
+        schema=_fixed("sensei.qa.marker/2.0"),
+        kind=_fixed("qa_run_marker"),
+        state=_fixed("complete"),
+        run_key=TEXT,
+        plan_sha256=SHA,
+        receipt_sha256=SHA,
+        manifest_sha256=SHA,
+        ended_at=TEXT,
+    ),
+    "handoff-v2": _record(
+        schema=_fixed("sensei.qa.handoff/2.0"),
+        task_id=STRING,
+        suite=STRING,
+        operation_id=TEXT,
+        scope=SCOPE,
+        stage=STAGE,
+        obligation_id=TEXT,
+        plan_sha256=SHA,
+        oracle_sha256=SHA,
+        subject_digest=SHA,
+        expected_artifact_sha256=NULLABLE_SHA,
+        trusted_policy_sha256=SHA,
+        trusted_policy=NULLABLE_OBJECT,
+        candidate=_ref("nullable-candidate"),
+        expected_verdict=VERDICT,
+    ),
+    "build-receipt": _record(
+        schema=_fixed("sensei.code.build-receipt/1.0"),
+        producer=TEXT,
+        operation_id=TEXT,
+        receipt_id=TEXT,
+        plan_sha256=SHA,
+        revision=TEXT,
+        scope=SCOPE,
+        stage=STAGE,
+        repository=ABS,
+        base_commit=OID,
+        commit=OID,
+        tree=OID,
+        diff_sha256=SHA,
+        recipe_sha256=SHA,
+        materials_sha256=SHA,
+        builder_id=TEXT,
+        builder_profile=TEXT,
+        platform=TEXT,
+        output_kind=TEXT,
+        digest_algorithm=TEXT,
+        digest_scope=TEXT,
+        output_sha256=SHA,
+        authenticated=BOOL,
+        attestation_ref=TEXT,
+        created_at=TEXT,
+    ),
+    "report-v2": _record(
+        schema=_fixed("sensei.qa.report/2.0"),
+        kind=_fixed("qa_report"),
+        producer=_fixed("qasensei"),
+        run_key=TEXT,
+        task_id=STRING,
+        suite=STRING,
+        workflow_id=TEXT,
+        operation_id=TEXT,
+        scope=SCOPE,
+        stage=STAGE,
+        obligation_id=TEXT,
+        profile_id=TEXT,
+        plan_sha256=SHA,
+        oracle_sha256=SHA,
+        subject_digest=NULLABLE_SHA,
+        source=NULLABLE_OBJECT,
+        artifact=NULLABLE_OBJECT,
+        artifact_match=NULLABLE_BOOL,
+        lineage_status=LINEAGE_STATUS,
+        lineage_verified=BOOL,
+        lineage_reason=NULLABLE_TEXT,
+        source_qualified=BOOL,
+        build_ref=NULLABLE_TEXT,
+        conflicts=_array(TEXT),
+        provenance=OBJECT,
+        execution_status=EXECUTION_STATUS,
+        evidence_integrity=_fixed("passed"),
+        cleanup_status=CLEANUP_STATUS,
+        unresolved_obligations=_array(_ref("unresolved-obligation")),
+        optional_captures_status=CAPTURE_STATUS,
+        capture_notices=_array(TEXT),
+        missing_proof=_array(TEXT),
+        next_unresolved_action=NULLABLE_TEXT,
+        criteria=_array(_ref("report-criterion"), 0, MAX_CRITERIA),
+        checks=_array(_ref("report-check"), 1, MAX_CHECKS),
+        counts=_ref("counts"),
+        criterion_counts=_ref("criterion-counts"),
+        verdict=VERDICT,
+        error=NULLABLE_TEXT,
+    ),
+    "export-v2": _record(
+        schema=_fixed("sensei.qa/2.0"),
+        task_id=STRING,
+        suite=STRING,
+        workflow_id=TEXT,
+        run_key=TEXT,
+        operation_id=TEXT,
+        scope=SCOPE,
+        stage=STAGE,
+        obligation_id=TEXT,
+        plan_sha256=SHA,
+        oracle_sha256=SHA,
+        subject_digest=NULLABLE_SHA,
+        observed_artifact_sha256=NULLABLE_SHA,
+        artifact_match=NULLABLE_BOOL,
+        lineage_status=LINEAGE_STATUS,
+        lineage_verified=BOOL,
+        source_qualified=BOOL,
+        cleanup_status=CLEANUP_STATUS,
+        optional_captures_status=CAPTURE_STATUS,
+        counts=_ref("counts"),
+        criterion_counts=_ref("criterion-counts"),
+        verdict=VERDICT,
+        execution_status=EXECUTION_STATUS,
+        evidence_integrity=_fixed("passed"),
+        top_level_ref_count={"type": "integer", "minimum": 1, "maximum": MAX_TOP_LEVEL_REFS},
+        report_ref=_ref("v2-ref"),
+        manifest_ref=_ref("v2-ref"),
+        receipt_ref=_ref("v2-ref"),
+        marker_ref=_ref("v2-ref"),
+        dependencies=_array(_ref("v2-ref"), 0, 12),
+    ),
+    "verification-v2": _record(
+        schema=_fixed("sensei.qa.verification/2.0"),
+        original_export_sha256=SHA,
+        original_report_sha256=SHA,
+        run_key=TEXT,
+        operation_id=TEXT,
+        stage=STAGE,
+        subject_digest=NULLABLE_SHA,
+        expected_subject_sha256=NULLABLE_SHA,
+        observed_artifact_sha256=NULLABLE_SHA,
+        build_ref=NULLABLE_TEXT,
+        policy_id=NULLABLE_TEXT,
+        artifact_match=NULLABLE_BOOL,
+        lineage_status=LINEAGE_STATUS,
+        lineage_verified=BOOL,
+        lineage_reason=NULLABLE_TEXT,
+        conflicts=_array(TEXT),
+        source_qualified=BOOL,
+        created_at=TEXT,
+    ),
+    "service-handle": _record(
+        schema=_fixed(HANDLE_SCHEMA),
+        run_id=TEXT,
+        operation_id=TEXT,
+        subject_digest=SHA,
+        generation=POS_INT,
+        origin=LOOPBACK_ORIGIN,
+        app_instance_id=TEXT,
+        datastore_instance_id=TEXT,
+        datastore_start_identity=TEXT,
+        volume_id=TEXT,
+        image_digest=SHA,
+        platform=TEXT,
+        scope=SCOPE,
+        readiness_proof_sha256=SHA,
+        created_at=TEXT,
+        deadline_monotonic=NUMBER,
+        status=_choice(*HANDLE_STATUSES),
+    ),
+}
+
+PUBLIC_V2 = (
+    "capabilities",
+    "requirement-inventory",
+    "oracle-draft",
+    "oracle-preview",
+    "oracle",
+    "oracle-ack",
+    "plan-v2",
+    "receipt-v2",
+    "manifest-v2",
+    "running-marker-v2",
+    "complete-marker-v2",
+    "handoff-v2",
+    "build-receipt",
+    "report-v2",
+    "export-v2",
+    "verification-v2",
+    "service-handle",
+)
+
+
+def standalone_v2(name):
+    """Build a standalone Draft 2020-12 schema with local $defs only."""
+    if name not in DEFS_V2:
+        raise KeyError(f"unknown v2 schema: {name}")
+    definitions = {}
+
+    def include(node):
+        if isinstance(node, list):
+            for item in node:
+                include(item)
+        elif isinstance(node, dict):
+            if "$ref" in node:
+                key = node["$ref"].split("/")[-1]
+                if key not in definitions:
+                    definitions[key] = DEFS_V2[key]
+                    include(DEFS_V2[key])
+            else:
+                for value in node.values():
+                    include(value)
+
+    schema = DEFS_V2[name]
+    include(schema)
+    result = {
+        "$schema": DIALECT,
+        "$id": f"urn:qasensei:schema:2.0:{name}",
+        "$comment": (
+            "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. "
+            "The CLI additionally enforces byte limits, linked records, digests, and execution identity."
+        ),
+        **schema,
+    }
+    if definitions:
+        result["$defs"] = definitions
+    return result
+
+
+def schema_digests_v2():
+    """Return {schema_name: sha256} for the exact packaged .schema.json bytes."""
+    digests = {}
+    fallback_dir = Path(__file__).resolve().parent.parent / "qasensei_contracts" / "v2"
+    pkg_dir = None
+    try:
+        pkg_dir = resources.files("qasensei_contracts.v2")
+    except Exception:
+        pkg_dir = None
+    for name in sorted(PUBLIC_V2):
+        filename = f"{name}.schema.json"
+        data = None
+        if pkg_dir is not None:
+            candidate = pkg_dir.joinpath(filename)
+            if candidate.is_file():
+                data = candidate.read_bytes()
+        if data is None:
+            data = (fallback_dir / filename).read_bytes()
+        digests[name] = sha256_bytes(data)
+    return digests
+
+
+class InvalidV2(ValueError):
+    """A JSON value does not satisfy a QA-Sensei v2 structural contract."""
+
+
+_TYPES = {
+    "object": (dict,),
+    "array": (list,),
+    "string": (str,),
+    "boolean": (bool,),
+    "integer": (int,),
+    "number": (int, float),
+    "null": (type(None),),
+}
+
+
+def validate_v2(name, value):
+    """Validate `value` against `DEFS_V2[name]` using stdlib only."""
+    if name not in DEFS_V2:
+        raise InvalidV2(f"unknown v2 schema: {name}")
+    _validate(DEFS_V2[name], value, name)
+    return value
+
+
+def _validate(schema, value, path):
+    if "$ref" in schema:
+        return _validate(DEFS_V2[schema["$ref"].split("/")[-1]], value, path)
+    if "anyOf" in schema:
+        last_error = None
+        for branch in schema["anyOf"]:
+            try:
+                _validate(branch, value, path)
+                return
+            except InvalidV2 as exc:
+                last_error = exc
+        raise InvalidV2(f"{path} did not match any allowed schema ({last_error})")
+    kinds = schema.get("type", [])
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    if kinds and not any(type(value) in _TYPES[kind] for kind in kinds):
+        raise InvalidV2(f"{path} has an invalid type")
+    if "const" in schema:
+        literal = schema["const"]
+        if type(value) is not type(literal) or value != literal:
+            raise InvalidV2(f"{path} has an invalid constant")
+    if "enum" in schema and value not in schema["enum"]:
+        raise InvalidV2(f"{path} has an unsupported value")
+    if type(value) in (int, float):
+        if (
+            (isinstance(value, float) and not math.isfinite(value))
+            or ("minimum" in schema and value < schema["minimum"])
+            or ("maximum" in schema and value > schema["maximum"])
+        ):
+            raise InvalidV2(f"{path} is out of range")
+    if isinstance(value, str):
+        if (
+            len(value) < schema.get("minLength", 0)
+            or ("maxLength" in schema and len(value) > schema["maxLength"])
+            or ("pattern" in schema and not re.search(schema["pattern"], value))
+        ):
+            raise InvalidV2(f"{path} is an invalid string")
+    if isinstance(value, list):
+        if (
+            len(value) < schema.get("minItems", 0)
+            or ("maxItems" in schema and len(value) > schema["maxItems"])
+        ):
+            raise InvalidV2(f"{path} has an invalid length")
+        prefix = schema.get("prefixItems", [])
+        for idx, item in enumerate(value):
+            child = prefix[idx] if idx < len(prefix) else schema.get("items", {})
+            _validate(child, item, f"{path}[{idx}]")
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        missing = set(schema.get("required", ())) - value.keys()
+        if missing:
+            raise InvalidV2(f"{path} has missing properties: {sorted(missing)}")
+        additional = schema.get("additionalProperties", True)
+        extra_keys = value.keys() - properties.keys()
+        if additional is False and extra_keys:
+            raise InvalidV2(f"{path} has unexpected properties: {sorted(extra_keys)}")
+        prop_names = schema.get("propertyNames")
+        if prop_names is not None:
+            for key in value:
+                _validate(prop_names, key, f"{path}.<key:{key}>")
+        for field, child in properties.items():
+            if field in value:
+                _validate(child, value[field], f"{path}.{field}")
+        if isinstance(additional, dict):
+            for field in extra_keys:
+                _validate(additional, value[field], f"{path}.{field}")
+
+
+def _emit_schemas():
+    directory = Path(__file__).resolve().parent.parent / "qasensei_contracts" / "v2"
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in PUBLIC_V2:
+        text = json.dumps(standalone_v2(name), indent=2, ensure_ascii=False)
+        (directory / f"{name}.schema.json").write_text(text + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    _emit_schemas()

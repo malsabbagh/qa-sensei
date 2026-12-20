@@ -1,0 +1,300 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:export-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa/2.0"
+    },
+    "task_id": {
+      "type": "string"
+    },
+    "suite": {
+      "type": "string"
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "stage": {
+      "enum": [
+        "baseline",
+        "pre_merge",
+        "landed"
+      ]
+    },
+    "obligation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "oracle_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "subject_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "observed_artifact_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "artifact_match": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "lineage_status": {
+      "enum": [
+        "verified",
+        "unverified",
+        "mismatch"
+      ]
+    },
+    "lineage_verified": {
+      "type": "boolean"
+    },
+    "source_qualified": {
+      "type": "boolean"
+    },
+    "cleanup_status": {
+      "enum": [
+        "clean",
+        "unresolved"
+      ]
+    },
+    "optional_captures_status": {
+      "enum": [
+        "complete",
+        "absent",
+        "tampered"
+      ]
+    },
+    "counts": {
+      "$ref": "#/$defs/counts"
+    },
+    "criterion_counts": {
+      "$ref": "#/$defs/criterion-counts"
+    },
+    "verdict": {
+      "enum": [
+        "passed",
+        "failed",
+        "incomplete"
+      ]
+    },
+    "execution_status": {
+      "enum": [
+        "completed",
+        "not_run"
+      ]
+    },
+    "evidence_integrity": {
+      "const": "passed"
+    },
+    "top_level_ref_count": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16
+    },
+    "report_ref": {
+      "$ref": "#/$defs/v2-ref"
+    },
+    "manifest_ref": {
+      "$ref": "#/$defs/v2-ref"
+    },
+    "receipt_ref": {
+      "$ref": "#/$defs/v2-ref"
+    },
+    "marker_ref": {
+      "$ref": "#/$defs/v2-ref"
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/v2-ref"
+      },
+      "minItems": 0,
+      "maxItems": 12
+    }
+  },
+  "required": [
+    "schema",
+    "task_id",
+    "suite",
+    "workflow_id",
+    "run_key",
+    "operation_id",
+    "scope",
+    "stage",
+    "obligation_id",
+    "plan_sha256",
+    "oracle_sha256",
+    "subject_digest",
+    "observed_artifact_sha256",
+    "artifact_match",
+    "lineage_status",
+    "lineage_verified",
+    "source_qualified",
+    "cleanup_status",
+    "optional_captures_status",
+    "counts",
+    "criterion_counts",
+    "verdict",
+    "execution_status",
+    "evidence_integrity",
+    "top_level_ref_count",
+    "report_ref",
+    "manifest_ref",
+    "receipt_ref",
+    "marker_ref",
+    "dependencies"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "counts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blocked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "flaky": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_run": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "blocked",
+        "skipped",
+        "flaky",
+        "not_run"
+      ],
+      "additionalProperties": false
+    },
+    "criterion-counts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_verified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deferred": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "not_verified",
+        "deferred"
+      ],
+      "additionalProperties": false
+    },
+    "v2-ref": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "producer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "locator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "role",
+        "producer",
+        "media_type",
+        "locator",
+        "bytes",
+        "sha256"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

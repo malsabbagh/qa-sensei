@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:oracle-draft",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.oracle-draft/1.0"
+    },
+    "initiative_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "selected_scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "selected_criteria": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "mappings": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "deferrals": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/deferred-criterion"
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/check-design"
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "obligations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/obligation"
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "initiative_id",
+    "selected_scope",
+    "selected_criteria",
+    "mappings",
+    "deferrals",
+    "decisions",
+    "checks",
+    "obligations",
+    "questions"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "deferred-criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authority_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": [
+            "story",
+            "integrated_feature",
+            "release"
+          ]
+        }
+      },
+      "required": [
+        "criterion_id",
+        "owner",
+        "authority_ref",
+        "reason",
+        "scope"
+      ],
+      "additionalProperties": false
+    },
+    "check-design": {
+      "type": "object",
+      "properties": {
+        "check_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ]
+          }
+        },
+        "setup": {
+          "type": "object"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "fixture_hashes": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(?!\\.\\.(?:/|(?![\\s\\S])))[^/]+(?:/(?!\\.\\.(?:/|(?![\\s\\S])))[^/]+)*(?![\\s\\S])"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "expected": {
+          "type": "object"
+        },
+        "comparator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required_evidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "resource_limits": {
+          "type": "object"
+        },
+        "teardown": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "check_id",
+        "profile",
+        "profile_digest",
+        "purpose",
+        "actions",
+        "setup",
+        "depends_on",
+        "fixture_hashes",
+        "inputs",
+        "outputs",
+        "expected",
+        "comparator",
+        "required_evidence",
+        "effects",
+        "timeout_seconds",
+        "resource_limits",
+        "teardown"
+      ],
+      "additionalProperties": false
+    },
+    "obligation": {
+      "type": "object",
+      "properties": {
+        "obligation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": [
+            "story",
+            "integrated_feature",
+            "release"
+          ]
+        },
+        "stage": {
+          "enum": [
+            "baseline",
+            "pre_merge",
+            "landed"
+          ]
+        },
+        "subject_rule": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object"
+            }
+          ]
+        },
+        "check_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "maxItems": 32
+        },
+        "required_check_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "maxItems": 32
+        },
+        "expected_verdict": {
+          "enum": [
+            "passed",
+            "failed",
+            "incomplete"
+          ]
+        },
+        "expected_witness": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target_values": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "obligation_id",
+        "purpose",
+        "scope",
+        "stage",
+        "subject_rule",
+        "check_ids",
+        "expected_verdict",
+        "expected_witness",
+        "target_values"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

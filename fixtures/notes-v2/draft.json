@@ -1,0 +1,520 @@
+{
+  "checks": [
+    {
+      "actions": [
+        {
+          "action": "arrange",
+          "dataset": "empty"
+        },
+        {
+          "action": "write_note",
+          "body": "durable-note-body",
+          "output_slot": "note_id",
+          "title": "alpha"
+        },
+        {
+          "action": "reconnect_read",
+          "note_id_slot": "note_id"
+        },
+        {
+          "action": "assert_json",
+          "target": "observed"
+        },
+        {
+          "action": "teardown",
+          "mode": "clean"
+        }
+      ],
+      "check_id": "CHK-store-reconnect",
+      "comparator": "exact_json",
+      "depends_on": [],
+      "effects": [
+        "local_temp_state",
+        "local_datastore_write"
+      ],
+      "expected": {
+        "body": "durable-note-body",
+        "found_after_reconnect": true,
+        "reconnect_verified": true
+      },
+      "fixture_hashes": {},
+      "inputs": [],
+      "outputs": [
+        {
+          "consumers": [
+            "CHK-restart-survive",
+            "CHK-landed-journey"
+          ],
+          "name": "note_id",
+          "type": "string"
+        }
+      ],
+      "profile": "fixture-double/1",
+      "profile_digest": "f4d4bd3ce406e92e1eb94679b0c8b1df570623d335b7f0069c6886e69a2e67b3",
+      "purpose": "Verify durable write and retrieval across datastore reconnect.",
+      "required_evidence": [
+        "check_receipt",
+        "datastore_reconnect_proof"
+      ],
+      "resource_limits": {
+        "max_output_bytes": 16384
+      },
+      "setup": {
+        "isolated_store": true,
+        "seed": "empty"
+      },
+      "teardown": {
+        "action": "teardown",
+        "required": true
+      },
+      "timeout_seconds": 30
+    },
+    {
+      "actions": [
+        {
+          "action": "arrange",
+          "dataset": "empty"
+        },
+        {
+          "action": "ui_save",
+          "body": "saved-note-body",
+          "output_slot": "note_id",
+          "title": "beta"
+        },
+        {
+          "action": "ui_reload",
+          "note_id_slot": "note_id"
+        },
+        {
+          "action": "assert_json",
+          "target": "observed"
+        },
+        {
+          "action": "teardown",
+          "mode": "clean"
+        }
+      ],
+      "check_id": "CHK-save-reload",
+      "comparator": "exact_json",
+      "depends_on": [],
+      "effects": [
+        "local_temp_state",
+        "local_datastore_write"
+      ],
+      "expected": {
+        "body_after_reload": "saved-note-body",
+        "confirmation_text": "Saved",
+        "stable_id": true
+      },
+      "fixture_hashes": {},
+      "inputs": [],
+      "outputs": [
+        {
+          "consumers": [
+            "CHK-restart-survive"
+          ],
+          "name": "note_id",
+          "type": "string"
+        }
+      ],
+      "profile": "fixture-double/1",
+      "profile_digest": "f4d4bd3ce406e92e1eb94679b0c8b1df570623d335b7f0069c6886e69a2e67b3",
+      "purpose": "Verify save confirmation, stable ID, and exact text after UI reload.",
+      "required_evidence": [
+        "check_receipt",
+        "ui_reload_observation"
+      ],
+      "resource_limits": {
+        "max_output_bytes": 16384
+      },
+      "setup": {
+        "isolated_store": true,
+        "seed": "empty"
+      },
+      "teardown": {
+        "action": "teardown",
+        "required": true
+      },
+      "timeout_seconds": 30
+    },
+    {
+      "actions": [
+        {
+          "action": "arrange",
+          "dataset": "empty"
+        },
+        {
+          "action": "ui_save",
+          "body": "persistent-note-body",
+          "output_slot": "note_id",
+          "title": "gamma"
+        },
+        {
+          "action": "replace_service",
+          "retain_datastore": true
+        },
+        {
+          "action": "ui_reopen",
+          "note_id_slot": "note_id"
+        },
+        {
+          "action": "assert_json",
+          "target": "observed"
+        },
+        {
+          "action": "teardown",
+          "mode": "clean"
+        }
+      ],
+      "check_id": "CHK-restart-survive",
+      "comparator": "exact_json",
+      "depends_on": [],
+      "effects": [
+        "local_temp_state",
+        "local_datastore_write",
+        "local_service_replace"
+      ],
+      "expected": {
+        "body_after_reopen": "persistent-note-body",
+        "datastore_retained": true,
+        "found_after_replace": true,
+        "replacement_verified": true
+      },
+      "fixture_hashes": {},
+      "inputs": [],
+      "outputs": [
+        {
+          "consumers": [],
+          "name": "note_id",
+          "type": "string"
+        }
+      ],
+      "profile": "fixture-double/1",
+      "profile_digest": "f4d4bd3ce406e92e1eb94679b0c8b1df570623d335b7f0069c6886e69a2e67b3",
+      "purpose": "Verify saved note survives app instance replacement while datastore stays intact.",
+      "required_evidence": [
+        "check_receipt",
+        "replacement_proof",
+        "reopen_observation"
+      ],
+      "resource_limits": {
+        "max_output_bytes": 16384
+      },
+      "setup": {
+        "isolated_store": true,
+        "seed": "empty"
+      },
+      "teardown": {
+        "action": "teardown",
+        "required": true
+      },
+      "timeout_seconds": 30
+    },
+    {
+      "actions": [
+        {
+          "action": "arrange",
+          "dataset": "empty"
+        },
+        {
+          "action": "ui_save",
+          "body": "landed-note-body",
+          "output_slot": "note_id",
+          "title": "delta"
+        },
+        {
+          "action": "ui_reload",
+          "note_id_slot": "note_id"
+        },
+        {
+          "action": "replace_service",
+          "retain_datastore": true
+        },
+        {
+          "action": "ui_reopen",
+          "note_id_slot": "note_id"
+        },
+        {
+          "action": "assert_json",
+          "target": "observed"
+        },
+        {
+          "action": "teardown",
+          "mode": "clean"
+        }
+      ],
+      "check_id": "CHK-landed-journey",
+      "comparator": "exact_json",
+      "depends_on": [],
+      "effects": [
+        "local_temp_state",
+        "local_datastore_write",
+        "local_service_replace"
+      ],
+      "expected": {
+        "body_after_reload": "landed-note-body",
+        "body_after_reopen": "landed-note-body",
+        "confirmation_text": "Saved",
+        "datastore_retained": true,
+        "found_after_replace": true,
+        "replacement_verified": true,
+        "stable_id": true
+      },
+      "fixture_hashes": {},
+      "inputs": [],
+      "outputs": [
+        {
+          "consumers": [],
+          "name": "note_id",
+          "type": "string"
+        }
+      ],
+      "profile": "fixture-double/1",
+      "profile_digest": "f4d4bd3ce406e92e1eb94679b0c8b1df570623d335b7f0069c6886e69a2e67b3",
+      "purpose": "Verify full save, reload, replace, and reopen journey on landed build.",
+      "required_evidence": [
+        "check_receipt",
+        "ui_reload_observation",
+        "replacement_proof",
+        "reopen_observation"
+      ],
+      "resource_limits": {
+        "max_output_bytes": 16384
+      },
+      "setup": {
+        "fresh_data": true,
+        "isolated_store": true,
+        "seed": "empty"
+      },
+      "teardown": {
+        "action": "teardown",
+        "required": true
+      },
+      "timeout_seconds": 45
+    }
+  ],
+  "decisions": [],
+  "deferrals": [],
+  "initiative_id": "INIT-notes-v2",
+  "mappings": [
+    {
+      "check_ids": [
+        "CHK-store-reconnect"
+      ],
+      "criterion_id": "C-store"
+    },
+    {
+      "check_ids": [
+        "CHK-save-reload"
+      ],
+      "criterion_id": "C-save"
+    },
+    {
+      "check_ids": [
+        "CHK-restart-survive"
+      ],
+      "criterion_id": "C-restart"
+    },
+    {
+      "check_ids": [
+        "CHK-landed-journey"
+      ],
+      "criterion_id": "C-landed"
+    }
+  ],
+  "obligations": [
+    {
+      "check_ids": [
+        "CHK-restart-survive"
+      ],
+      "expected_verdict": "failed",
+      "expected_witness": {
+        "check_id": "CHK-restart-survive",
+        "observed": {
+          "body_after_reopen": null,
+          "datastore_retained": true,
+          "found_after_replace": false,
+          "replacement_verified": true
+        },
+        "reason": "missing_note_after_replacement"
+      },
+      "obligation_id": "OBL-O-restart",
+      "purpose": "Baseline witness at O showing C-restart fails with missing note after replacement.",
+      "required_check_ids": [
+        "CHK-restart-survive"
+      ],
+      "scope": "integrated_feature",
+      "stage": "baseline",
+      "subject_rule": "Healthy original O with isolated datastore",
+      "target_values": {
+        "body_after_reopen": "persistent-note-body",
+        "datastore_retained": true,
+        "found_after_replace": true,
+        "replacement_verified": true
+      }
+    },
+    {
+      "check_ids": [
+        "CHK-store-reconnect"
+      ],
+      "expected_verdict": "failed",
+      "expected_witness": {
+        "check_id": "CHK-store-reconnect",
+        "observed": {
+          "body": null,
+          "found_after_reconnect": false,
+          "reconnect_verified": true
+        },
+        "reason": "volatile_reconnect_loss"
+      },
+      "obligation_id": "OBL-O-store",
+      "purpose": "Baseline witness at O showing C-store loses note on volatile reconnect.",
+      "scope": "story",
+      "stage": "baseline",
+      "subject_rule": "Healthy original O with isolated datastore",
+      "target_values": {
+        "body": "durable-note-body",
+        "found_after_reconnect": true,
+        "reconnect_verified": true
+      }
+    },
+    {
+      "check_ids": [
+        "CHK-store-reconnect"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "obligation_id": "OBL-S1-A",
+      "purpose": "Verify S1 storage durability at commit A (O -> A).",
+      "scope": "story",
+      "stage": "pre_merge",
+      "subject_rule": "Commit A built cleanly from O -> A",
+      "target_values": {
+        "body": "durable-note-body",
+        "found_after_reconnect": true,
+        "reconnect_verified": true
+      }
+    },
+    {
+      "check_ids": [
+        "CHK-save-reload"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "obligation_id": "OBL-S2-A-pre",
+      "purpose": "Honest S2 save pre-check at commit A before S2 changes.",
+      "scope": "story",
+      "stage": "pre_merge",
+      "subject_rule": "Commit A pre-check for S2",
+      "target_values": {
+        "body_after_reload": "saved-note-body",
+        "confirmation_text": "Saved",
+        "stable_id": true
+      }
+    },
+    {
+      "check_ids": [
+        "CHK-save-reload"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "obligation_id": "OBL-S2-B",
+      "purpose": "Fresh S2 save verification run at commit B (A -> B).",
+      "scope": "story",
+      "stage": "pre_merge",
+      "subject_rule": "Fresh run on commit B built cleanly from A -> B",
+      "target_values": {
+        "body_after_reload": "saved-note-body",
+        "confirmation_text": "Saved",
+        "stable_id": true
+      }
+    },
+    {
+      "check_ids": [
+        "CHK-store-reconnect",
+        "CHK-save-reload",
+        "CHK-restart-survive"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "obligation_id": "OBL-INT-B",
+      "purpose": "Integrated feature verification at B covering C-store, C-save, and C-restart (O -> B).",
+      "required_check_ids": [
+        "CHK-store-reconnect",
+        "CHK-save-reload",
+        "CHK-restart-survive"
+      ],
+      "scope": "integrated_feature",
+      "stage": "pre_merge",
+      "subject_rule": "Integrated commit B built cleanly from O -> B with durable wiring",
+      "target_values": {
+        "C-restart": true,
+        "C-save": true,
+        "C-store": true
+      }
+    },
+    {
+      "check_ids": [
+        "CHK-store-reconnect",
+        "CHK-save-reload",
+        "CHK-restart-survive"
+      ],
+      "expected_verdict": "failed",
+      "expected_witness": {
+        "check_id": "CHK-restart-survive",
+        "observed": {
+          "body_after_reopen": null,
+          "datastore_retained": true,
+          "found_after_replace": false,
+          "replacement_verified": true
+        },
+        "reason": "memory_wiring_lost_note_after_replacement"
+      },
+      "obligation_id": "OBL-INT-FAULTY",
+      "purpose": "Faulty integrated assembly control where story checks pass but C-restart fails on memory wiring.",
+      "required_check_ids": [
+        "CHK-store-reconnect",
+        "CHK-save-reload",
+        "CHK-restart-survive"
+      ],
+      "scope": "integrated_feature",
+      "stage": "pre_merge",
+      "subject_rule": "Separately bound faulty O -> B assembly with in-memory app wiring",
+      "target_values": {
+        "C-restart": true,
+        "C-save": true,
+        "C-store": true
+      }
+    },
+    {
+      "check_ids": [
+        "CHK-landed-journey"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "obligation_id": "OBL-REL-B-LANDED",
+      "purpose": "Release rehearsal on distinct landed build B_landed with fresh isolated data.",
+      "scope": "release",
+      "stage": "landed",
+      "subject_rule": "Distinct local B_landed build mapped to B verified tree; never copy pre_merge proof",
+      "target_values": {
+        "body_after_reload": "landed-note-body",
+        "body_after_reopen": "landed-note-body",
+        "confirmation_text": "Saved",
+        "datastore_retained": true,
+        "found_after_replace": true,
+        "replacement_verified": true,
+        "stable_id": true
+      }
+    }
+  ],
+  "questions": [],
+  "schema": "sensei.qa.oracle-draft/1.0",
+  "selected_criteria": [
+    "C-store",
+    "C-save",
+    "C-restart",
+    "C-landed"
+  ],
+  "selected_scope": "release"
+}

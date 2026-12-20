@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:oracle-preview",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.oracle-preview/1.0"
+    },
+    "design_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "initiative_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "selected_scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/coverage-entry"
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "deferred_work": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/deferred-criterion"
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "refusals": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/refusal"
+      }
+    },
+    "valid_for_freeze": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schema",
+    "design_sha256",
+    "initiative_id",
+    "selected_scope",
+    "coverage",
+    "deferred_work",
+    "questions",
+    "refusals",
+    "valid_for_freeze"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "coverage-entry": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": [
+            "story",
+            "integrated_feature",
+            "release"
+          ]
+        },
+        "criterion_plan_status": {
+          "enum": [
+            "mapped",
+            "deferred",
+            "unmapped"
+          ]
+        },
+        "result": {
+          "enum": [
+            "passed",
+            "failed",
+            "not_verified"
+          ]
+        },
+        "check_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "deferral_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "criterion_id",
+        "scope",
+        "criterion_plan_status",
+        "result",
+        "check_ids",
+        "deferral_ref",
+        "missing"
+      ],
+      "additionalProperties": false
+    },
+    "deferred-criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authority_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": [
+            "story",
+            "integrated_feature",
+            "release"
+          ]
+        }
+      },
+      "required": [
+        "criterion_id",
+        "owner",
+        "authority_ref",
+        "reason",
+        "scope"
+      ],
+      "additionalProperties": false
+    },
+    "refusal": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "offending_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "offending_id"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

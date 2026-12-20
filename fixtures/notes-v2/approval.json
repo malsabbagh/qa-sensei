@@ -1,0 +1,7 @@
+{
+  "approval_ref": "APP-notes-v2-core-001",
+  "approver": "qa-lead",
+  "decision": "approved",
+  "design_sha256": "5c97e452e3fe8f1a07f9213acd6a4751ae88b18082a68993716597f6547bcda4",
+  "schema": "sensei.qa.oracle-approval/1.0"
+}

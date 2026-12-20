@@ -1,0 +1,30 @@
+{
+  "allowed_comparators": [
+    "exact_json",
+    "subset_json",
+    "equal"
+  ],
+  "allowed_effects": [
+    "none",
+    "local_temp_state",
+    "fixture_write",
+    "local_datastore_write",
+    "local_service_start",
+    "local_service_replace",
+    "local_process_exec",
+    "local_browser_context",
+    "offline_venv_install"
+  ],
+  "limits": {
+    "design_bytes": 1048576,
+    "max_checks": 32,
+    "max_criteria": 64,
+    "max_obligations": 64,
+    "plan_bytes": 262144
+  },
+  "policy_id": "notes-v2-default-policy",
+  "require_baseline_permission": true,
+  "revoked_authority_refs": [],
+  "schema": "sensei.qa.policy/1.0",
+  "version": "1.0"
+}

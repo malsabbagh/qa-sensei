@@ -1,0 +1,549 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:plan-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.plan/2.0"
+    },
+    "oracle_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "design_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "initiative_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "obligation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "stage": {
+      "enum": [
+        "baseline",
+        "pre_merge",
+        "landed"
+      ]
+    },
+    "run_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string"
+    },
+    "suite": {
+      "type": "string"
+    },
+    "phase": {
+      "type": "string"
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "expected_verdict": {
+      "enum": [
+        "passed",
+        "failed",
+        "incomplete"
+      ]
+    },
+    "expected_witness": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "subject": {
+      "$ref": "#/$defs/subject"
+    },
+    "subject_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "candidate": {
+      "$ref": "#/$defs/nullable-candidate"
+    },
+    "baseline_permission": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "build_evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "fixture_digests": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^(?!\\.\\.(?:/|(?![\\s\\S])))[^/]+(?:/(?!\\.\\.(?:/|(?![\\s\\S])))[^/]+)*(?![\\s\\S])"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 64,
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "runtime_profile": {
+      "type": "object"
+    },
+    "environment": {
+      "type": "object"
+    },
+    "environment_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "check_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/bound-check"
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "criterion_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "deferred_work": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/deferred-criterion"
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "limits": {
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema",
+    "oracle_sha256",
+    "design_sha256",
+    "initiative_id",
+    "obligation_id",
+    "operation_id",
+    "scope",
+    "stage",
+    "run_key",
+    "task_id",
+    "suite",
+    "phase",
+    "profile_id",
+    "profile_digest",
+    "expected_verdict",
+    "expected_witness",
+    "subject",
+    "subject_digest",
+    "candidate",
+    "baseline_permission",
+    "build_evidence_refs",
+    "fixture_digests",
+    "runtime_profile",
+    "environment",
+    "environment_sha256",
+    "check_ids",
+    "checks",
+    "criterion_ids",
+    "deferred_work",
+    "limits"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "subject": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_qualified": {
+          "type": "boolean"
+        },
+        "candidate_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artifact": {
+          "$ref": "#/$defs/subject-artifact"
+        }
+      },
+      "required": [
+        "kind",
+        "label",
+        "source_qualified",
+        "candidate_ref",
+        "artifact"
+      ],
+      "additionalProperties": false
+    },
+    "subject-artifact": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform": {
+          "type": "string",
+          "minLength": 1
+        },
+        "algorithm": {
+          "type": "string",
+          "minLength": 1
+        },
+        "digest_scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "platform",
+        "algorithm",
+        "digest_scope",
+        "expected_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "nullable-candidate": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/candidate"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "candidate": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "sensei.candidate/1.0"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "base_commit": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "commit": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "tree": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "diff_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "dirty": {
+          "const": false
+        },
+        "untracked_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "fixture_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "environment_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "schema",
+        "repository",
+        "base_commit",
+        "commit",
+        "tree",
+        "diff_sha256",
+        "dirty",
+        "untracked_sha256",
+        "fixture_sha256",
+        "environment_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "bound-check": {
+      "type": "object",
+      "properties": {
+        "check_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "criterion_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ]
+          }
+        },
+        "setup": {
+          "type": "object"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "fixture_hashes": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(?!\\.\\.(?:/|(?![\\s\\S])))[^/]+(?:/(?!\\.\\.(?:/|(?![\\s\\S])))[^/]+)*(?![\\s\\S])"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "expected": {
+          "type": "object"
+        },
+        "comparator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required_evidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "allowed_effects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "timeouts": {
+          "type": "object"
+        },
+        "resource_limits": {
+          "type": "object"
+        },
+        "teardown": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "check_id",
+        "id",
+        "profile",
+        "profile_id",
+        "profile_digest",
+        "criterion_ids",
+        "required",
+        "purpose",
+        "actions",
+        "setup",
+        "depends_on",
+        "fixture_hashes",
+        "inputs",
+        "outputs",
+        "expected",
+        "comparator",
+        "required_evidence",
+        "effects",
+        "allowed_effects",
+        "timeout_seconds",
+        "timeouts",
+        "resource_limits",
+        "teardown"
+      ],
+      "additionalProperties": false
+    },
+    "deferred-criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authority_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": [
+            "story",
+            "integrated_feature",
+            "release"
+          ]
+        }
+      },
+      "required": [
+        "criterion_id",
+        "owner",
+        "authority_ref",
+        "reason",
+        "scope"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

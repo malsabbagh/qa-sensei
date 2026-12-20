@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:capabilities",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.capabilities/2.0"
+    },
+    "cli_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schema_digests": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 64,
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
+    "default_profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/profile-descriptor"
+      },
+      "minItems": 1
+    },
+    "formats": {
+      "const": [
+        1,
+        2
+      ]
+    },
+    "canonical_outcomes": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "passed",
+          "failed",
+          "blocked",
+          "skipped",
+          "flaky",
+          "not_run"
+        ]
+      },
+      "minItems": 1
+    },
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "passed",
+          "failed",
+          "incomplete"
+        ]
+      },
+      "minItems": 1
+    },
+    "criterion_plan_statuses": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "mapped",
+          "deferred",
+          "unmapped"
+        ]
+      },
+      "minItems": 1
+    },
+    "criterion_results": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "passed",
+          "failed",
+          "not_verified"
+        ]
+      },
+      "minItems": 1
+    },
+    "lineage_statuses": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "verified",
+          "unverified",
+          "mismatch"
+        ]
+      },
+      "minItems": 1
+    },
+    "cleanup_statuses": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "clean",
+          "unresolved"
+        ]
+      },
+      "minItems": 1
+    },
+    "capture_statuses": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "complete",
+          "absent",
+          "tampered"
+        ]
+      },
+      "minItems": 1
+    },
+    "limits": {
+      "$ref": "#/$defs/limits"
+    }
+  },
+  "required": [
+    "schema",
+    "cli_version",
+    "schema_digests",
+    "default_profile",
+    "profiles",
+    "formats",
+    "canonical_outcomes",
+    "verdicts",
+    "criterion_plan_statuses",
+    "criterion_results",
+    "lineage_statuses",
+    "cleanup_statuses",
+    "capture_statuses",
+    "limits"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "profile-descriptor": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "qualified": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "supported_operations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "missing_prerequisites": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "limits": {
+          "type": "object"
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "installed",
+        "qualified",
+        "available",
+        "supported_operations",
+        "missing_prerequisites",
+        "effects",
+        "limits",
+        "platforms"
+      ],
+      "additionalProperties": false
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "cap_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "plan_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observation_bytes_per_check": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "design_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_checks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_indexed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_top_level_refs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_criteria": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_obligations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_captures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_capture_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_capture_total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeout_seconds_per_check": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "cap_bytes",
+        "plan_bytes",
+        "observation_bytes_per_check",
+        "design_bytes",
+        "max_checks",
+        "max_indexed",
+        "max_top_level_refs",
+        "max_criteria",
+        "max_obligations",
+        "max_captures",
+        "max_capture_bytes",
+        "max_capture_total_bytes",
+        "timeout_seconds_per_check"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

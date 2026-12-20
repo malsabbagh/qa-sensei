@@ -1,0 +1,457 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:report-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.report/2.0"
+    },
+    "kind": {
+      "const": "qa_report"
+    },
+    "producer": {
+      "const": "qasensei"
+    },
+    "run_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string"
+    },
+    "suite": {
+      "type": "string"
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "stage": {
+      "enum": [
+        "baseline",
+        "pre_merge",
+        "landed"
+      ]
+    },
+    "obligation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "oracle_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "subject_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "artifact": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "artifact_match": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "lineage_status": {
+      "enum": [
+        "verified",
+        "unverified",
+        "mismatch"
+      ]
+    },
+    "lineage_verified": {
+      "type": "boolean"
+    },
+    "lineage_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source_qualified": {
+      "type": "boolean"
+    },
+    "build_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "provenance": {
+      "type": "object"
+    },
+    "execution_status": {
+      "enum": [
+        "completed",
+        "not_run"
+      ]
+    },
+    "evidence_integrity": {
+      "const": "passed"
+    },
+    "cleanup_status": {
+      "enum": [
+        "clean",
+        "unresolved"
+      ]
+    },
+    "unresolved_obligations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unresolved-obligation"
+      }
+    },
+    "optional_captures_status": {
+      "enum": [
+        "complete",
+        "absent",
+        "tampered"
+      ]
+    },
+    "capture_notices": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "missing_proof": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "next_unresolved_action": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/report-criterion"
+      },
+      "minItems": 0,
+      "maxItems": 64
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/report-check"
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "counts": {
+      "$ref": "#/$defs/counts"
+    },
+    "criterion_counts": {
+      "$ref": "#/$defs/criterion-counts"
+    },
+    "verdict": {
+      "enum": [
+        "passed",
+        "failed",
+        "incomplete"
+      ]
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "kind",
+    "producer",
+    "run_key",
+    "task_id",
+    "suite",
+    "workflow_id",
+    "operation_id",
+    "scope",
+    "stage",
+    "obligation_id",
+    "profile_id",
+    "plan_sha256",
+    "oracle_sha256",
+    "subject_digest",
+    "source",
+    "artifact",
+    "artifact_match",
+    "lineage_status",
+    "lineage_verified",
+    "lineage_reason",
+    "source_qualified",
+    "build_ref",
+    "conflicts",
+    "provenance",
+    "execution_status",
+    "evidence_integrity",
+    "cleanup_status",
+    "unresolved_obligations",
+    "optional_captures_status",
+    "capture_notices",
+    "missing_proof",
+    "next_unresolved_action",
+    "criteria",
+    "checks",
+    "counts",
+    "criterion_counts",
+    "verdict",
+    "error"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "unresolved-obligation": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "const": "unresolved"
+        },
+        "recovery_ref": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "count",
+        "status",
+        "recovery_ref"
+      ],
+      "additionalProperties": false
+    },
+    "report-criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": [
+            "story",
+            "integrated_feature",
+            "release"
+          ]
+        },
+        "criterion_plan_status": {
+          "enum": [
+            "mapped",
+            "deferred",
+            "unmapped"
+          ]
+        },
+        "deferral_decision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "check_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "result": {
+          "enum": [
+            "passed",
+            "failed",
+            "not_verified"
+          ]
+        }
+      },
+      "required": [
+        "criterion_id",
+        "scope",
+        "criterion_plan_status",
+        "deferral_decision",
+        "check_ids",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "report-check": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "blocked",
+            "skipped",
+            "flaky",
+            "not_run"
+          ]
+        },
+        "criterion_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "required",
+        "status",
+        "criterion_ids",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "counts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blocked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "flaky": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_run": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "blocked",
+        "skipped",
+        "flaky",
+        "not_run"
+      ],
+      "additionalProperties": false
+    },
+    "criterion-counts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_verified": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deferred": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "not_verified",
+        "deferred"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
