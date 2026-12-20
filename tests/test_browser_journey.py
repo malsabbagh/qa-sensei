@@ -736,13 +736,119 @@ class BrowserJourneyProfileTests(unittest.TestCase):
         "Opt-in real Playwright test (set QA_SENSEI_REAL_BROWSER=1)",
     )
     def test_opt_in_real_playwright_driver_smoke(self):
-        drv = PlaywrightChromiumDriver()
-        try:
-            guard = OriginGuard("http://127.0.0.1:18081")
-            ctx = drv.open_clean_context("http://127.0.0.1:18081", guard)
-            drv.close_context(ctx)
-        finally:
-            drv.close()
+        import playwright
+        from qasensei_v2.profiles.container_service import (
+            ContainerLifecycleController,
+            LocalSocketEngine,
+        )
+
+        fixture_dir = Path(__file__).resolve().parent.parent / "fixtures" / "notes-service-v2"
+        pw_ver = getattr(playwright, "__version__", "unknown")
+        with tempfile.TemporaryDirectory(prefix="qa-real-browser-") as tmp:
+            root = Path(tmp)
+            sentinel, hits = _start_sentinel()
+            try:
+                # 1. Real Chromium + OriginGuard sentinel test + full O/A/B/faulty-memory/B_landed matrix
+                cases = [
+                    ("O", "failed"),
+                    ("A", "passed"),
+                    ("B", "passed"),
+                    ("faulty-memory", "failed"),
+                    ("B_landed", "passed"),
+                ]
+                for label, expected_verdict in cases:
+                    with self.subTest(mode=label):
+                        mode = "B" if label == "B_landed" else label
+                        jpath = str(root / f"bj-real-{label}.json")
+                        bundle = root / f"bundle-{label}"
+                        caps = root / f"caps-{label}"
+                        caps.mkdir()
+                        eng = LocalSocketEngine(mode=mode, fixture_dir=str(fixture_dir))
+                        ctrl = ContainerLifecycleController(eng, journal_path=jpath)
+                        drv = PlaywrightChromiumDriver()
+                        plan = {
+                            "schema": "sensei.qa.plan/2.0",
+                            "oracle_sha256": "1" * 64,
+                            "design_sha256": "2" * 64,
+                            "initiative_id": "init-notes-v2",
+                            "obligation_id": f"obl-{label}",
+                            "operation_id": f"op-{label}",
+                            "run_key": f"run-{label}",
+                            "scope": "story",
+                            "stage": "post_merge" if label == "B_landed" else "pre_merge",
+                            "task_id": "task-real-browser",
+                            "suite": "notes-v2",
+                            "phase": "qualify",
+                            "subject_digest": "b" * 64,
+                            "subject": {
+                                "kind": "service",
+                                "label": label,
+                                "source_qualified": False,
+                                "candidate_ref": None,
+                                "artifact": {
+                                    "kind": "container_image",
+                                    "platform": "linux/amd64",
+                                    "algorithm": "sha256",
+                                    "digest_scope": "image_config",
+                                    "expected_sha256": "a" * 64,
+                                },
+                            },
+                            "candidate": None,
+                            "baseline_permission": None,
+                            "build_evidence_refs": [],
+                            "fixture_digests": {},
+                            "runtime_profile": {},
+                            "environment": {},
+                            "environment_sha256": "5" * 64,
+                            "check_ids": [f"CHK-{label}"],
+                            "criterion_ids": ["AC-persist"],
+                            "deferred_work": [],
+                            "limits": {},
+                            "checks": [
+                                {
+                                    "id": f"CHK-{label}",
+                                    "criterion_ids": ["AC-persist"],
+                                    "required": True,
+                                    "timeout_seconds": 60,
+                                    "setup": {
+                                        "include_replace": True,
+                                        "note_text": f"real browser {label}",
+                                        "confirmation_text": "Saved",
+                                        "capture": True,
+                                        "fixture_config": {"mode": mode},
+                                    },
+                                    "expected": {
+                                        "found": True,
+                                        "same_id": True,
+                                        "text": f"real browser {label}",
+                                    },
+                                }
+                            ],
+                        }
+                        if label == "B":
+                            res = run_browser_journey_plan(plan, bundle, captures_dir=caps, lifecycle=ctrl, driver=drv)
+                            pngs = list((caps / "captures").glob("*.png"))
+                            self.assertGreaterEqual(len(pngs), 2, pngs)
+                        else:
+                            res = run_browser_journey_plan(plan, bundle, captures_dir=caps, lifecycle=ctrl, driver=drv)
+                        self.assertEqual(res["verdict"], expected_verdict, res["checks"])
+                        self.assertEqual(res["cleanup_status"], "clean")
+
+                # 2. Verify off-origin requests never hit sentinel server
+                drv_guard = PlaywrightChromiumDriver()
+                try:
+                    guard = OriginGuard("http://127.0.0.1:18081")
+                    ctx = drv_guard.open_clean_context("http://127.0.0.1:18081", guard)
+                    with self.assertRaises(Exception):
+                        ctx["page"].goto(f"http://127.0.0.1:{sentinel.server_port}/leak", timeout=3000)
+                    drv_guard.close_context(ctx)
+                finally:
+                    drv_guard.close()
+                self.assertEqual(hits, [], f"Sentinel received off-origin hits: {hits}")
+                print(f"REAL_BROWSER_MATRIX_OK: playwright={pw_ver}")
+            finally:
+                sentinel.shutdown()
+                sentinel.server_close()
 
 
 if __name__ == "__main__":

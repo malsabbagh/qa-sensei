@@ -573,6 +573,149 @@ class TestRealDockerEngineOptIn(unittest.TestCase):
         info = engine.preflight(platform=FIRST_QUALIFICATION_PLATFORM, budget_seconds=15)
         self.assertTrue(info["available"], info)
         self.assertTrue(info["isolation_supported"], info)
+        ver = subprocess.run(
+            ["docker", "version", "--format", "{{json .}}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dinfo = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}|{{.KernelVersion}}|{{.OSType}}/{{.Architecture}}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        print("REAL_DOCKER_INFO:", dinfo.stdout.strip())
+        print("REAL_DOCKER_VERSION:", ver.stdout.strip()[:400])
+
+    def test_real_docker_full_matrix_and_reconcile(self):
+        import hashlib
+
+        fixture_dir = Path(__file__).resolve().parent.parent / "fixtures" / "notes-service-v2"
+        engine = DockerEngine()
+        info = engine.preflight(platform=FIRST_QUALIFICATION_PLATFORM, budget_seconds=15)
+        self.assertTrue(info["available"], info)
+        self.assertTrue(info["isolation_supported"], info)
+        platform = info["platform"]
+        self.assertEqual(platform, FIRST_QUALIFICATION_PLATFORM, f"Expected {FIRST_QUALIFICATION_PLATFORM}, got {platform}")
+
+        app_tag = "qasensei-qual-app:temp"
+        ds_tag = "qasensei-qual-ds:temp"
+        sentinel_name = "qasensei-qual-sentinel-keep"
+        with tempfile.TemporaryDirectory(prefix="qa-real-docker-") as tmp:
+            tmp_path = Path(tmp)
+            app_tar = tmp_path / "app.tar"
+            ds_tar = tmp_path / "ds.tar"
+            try:
+                subprocess.run(
+                    ["docker", "build", "-f", str(fixture_dir / "Dockerfile.app"), "-t", app_tag, str(fixture_dir)],
+                    check=True,
+                )
+                subprocess.run(
+                    ["docker", "build", "-f", str(fixture_dir / "Dockerfile.datastore"), "-t", ds_tag, str(fixture_dir)],
+                    check=True,
+                )
+                subprocess.run(["docker", "save", "-o", str(app_tar), app_tag], check=True)
+                subprocess.run(["docker", "save", "-o", str(ds_tar), ds_tag], check=True)
+                app_sha = hashlib.sha256(app_tar.read_bytes()).hexdigest()
+                ds_sha = hashlib.sha256(ds_tar.read_bytes()).hexdigest()
+                print(f"REAL_DOCKER_ARCHIVES: app_sha256={app_sha} ds_sha256={ds_sha}")
+                subprocess.run(["docker", "rmi", "-f", app_tag, ds_tag], check=False)
+
+                matrix = [
+                    ("O", False, True, False),
+                    ("A", True, True, True),
+                    ("B", True, True, True),
+                    ("faulty-memory", True, True, False),
+                    ("B_landed", True, True, True),
+                ]
+                for label, expect_c_store, expect_c_save, expect_c_restart in matrix:
+                    with self.subTest(mode=label):
+                        mode = "B" if label == "B_landed" else label
+                        jpath = str(tmp_path / f"real-j-{label}.json")
+                        ctrl = ContainerLifecycleController(engine, journal_path=jpath)
+                        deadline = time.monotonic() + 180.0
+                        handle = ctrl.start_service(
+                            run_id=f"real-{label}",
+                            operation_id=f"op-real-{label}",
+                            subject_digest=SUBJ_DIGEST,
+                            scope="story",
+                            image_digest=app_sha,
+                            platform=platform,
+                            deadline_monotonic=deadline,
+                            fixture_config={
+                                "mode": mode,
+                                "archive_path": str(app_tar),
+                                "datastore_archive_path": str(ds_tar),
+                                "datastore_image_digest": ds_sha,
+                            },
+                        )
+                        try:
+                            # Confirm containment directly via DockerEngine.inspect_container
+                            app_insp = engine.inspect_container(handle["app_instance_id"], budget_seconds=15)
+                            ds_insp = engine.inspect_container(handle["datastore_instance_id"], budget_seconds=15)
+                            self.assertTrue(app_insp["network_internal"])
+                            self.assertEqual(ds_insp["ports"], {})
+                            self.assertTrue(app_insp["ports"])
+
+                            cs = ctrl.run_c_store(handle, note_text=f"real-{label}", deadline_monotonic=deadline)
+                            self.assertEqual(cs["reconnect_verified"], expect_c_store, cs)
+
+                            nid = f"rsave-{label}"
+                            w = engine.probe_http(
+                                f"{handle['origin']}/api/notes",
+                                method="POST",
+                                payload={"id": nid, "title": "Real", "text": f"body-{label}"},
+                            )
+                            self.assertEqual(w["status"], 201)
+                            r1 = engine.probe_http(f"{handle['origin']}/api/notes/{nid}")
+                            self.assertEqual(r1["status"] == 200 and r1["json"]["found"], expect_c_save)
+
+                            after = ctrl.replace_service(handle, deadline_monotonic=deadline)
+                            verify_replacement_transition(handle, after)
+                            handle = after
+
+                            r2 = engine.probe_http(f"{handle['origin']}/api/notes/{nid}")
+                            if expect_c_restart:
+                                self.assertEqual(r2["status"], 200)
+                                self.assertEqual(r2["json"]["text"], f"body-{label}")
+                            else:
+                                self.assertEqual(r2["status"], 404)
+                        finally:
+                            td = ctrl.teardown(handle, deadline_monotonic=time.monotonic() + 60.0)
+                            self.assertEqual(td["cleanup_status"], "clean", td)
+
+                # Reconcile cleans exact-owned resources while preserving an unrelated sentinel container.
+                rec_jpath = str(tmp_path / "real-j-reconcile.json")
+                rec_ctrl = ContainerLifecycleController(engine, journal_path=rec_jpath)
+                rec_ctrl.start_service(
+                    run_id="real-reconcile",
+                    operation_id="op-real-reconcile",
+                    subject_digest=SUBJ_DIGEST,
+                    scope="story",
+                    image_digest=app_sha,
+                    platform=platform,
+                    deadline_monotonic=time.monotonic() + 180.0,
+                    fixture_config={
+                        "mode": "B",
+                        "archive_path": str(app_tar),
+                        "datastore_archive_path": str(ds_tar),
+                        "datastore_image_digest": ds_sha,
+                    },
+                )
+                img_id = rec_ctrl._last_image_info["runtime_image_id"]
+                subprocess.run(
+                    ["docker", "create", "--name", sentinel_name, "--label", "sensei.qa.run_id=unrelated-run", img_id],
+                    check=True,
+                )
+                rec = ContainerLifecycleController(engine).reconcile(rec_jpath)
+                self.assertEqual(rec["cleanup_status"], "clean", rec)
+                insp_s = subprocess.run(["docker", "inspect", sentinel_name], capture_output=True, text=True, check=False)
+                self.assertEqual(insp_s.returncode, 0, "unrelated sentinel container must remain untouched")
+                print(f"REAL_DOCKER_MATRIX_OK: platform={platform} runtime_image_id={img_id}")
+            finally:
+                subprocess.run(["docker", "rm", "-f", sentinel_name], capture_output=True, check=False)
+                subprocess.run(["docker", "rmi", "-f", app_tag, ds_tag], capture_output=True, check=False)
 
 
 if __name__ == "__main__":

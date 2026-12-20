@@ -178,22 +178,27 @@ class NotesAppState:
             return [dict(self._memory[k]) for k in sorted(self._memory)]
 
 
-def _render_index(notes, status_msg=""):
+def _render_index(notes, status_msg="", saved_id=None):
     items = []
     for n in notes:
         nid = html.escape(str(n.get("id", "")))
         title = html.escape(str(n.get("title", "")))
         text = html.escape(str(n.get("text", "")))
         items.append(f'<li data-note-id="{nid}"><a href="/notes/{nid}">{title or nid}</a>: {text}</li>')
-    banner = f'<p id="status">{html.escape(status_msg)}</p>' if status_msg else '<p id="status"></p>'
+    id_span = f'<span id="saved-note-id" data-testid="note-id">{html.escape(str(saved_id))}</span>' if saved_id else ""
+    banner = (
+        f'<p id="status" data-testid="confirmation">{html.escape(status_msg)}</p>{id_span}'
+        if status_msg
+        else '<p id="status"></p>'
+    )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><title>Notes</title></head><body>"
         "<h1>Notes</h1>"
         f"{banner}"
-        "<form method='post' action='/save'>"
+        "<form method='post' action='/notes'>"
         "<input name='title' placeholder='Title'/>"
-        "<textarea name='text' placeholder='Note text'></textarea>"
-        "<button type='submit'>Save</button>"
+        "<textarea name='text' data-testid='note-input' placeholder='Note text'></textarea>"
+        "<button type='submit' data-testid='save-button'>Save</button>"
         "</form>"
         f"<ul id='notes'>{''.join(items)}</ul>"
         "</body></html>"
@@ -236,7 +241,7 @@ def _make_handler(state):
             if path == "/health":
                 status, payload = state.health()
                 return self._send_json(status, payload)
-            if path == "/":
+            if path in ("/", "/notes"):
                 try:
                     notes = state.list_notes()
                 except Exception as exc:
@@ -264,14 +269,14 @@ def _make_handler(state):
                 except Exception as exc:
                     return self._send(503, html.escape(str(exc)).encode("utf-8"), "text/plain; charset=utf-8")
                 if status == 404:
-                    body = f"<!doctype html><html><body><p id='status'>Not found</p></body></html>".encode("utf-8")
+                    body = b"<!doctype html><html><body><p id='status' data-testid='note-not-found'>Not found</p></body></html>"
                     return self._send(404, body, "text/html; charset=utf-8")
                 body = (
                     "<!doctype html><html><body>"
                     f"<p id='status'>Saved</p>"
                     f"<h1 id='note-title'>{html.escape(str(payload.get('title', '')))}</h1>"
-                    f"<div id='note-id'>{html.escape(str(payload.get('id', '')))}</div>"
-                    f"<div id='note-text'>{html.escape(str(payload.get('text', '')))}</div>"
+                    f"<div id='note-id' data-testid='note-id'>{html.escape(str(payload.get('id', '')))}</div>"
+                    f"<div id='note-text' data-testid='note-text'>{html.escape(str(payload.get('text', '')))}</div>"
                     "</body></html>"
                 ).encode("utf-8")
                 return self._send(200, body, "text/html; charset=utf-8")
@@ -296,7 +301,7 @@ def _make_handler(state):
                 except Exception as exc:
                     return self._send_json(503, {"error": str(exc)})
                 return self._send_json(201, saved)
-            if parsed.path == "/save":
+            if parsed.path in ("/save", "/notes"):
                 try:
                     form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
                 except UnicodeDecodeError:
@@ -311,7 +316,7 @@ def _make_handler(state):
                     notes = state.list_notes()
                 except Exception as exc:
                     return self._send(503, html.escape(str(exc)).encode("utf-8"), "text/plain; charset=utf-8")
-                return self._send(200, _render_index(notes, f"Saved ({saved['id']})"), "text/html; charset=utf-8")
+                return self._send(200, _render_index(notes, "Saved", saved_id=saved["id"]), "text/html; charset=utf-8")
             return self._send_json(404, {"error": "not found"})
 
     return NotesAppHandler
