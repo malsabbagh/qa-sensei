@@ -1,5 +1,6 @@
 """QA-Sensei v2 `container-service/1` lifecycle, containment, and C-store profile."""
 from copy import deepcopy
+import http.client
 import importlib.util
 import json
 import os
@@ -282,6 +283,8 @@ def _http_call(url, *, method="GET", payload=None, timeout=10.0):
         except QAError:
             parsed_json = None
         return {"status": exc.code, "body": raw, "json": parsed_json}
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        return {"status": 503, "body": b"", "json": {"ok": False, "error": str(exc)}}
 
 
 @runtime_checkable
