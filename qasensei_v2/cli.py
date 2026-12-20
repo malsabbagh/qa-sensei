@@ -63,7 +63,7 @@ def is_v2_invocation(argv):
         return "2" in _extract_format_values(rest)
     if cmd in ("oracle-preview", "oracle-freeze", "bind"):
         return True
-    if cmd in ("run", "report", "export", "verify-export", "gate"):
+    if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
         return _has_format_flag(rest)
     return False
 
@@ -470,6 +470,39 @@ def _cmd_gate(rest):
     return decision["exit_code"]
 
 
+def _cmd_reconcile(rest):
+    _require_v2_format(rest)
+    parser = _V2Parser(prog="qa-sensei reconcile")
+    parser.add_argument("--format", required=True)
+    parser.add_argument("--profile", required=True, choices=("installed-package/1", "container-service/1"))
+    parser.add_argument("--journal", required=True)
+    args = parser.parse_args(rest)
+
+    try:
+        if args.profile == "installed-package/1":
+            from .profiles.installed_package import reconcile_installed_package
+
+            result = reconcile_installed_package(args.journal)
+        else:
+            from .profiles.container_service import ContainerLifecycleController, DockerEngine
+
+            ctrl = ContainerLifecycleController(DockerEngine())
+            result = ctrl.reconcile(args.journal)
+    except OSError as exc:
+        raise QAError(f"journal unreadable: {exc}", code="journal_unreadable") from exc
+
+    cleanup_status = result.get("cleanup_status", "unresolved")
+    payload = {
+        "schema": "sensei.qa.reconcile/2.0",
+        "profile": args.profile,
+        "journal_path": args.journal,
+        "cleanup_status": cleanup_status,
+        "result": result,
+    }
+    emit(payload)
+    return 0 if cleanup_status == "clean" else 2
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -493,6 +526,8 @@ def dispatch_v2(argv):
             return _cmd_verify_export(rest)
         if cmd == "gate":
             return _cmd_gate(rest)
+        if cmd == "reconcile":
+            return _cmd_reconcile(rest)
         return _blocked(f"unsupported v2 command: {cmd}", code="unsupported_command")
     except QAError as exc:
         return _blocked(str(exc), code=exc.code, details=exc.details)

@@ -87,10 +87,23 @@ The workflow reruns on every push. No package-registry release is claimed.
 
 ## Not implemented or not qualified
 
-Browser execution, an OS sandbox, automatic retries, redispatch of incomplete
-bundles, provider execution and automated Manager handoffs are not implemented.
-The local control suite validates this runner, not every downstream product's
-acceptance criteria or a live automated four-CLI workflow.
+Real Linux amd64 Docker Engine (`container-service/1`) and Playwright Chromium
+(`browser-journey/1`) qualification remain opt-in (`workflow_dispatch` with
+`QA_SENSEI_REAL_DOCKER=1` / `QA_SENSEI_REAL_BROWSER=1`); both profiles report
+`qualified: false` until those real-runtime runs execute. Peer repository work
+in `manager-sensei` (`#80`/`#81`) and `code-sensei` (`#100`) is outside this
+repository. The local control suite validates this runner, not every downstream
+product's acceptance criteria or a live automated four-CLI workflow.
+
+## Epic #18 v2 acceptance verification (December 20, 2026)
+
+- Added additive `qasensei_v2` modules and 20 closed Draft 2020-12 schemas under `qasensei_contracts/v2/` without altering `qasensei_contracts/v1/`, v1 CLI behavior, or `dependencies = []`.
+- `#21` (`oracle.py`, `fixtures/notes-v2/`): deterministic `oracle-preview`, `oracle-freeze`, `bind` with pinned `design_sha256` and `oracle_sha256`.
+- `#19` (`evidence.py`, `provenance.py`, `cli.py`): Stage 1 evidence, capture, lineage, gate, and Stage 2 `reconcile --format 2`, `_derive_verdict` unresolved cleanup handling, `fixtures/notes-v2/manager_vectors.json`, and `tests/test_epic18_matrix.py`.
+- `#22` (`installed-package/1`): isolated wheel installation, decoy `PATH`/`PYTHONPATH` resistance, and durable journal recovery.
+- `#20` (`container-service/1`): local-only `DockerEngine` (hardened, internal network verified, explicit `QA_OUTBOUND_BLOCKED` marker, direct `probe_datastore_note`), `LocalSocketEngine` real loopback HTTP, and `FakeContainerEngine`.
+- `#23` (`browser-journey/1`): lazy Playwright import, `OriginGuard`, allowlisted actions, `HttpJourneyDriver`, and `FakeBrowserDriver`.
+- See [docs/v2-acceptance-guide.md](docs/v2-acceptance-guide.md) for worked CLI transcripts, schema/fixture digests, and simulated vs real qualification boundaries.
 
 ## Recording future progress
 

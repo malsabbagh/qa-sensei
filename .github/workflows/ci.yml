@@ -2,6 +2,16 @@ name: CLI controls
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_real_docker:
+        description: "Run opt-in real Linux amd64 Docker Engine container-service/1 check"
+        type: boolean
+        default: false
+      run_real_browser:
+        description: "Run opt-in real Linux amd64 Playwright Chromium browser-journey/1 check"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -15,13 +25,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Bootstrap controls
+      - name: Bootstrap v1 controls
         run: python -m unittest discover -s . -p test_qasensei.py -v
       - name: Build MIT source and wheel distributions
         run: |
           python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel "jsonschema>=4.18,<5"
           python -m build --no-isolation
-      - name: Installed CLI contracts and product qualification
+      - name: Installed CLI v1-regression and standalone v2 matrix
         run: |
           python -m pip install --no-deps dist/*.whl
           mkdir "$RUNNER_TEMP/qa-test-source"
@@ -37,5 +47,38 @@ jobs:
           print("Standalone QA confirmed ManagerSensei is absent")
           PY
           qa-sensei capabilities --json
+          qa-sensei capabilities --profiles --json
           QA_SENSEI_CLI="$(command -v qa-sensei)" python -I qa-test-source/test_qasensei.py -v
           python -I -m unittest discover -s qa-test-source/tests -p 'test_*.py' -v
+
+  real-docker-opt-in:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_real_docker == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Run opt-in real Linux amd64 Docker Engine check
+        env:
+          QA_SENSEI_REAL_DOCKER: "1"
+        run: |
+          docker version
+          python -m pip install "jsonschema>=4.18,<5"
+          python -m unittest tests.test_container_service.TestRealDockerEngineOptIn -v
+
+  real-browser-opt-in:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_real_browser == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Run opt-in real Linux amd64 Playwright Chromium check
+        env:
+          QA_SENSEI_REAL_BROWSER: "1"
+        run: |
+          python -m pip install "jsonschema>=4.18,<5" playwright
+          python -m playwright install --with-deps chromium
+          python -m unittest tests.test_browser_journey.BrowserJourneyProfileTests.test_opt_in_real_playwright_driver_smoke -v

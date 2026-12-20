@@ -1,0 +1,78 @@
+{
+  "schema": "sensei.qa.manager-vectors/2.0",
+  "peer_issues": [
+    "malsabbagh/manager-sensei#80",
+    "malsabbagh/manager-sensei#81"
+  ],
+  "note": "Reference vectors for ManagerSensei #80 witnessed_mismatch and held_failure precedence. ManagerSensei owns its adapter updates; QA-Sensei enforces these expectations in tests/test_epic18_matrix.py.",
+  "vectors": [
+    {
+      "id": "witnessed_mismatch_optional_check_exit_zero",
+      "description": "Optional check that reported passed with exit_code=0 but failed oracle observation with reason=expected_mismatch must yield overall verdict=failed and gate exit_code=1 under --allow-unverified-lineage.",
+      "check": {
+        "required": false,
+        "status": "failed",
+        "reported_status": "passed",
+        "exit_code": 0,
+        "timeout": false,
+        "output_capped": false,
+        "reason": "expected_mismatch",
+        "expected": {"found": true, "text": "note"},
+        "observed": {"found": false, "text": null}
+      },
+      "expected": {
+        "is_witnessed_mismatch": true,
+        "verdict": "failed",
+        "cleanup_status": "clean",
+        "gate_exit_code_allow_unverified": 1,
+        "gate_reasons_include": ["required_check_failed"]
+      }
+    },
+    {
+      "id": "held_failure_preserves_both_verdict_and_hold",
+      "description": "Required check failure combined with unresolved cleanup must preserve verdict=failed AND cleanup_status=unresolved while yielding hold exit_code=2 with both reasons emitted.",
+      "check": {
+        "required": true,
+        "status": "failed",
+        "reported_status": "passed",
+        "exit_code": 0,
+        "timeout": false,
+        "output_capped": false,
+        "reason": "expected_mismatch",
+        "expected": {"found": true, "text": "note"},
+        "observed": {"found": false, "text": null}
+      },
+      "cleanup_status": "unresolved",
+      "expected": {
+        "is_witnessed_mismatch": true,
+        "verdict": "failed",
+        "cleanup_status": "unresolved",
+        "gate_exit_code_require_lineage": 2,
+        "gate_reasons_include": ["unresolved_cleanup", "required_check_failed"]
+      }
+    },
+    {
+      "id": "unresolved_cleanup_without_failure_is_incomplete",
+      "description": "All checks passing with unresolved cleanup must yield verdict=incomplete and gate exit_code=2 (never passed).",
+      "check": {
+        "required": true,
+        "status": "passed",
+        "reported_status": "passed",
+        "exit_code": 0,
+        "timeout": false,
+        "output_capped": false,
+        "reason": null,
+        "expected": {"found": true, "text": "note"},
+        "observed": {"found": true, "text": "note"}
+      },
+      "cleanup_status": "unresolved",
+      "expected": {
+        "is_witnessed_mismatch": false,
+        "verdict": "incomplete",
+        "cleanup_status": "unresolved",
+        "gate_exit_code_require_lineage": 2,
+        "gate_reasons_include": ["unresolved_cleanup"]
+      }
+    }
+  ]
+}
