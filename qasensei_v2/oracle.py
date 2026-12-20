@@ -1640,6 +1640,8 @@ def verify_source_candidate(
             raise QAError("symlink or gitlink in candidate", code="unsafe_candidate_entry")
         rel = os.fsdecode(path)
         full = os.path.join(repo, rel)
+        if not os.path.lexists(full):
+            raise QAError(f"candidate tracked file deleted from worktree: {rel}", code="dirty_candidate")
         digest, size = fp(full)
         raw_hash = hashlib.sha1(b"blob " + str(size).encode("ascii") + b"\0")
         with open(full, "rb") as stream:
@@ -1999,13 +2001,29 @@ def bind_plan(
         fxs = chk.get("fixture_hashes") or {}
         merged_fixtures.update(fxs)
         bound_checks.append({
-            **chk,
+            "check_id": cid,
             "id": cid,
+            "profile": chk["profile"],
             "profile_id": profile_id,
+            "profile_digest": chk["profile_digest"],
             "criterion_ids": sorted(set(check_to_criteria.get(cid, []))),
             "required": True,
+            "purpose": chk["purpose"],
+            "actions": chk["actions"],
+            "setup": chk["setup"],
+            "depends_on": list(chk.get("depends_on", [])),
+            "fixture_hashes": dict(fxs),
+            "inputs": list(chk.get("inputs", [])),
+            "outputs": list(chk.get("outputs", [])),
+            "expected": chk["expected"],
+            "comparator": chk["comparator"],
+            "required_evidence": list(chk.get("required_evidence", [])),
+            "effects": list(chk.get("effects", [])),
             "allowed_effects": list(chk.get("effects", [])),
+            "timeout_seconds": chk.get("timeout_seconds", 60),
             "timeouts": {"timeout_seconds": chk.get("timeout_seconds", 60)},
+            "resource_limits": dict(chk.get("resource_limits", {})),
+            "teardown": dict(chk.get("teardown", {})),
         })
     profile_digest = (
         bound_checks[0].get("profile_digest")

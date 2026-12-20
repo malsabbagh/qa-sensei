@@ -273,6 +273,13 @@ class OracleV2Tests(unittest.TestCase):
             (repo / "dirty.txt").write_text("nope", encoding="utf-8")
             with self.assertRaises(QAError):
                 verify_source_candidate(str(repo), base, base_commit=base)
+            (repo / "dirty.txt").unlink()
+
+            # Deleted tracked file refused cleanly as dirty_candidate
+            (repo / "app.py").unlink()
+            with self.assertRaises(QAError) as ctx:
+                verify_source_candidate(str(repo), base, base_commit=base)
+            self.assertEqual(ctx.exception.code, "dirty_candidate")
 
 
 if __name__ == "__main__":
