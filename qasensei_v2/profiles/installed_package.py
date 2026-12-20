@@ -1056,6 +1056,12 @@ def reconcile_installed_package(journal_path):
         raise QAError("journal missing required ownership fields", code="invalid_journal")
     if not os.path.basename(private_root).startswith(_PRIVATE_ROOT_PREFIX):
         raise QAError("journal private_root does not match owned prefix pattern", code="unsafe_path")
+    if os.path.islink(private_root) or os.path.islink(venv_dir):
+        raise QAError("journal private_root or venv_dir must not be a symlink", code="unsafe_path")
+    real_root = os.path.realpath(private_root)
+    real_venv = os.path.realpath(venv_dir)
+    if os.path.commonpath([real_root, real_venv]) != real_root:
+        raise QAError("journal venv_dir escapes private_root", code="unsafe_path")
 
     terminated = []
     skipped = []
@@ -1460,14 +1466,27 @@ def run_installed_package_plan(plan, bundle_dir, captures_dir=None):
                                 )
                             )
     finally:
-        cleanup_status, unresolved_obligations = _finalize_cleanup(
-            journal,
-            journal_path,
-            private_root,
-            venv_dir,
-            run_owner_token,
-            timeouts["teardown"],
-        )
+        try:
+            cleanup_status, unresolved_obligations = _finalize_cleanup(
+                journal,
+                journal_path,
+                private_root,
+                venv_dir,
+                run_owner_token,
+                timeouts["teardown"],
+            )
+        except Exception:
+            cleanup_status = "unresolved"
+            unresolved_obligations = [
+                {
+                    "kind": "owned_prefix",
+                    "count": 1,
+                    "status": "unresolved",
+                    "recovery_ref": f"journal:{journal_path}",
+                }
+            ]
+            if sys.exc_info()[0] is None:
+                raise
 
     if unresolved_obligations and check_receipts:
         last_check = check_receipts[-1]
