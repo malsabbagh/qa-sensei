@@ -102,6 +102,7 @@ jobs:
         env:
           QA_SENSEI_REAL_BROWSER: "1"
         run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           cd "$RUNNER_TEMP"
           unset PYTHONPATH
           python -I -m unittest discover -s qa-browser-src/tests -p 'test_browser_journey.py' -k test_opt_in_real_playwright_driver_smoke -v 2>&1 | tee "$RUNNER_TEMP/browser.log"
