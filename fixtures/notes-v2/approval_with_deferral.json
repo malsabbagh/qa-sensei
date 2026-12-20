@@ -1,0 +1,7 @@
+{
+  "approval_ref": "APP-notes-v2-defer-001",
+  "approver": "qa-lead",
+  "decision": "approved",
+  "design_sha256": "562bb42e1defbd6ee7cc9d3b2a77aac6017095c94dc12021e7da873ed15c948e",
+  "schema": "sensei.qa.oracle-approval/1.0"
+}

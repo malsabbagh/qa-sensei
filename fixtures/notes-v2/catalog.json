@@ -1,0 +1,85 @@
+{
+  "catalog_id": "qa-sensei-v2-default-catalog",
+  "profiles": {
+    "browser-journey/1": {
+      "allowed_actions": [
+        "assert_json",
+        "assert_visible_text",
+        "capture_id",
+        "close_context",
+        "fill",
+        "navigate",
+        "open_clean_context",
+        "reload",
+        "reopen_route",
+        "replace_service",
+        "submit_once",
+        "teardown"
+      ],
+      "max_timeout_seconds": 60,
+      "profile_digest": "3f299d55c5a88000967cc2795e01f38a109352eb320ac82235ba3b5ed26c480a",
+      "requires_teardown": true,
+      "version": "1"
+    },
+    "container-service/1": {
+      "allowed_actions": [
+        "assert_json",
+        "c_store_reconnect_read",
+        "c_store_write",
+        "load_image",
+        "preflight",
+        "replace_service",
+        "start_service",
+        "teardown"
+      ],
+      "max_timeout_seconds": 60,
+      "profile_digest": "0b9c2700a271780d00b0732653237d49bd4aa75edc3050b31b3b8fe5e2669332",
+      "requires_teardown": true,
+      "version": "1"
+    },
+    "fixture-double/1": {
+      "allowed_actions": [
+        "arrange",
+        "assert_json",
+        "reconnect_read",
+        "replace_service",
+        "teardown",
+        "ui_reload",
+        "ui_reopen",
+        "ui_save",
+        "write_note"
+      ],
+      "max_timeout_seconds": 60,
+      "profile_digest": "f4d4bd3ce406e92e1eb94679b0c8b1df570623d335b7f0069c6886e69a2e67b3",
+      "requires_teardown": true,
+      "version": "1"
+    },
+    "installed-package/1": {
+      "allowed_actions": [
+        "assert_json",
+        "cli_add",
+        "cli_boot",
+        "cli_show",
+        "install_offline",
+        "teardown",
+        "verify_install",
+        "verify_wheel"
+      ],
+      "max_timeout_seconds": 60,
+      "profile_digest": "321077851e13cb7bd2f625a725ecd31ddea16d00c128dafd73b57e03a36ec6ca",
+      "requires_teardown": true,
+      "version": "1"
+    },
+    "python-json-check/1": {
+      "allowed_actions": [
+        "run_python_check"
+      ],
+      "max_timeout_seconds": 60,
+      "profile_digest": "3c4025bc6f56cebccb122f158da6304b5c168e98806fd027d37d1d91d9861574",
+      "requires_teardown": false,
+      "version": "1"
+    }
+  },
+  "schema": "sensei.qa.profile-catalog/1.0",
+  "version": "1.0"
+}

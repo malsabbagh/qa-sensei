@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:requirement-inventory",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.inventory/1.0"
+    },
+    "initiative_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/inventory-criterion"
+      },
+      "minItems": 1,
+      "maxItems": 64
+    }
+  },
+  "required": [
+    "schema",
+    "initiative_id",
+    "criteria"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "inventory-criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "feature_or_story": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requirement_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "requirement_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "enum": [
+            "story",
+            "integrated_feature",
+            "release"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "waivable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "feature_or_story",
+        "owner",
+        "requirement_digest",
+        "requirement_ref",
+        "scope",
+        "summary",
+        "text_ref",
+        "waivable"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

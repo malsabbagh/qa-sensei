@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:build-receipt",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.code.build-receipt/1.0"
+    },
+    "producer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "stage": {
+      "enum": [
+        "baseline",
+        "pre_merge",
+        "landed"
+      ]
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "base_commit": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "commit": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "tree": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "diff_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "recipe_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "materials_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "builder_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "builder_profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
+      "type": "string",
+      "minLength": 1
+    },
+    "output_kind": {
+      "type": "string",
+      "minLength": 1
+    },
+    "digest_algorithm": {
+      "type": "string",
+      "minLength": 1
+    },
+    "digest_scope": {
+      "type": "string",
+      "minLength": 1
+    },
+    "output_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "authenticated": {
+      "type": "boolean"
+    },
+    "attestation_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "schema",
+    "producer",
+    "operation_id",
+    "receipt_id",
+    "plan_sha256",
+    "revision",
+    "scope",
+    "stage",
+    "repository",
+    "base_commit",
+    "commit",
+    "tree",
+    "diff_sha256",
+    "recipe_sha256",
+    "materials_sha256",
+    "builder_id",
+    "builder_profile",
+    "platform",
+    "output_kind",
+    "digest_algorithm",
+    "digest_scope",
+    "output_sha256",
+    "authenticated",
+    "attestation_ref",
+    "created_at"
+  ],
+  "additionalProperties": false
+}

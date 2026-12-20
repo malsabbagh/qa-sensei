@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:service-handle",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.service-handle/1.0"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subject_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "origin": {
+      "type": "string",
+      "pattern": "^http://127\\.0\\.0\\.1:([1-9][0-9]{0,4})$"
+    },
+    "app_instance_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "datastore_instance_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "datastore_start_identity": {
+      "type": "string",
+      "minLength": 1
+    },
+    "volume_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "image_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "platform": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "readiness_proof_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "deadline_monotonic": {
+      "type": "number",
+      "minimum": 0
+    },
+    "status": {
+      "enum": [
+        "active",
+        "invalidated",
+        "released"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "run_id",
+    "operation_id",
+    "subject_digest",
+    "generation",
+    "origin",
+    "app_instance_id",
+    "datastore_instance_id",
+    "datastore_start_identity",
+    "volume_id",
+    "image_digest",
+    "platform",
+    "scope",
+    "readiness_proof_sha256",
+    "created_at",
+    "deadline_monotonic",
+    "status"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,29 @@
+{
+  "catalog_sha256": "56443910c665451858a0f4b4794f7efa61e11ac816e98c30ed9b4d2c4032a8dc",
+  "core": {
+    "check_count": 4,
+    "criterion_count": 4,
+    "design_sha256": "5c97e452e3fe8f1a07f9213acd6a4751ae88b18082a68993716597f6547bcda4",
+    "obligation_count": 8,
+    "oracle_sha256": "1245f1c6231546b2f1c01be68f9ba972cfef684f0fa91fbc4fba6859befdd5be"
+  },
+  "files": {
+    "approval.json": "ddec537616fed2fe578a47320b5e97644d896b4d5f3bf9d718508a701a5f128a",
+    "approval_with_deferral.json": "65bf8416972cbdf0dfd58687f58ff40102de70fc8f5b3e1e8d8b8779240ea79f",
+    "catalog.json": "4e398f8ebedfc2e09f88c58a50b94155b8c69bd8fea8c1af1ac52bf891c22638",
+    "draft.json": "698c15152124f03e6d449558cf040836bc51b50fe7a8a7f7db2accb6d5652b65",
+    "draft_with_deferral.json": "5cb784baae06d15218eaab121929b0b7eb15e12b6b03126cfcb2110e31e340f3",
+    "inventory.json": "b094367f4a60c99868bcd54198de2f4d6edf374d81061a56d621c31ff54801f6",
+    "inventory_with_deferral.json": "5354870444648fd6978fed5f144965b0bb902740529b177f189912051eb8ed92",
+    "policy.json": "d40603fef16ea41f50484f82bbb2cc942c746fca87a970c837db9345a1fc9bbe"
+  },
+  "initiative_id": "INIT-notes-v2",
+  "policy_sha256": "22ed3f9deb72c7f802983440eedda7cfdb34648fe35903b4088f9b4dc7952384",
+  "with_deferral": {
+    "check_count": 4,
+    "criterion_count": 5,
+    "design_sha256": "562bb42e1defbd6ee7cc9d3b2a77aac6017095c94dc12021e7da873ed15c948e",
+    "obligation_count": 8,
+    "oracle_sha256": "4d37f715b764ce89e73b9bfb166ebef6bc7f8a1cbae86d5276e45974a8135d24"
+  }
+}

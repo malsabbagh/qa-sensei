@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:running-marker-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.marker/2.0"
+    },
+    "kind": {
+      "const": "qa_run_marker"
+    },
+    "state": {
+      "const": "running"
+    },
+    "run_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "started_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "kind",
+    "state",
+    "run_key",
+    "started_at",
+    "plan_sha256"
+  ],
+  "additionalProperties": false
+}

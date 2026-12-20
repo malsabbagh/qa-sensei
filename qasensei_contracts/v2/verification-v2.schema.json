@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:verification-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.verification/2.0"
+    },
+    "original_export_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "original_report_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "run_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage": {
+      "enum": [
+        "baseline",
+        "pre_merge",
+        "landed"
+      ]
+    },
+    "subject_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "expected_subject_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "observed_artifact_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "build_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "policy_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifact_match": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "lineage_status": {
+      "enum": [
+        "verified",
+        "unverified",
+        "mismatch"
+      ]
+    },
+    "lineage_verified": {
+      "type": "boolean"
+    },
+    "lineage_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "source_qualified": {
+      "type": "boolean"
+    },
+    "created_at": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "schema",
+    "original_export_sha256",
+    "original_report_sha256",
+    "run_key",
+    "operation_id",
+    "stage",
+    "subject_digest",
+    "expected_subject_sha256",
+    "observed_artifact_sha256",
+    "build_ref",
+    "policy_id",
+    "artifact_match",
+    "lineage_status",
+    "lineage_verified",
+    "lineage_reason",
+    "conflicts",
+    "source_qualified",
+    "created_at"
+  ],
+  "additionalProperties": false
+}

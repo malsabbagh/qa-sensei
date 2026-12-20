@@ -1,0 +1,560 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:receipt-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.receipt/2.0"
+    },
+    "kind": {
+      "const": "qa_report"
+    },
+    "producer": {
+      "const": "qasensei"
+    },
+    "run_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_id": {
+      "type": "string"
+    },
+    "suite": {
+      "type": "string"
+    },
+    "workflow_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "enum": [
+        "story",
+        "integrated_feature",
+        "release"
+      ]
+    },
+    "stage": {
+      "enum": [
+        "baseline",
+        "pre_merge",
+        "landed"
+      ]
+    },
+    "obligation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "oracle_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "subject_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "source": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "candidate": {
+      "$ref": "#/$defs/nullable-candidate"
+    },
+    "candidate_unchanged": {
+      "type": "boolean"
+    },
+    "artifact": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "declared_captures": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/capture"
+      },
+      "minItems": 0,
+      "maxItems": 8
+    },
+    "started_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ended_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "execution_phase": {
+      "enum": [
+        "completed",
+        "pre_dispatch_refused"
+      ]
+    },
+    "cleanup_status": {
+      "enum": [
+        "clean",
+        "unresolved"
+      ]
+    },
+    "unresolved_obligations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unresolved-obligation"
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/check-receipt-v2"
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "counts": {
+      "$ref": "#/$defs/counts"
+    },
+    "verdict": {
+      "enum": [
+        "passed",
+        "failed",
+        "incomplete"
+      ]
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "kind",
+    "producer",
+    "run_key",
+    "task_id",
+    "suite",
+    "workflow_id",
+    "operation_id",
+    "scope",
+    "stage",
+    "obligation_id",
+    "profile_id",
+    "plan_sha256",
+    "oracle_sha256",
+    "subject_digest",
+    "source",
+    "candidate",
+    "candidate_unchanged",
+    "artifact",
+    "declared_captures",
+    "started_at",
+    "ended_at",
+    "execution_phase",
+    "cleanup_status",
+    "unresolved_obligations",
+    "checks",
+    "counts",
+    "verdict",
+    "error"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "nullable-candidate": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/candidate"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "candidate": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "sensei.candidate/1.0"
+        },
+        "repository": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "base_commit": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "commit": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "tree": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "diff_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "dirty": {
+          "const": false
+        },
+        "untracked_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "fixture_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "environment_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "schema",
+        "repository",
+        "base_commit",
+        "commit",
+        "tree",
+        "diff_sha256",
+        "dirty",
+        "untracked_sha256",
+        "fixture_sha256",
+        "environment_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "capture": {
+      "type": "object",
+      "properties": {
+        "capture_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rel_path": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}(?:/|(?![\\s\\S])))[^/]+(?:/(?!\\.{1,2}(?:/|(?![\\s\\S])))[^/]+)*(?![\\s\\S])"
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "optional": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "capture_id",
+        "role",
+        "rel_path",
+        "media_type",
+        "size",
+        "sha256",
+        "optional"
+      ],
+      "additionalProperties": false
+    },
+    "unresolved-obligation": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "const": "unresolved"
+        },
+        "recovery_ref": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "count",
+        "status",
+        "recovery_ref"
+      ],
+      "additionalProperties": false
+    },
+    "check-receipt-v2": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "check_spec_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "criterion_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "started_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ended_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timeout": {
+          "type": "boolean"
+        },
+        "output_capped": {
+          "type": "boolean"
+        },
+        "expected": {
+          "type": "object"
+        },
+        "observed": {
+          "type": "object"
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/effect"
+          }
+        },
+        "reported_status": {
+          "enum": [
+            null,
+            "passed",
+            "failed",
+            "blocked",
+            "skipped",
+            "flaky",
+            "not_run"
+          ]
+        },
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "blocked",
+            "skipped",
+            "flaky",
+            "not_run"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stdout": {
+          "$ref": "#/$defs/file"
+        },
+        "stderr": {
+          "$ref": "#/$defs/file"
+        }
+      },
+      "required": [
+        "id",
+        "check_spec_sha256",
+        "criterion_ids",
+        "required",
+        "started_at",
+        "ended_at",
+        "exit_code",
+        "timeout",
+        "output_capped",
+        "expected",
+        "observed",
+        "effects",
+        "reported_status",
+        "status",
+        "reason",
+        "stdout",
+        "stderr"
+      ],
+      "additionalProperties": false
+    },
+    "effect": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/settled-effect"
+        },
+        {
+          "$ref": "#/$defs/unresolved-effect"
+        }
+      ]
+    },
+    "settled-effect": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "count"
+      ],
+      "additionalProperties": false
+    },
+    "unresolved-effect": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "const": "unresolved"
+        },
+        "recovery_ref": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "count",
+        "status",
+        "recovery_ref"
+      ],
+      "additionalProperties": false
+    },
+    "file": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?!\\.{1,2}(?:/|(?![\\s\\S])))[^/]+(?:/(?!\\.{1,2}(?:/|(?![\\s\\S])))[^/]+)*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "size"
+      ],
+      "additionalProperties": false
+    },
+    "counts": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blocked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "flaky": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_run": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "passed",
+        "failed",
+        "blocked",
+        "skipped",
+        "flaky",
+        "not_run"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

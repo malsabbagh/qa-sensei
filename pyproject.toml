@@ -18,7 +18,7 @@ sensei-qa = "qasensei:main"
 
 [tool.setuptools]
 py-modules = ["qasensei"]
-packages = ["qasensei_contracts"]
+packages = ["qasensei_contracts", "qasensei_v2", "qasensei_v2.profiles"]
 
 [tool.setuptools.package-data]
-qasensei_contracts = ["v1/*.schema.json"]
+qasensei_contracts = ["v1/*.schema.json", "v2/*.schema.json"]

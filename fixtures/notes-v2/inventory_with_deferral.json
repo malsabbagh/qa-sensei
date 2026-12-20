@@ -1,0 +1,61 @@
+{
+  "criteria": [
+    {
+      "criterion_id": "C-store",
+      "feature_or_story": "S1",
+      "owner": "qa-team",
+      "requirement_digest": "a8fd70e391bb28efa9be76912139b0684c59e3f2c77a2c3736cd0b326c986fd8",
+      "requirement_ref": "REQ-NOTES-S1-001",
+      "scope": "story",
+      "summary": "Stored note text is retrieved intact after a datastore reconnect.",
+      "text_ref": "docs/reqs/notes-v2/c-store.md",
+      "waivable": false
+    },
+    {
+      "criterion_id": "C-save",
+      "feature_or_story": "S2",
+      "owner": "qa-team",
+      "requirement_digest": "35d5a1545699e6852cda9e8befbee2f0951dcaaf2580ed30b7d2e67d13e62a02",
+      "requirement_ref": "REQ-NOTES-S2-001",
+      "scope": "story",
+      "summary": "UI save displays confirmation, keeps a stable note ID, and preserves exact text on reload.",
+      "text_ref": "docs/reqs/notes-v2/c-save.md",
+      "waivable": false
+    },
+    {
+      "criterion_id": "C-restart",
+      "feature_or_story": "F-save",
+      "owner": "qa-team",
+      "requirement_digest": "aac3f389759ecd0257c6e4a20472b503cfa69d58895c9403156cdaabbb1936a3",
+      "requirement_ref": "REQ-NOTES-F-SAVE-001",
+      "scope": "integrated_feature",
+      "summary": "Replacing the app instance while keeping the datastore preserves the saved note in a fresh reopen.",
+      "text_ref": "docs/reqs/notes-v2/c-restart.md",
+      "waivable": false
+    },
+    {
+      "criterion_id": "C-landed",
+      "feature_or_story": "F-save",
+      "owner": "qa-team",
+      "requirement_digest": "980bdeebb1bec860262cd4dcb5943fc15b4692e31dc489f6ee1eed28b15991bc",
+      "requirement_ref": "REQ-NOTES-REL-001",
+      "scope": "release",
+      "summary": "Distinct landed build passes the complete persistence journey with fresh isolated state.",
+      "text_ref": "docs/reqs/notes-v2/c-landed.md",
+      "waivable": false
+    },
+    {
+      "criterion_id": "C-search",
+      "feature_or_story": "S3",
+      "owner": "product-owner",
+      "requirement_digest": "0b88051d03fb7118db41ace47976d4f89bc55e8e765bbf86d24aaff6e1fb3007",
+      "requirement_ref": "REQ-NOTES-SEARCH-001",
+      "scope": "story",
+      "summary": "Keyword search across saved notes (optional scope item).",
+      "text_ref": "docs/reqs/notes-v2/c-search.md",
+      "waivable": true
+    }
+  ],
+  "initiative_id": "INIT-notes-v2",
+  "schema": "sensei.qa.inventory/1.0"
+}
