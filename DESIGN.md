@@ -56,3 +56,34 @@ The repository has no established ADR policy. This document records a reversible
 bootstrap placement and proposed local interface; it does not mark a cross-project
 ADR accepted. Future shared schemas and adapter extraction should follow the
 integration owner's policy after real composition exposes a need.
+
+## v2 Acceptance Verification Architecture (Epic #18)
+
+The additive `qasensei_v2` package and 20 closed Draft 2020-12 schemas under
+`qasensei_contracts/v2/` extend QA-Sensei with oracle-driven, real-artifact
+acceptance verification while keeping `qasensei_contracts/v1/`, v1
+`capabilities --json` (`sensei.qa.capabilities/1.0`), all v1 exit codes, and
+`pyproject.toml` `dependencies = []` unchanged.
+
+### Execution profiles
+
+| Profile | Module | First qualification target | Status |
+| --- | --- | --- | --- |
+| `fixture-double/1` | `qasensei_v2/profiles/fixture_runner.py` | any | Installed, deterministic test double |
+| `installed-package/1` | `qasensei_v2/profiles/installed_package.py` | `linux/amd64` & `darwin/arm64` (Python >= 3.11) | Installed, CI-verified from wheel |
+| `container-service/1` | `qasensei_v2/profiles/container_service.py` | `linux/amd64` local Docker Engine | Installed; `qualified: false` pending opt-in real Docker run |
+| `browser-journey/1` | `qasensei_v2/profiles/browser_journey.py` | `linux/amd64` Playwright Chromium | Installed; `qualified: false` pending opt-in real Playwright run |
+
+### Threat boundaries & rollback
+
+- **No arbitrary code/eval:** Oracles, plans, and browser action specs reject shell, eval, JS, scheme, and host-path keys before dispatch.
+- **Origin & daemon containment:** `browser-journey/1` enforces loopback-only `OriginGuard` with redirects disabled. `container-service/1` enforces local daemon sockets only, `--pull=never`, internal private networks verified via `docker network inspect`, non-root hardened containers, no datastore host port exposure, and explicit `QA_OUTBOUND_BLOCKED` marker verification.
+- **Digest-pinned provenance:** `container-service/1` requires `artifact.expected_sha256`. `provenance.py` never copies `build_receipt.output_sha256` into `observed_artifact_sha256`; a `pre_merge` receipt reused for `post_merge` yields `lineage_status: "mismatch"` even with identical bytes.
+- **Bounded cleanup & explicit holds:** Unresolved cleanup produces `cleanup_status: "unresolved"`. Passing checks with unresolved cleanup yield `verdict: "incomplete"`; required failures with unresolved cleanup preserve `verdict: "failed"` alongside `cleanup_status: "unresolved"` (gate exit `2`). `qa-sensei reconcile --format 2 --profile <id> --journal <path>` cleans only exact-owned resources.
+- **Rollback / disable:** Remove `--format 2` invocations or revert the v2 PRs; v1 CLI execution and `sensei.qa/1.0` exports remain fully isolated.
+
+### Explicit limits & peer-repo boundaries
+
+- Base wheel remains pure stdlib Python >= 3.11; Playwright and Docker are optional runtime prerequisites.
+- Simulated/local-socket (`LocalSocketEngine`, `HttpJourneyDriver`, `FakeContainerEngine`, `FakeBrowserDriver`) tests are strictly separated from real-runtime qualification (`QA_SENSEI_REAL_DOCKER=1`, `QA_SENSEI_REAL_BROWSER=1`).
+- Peer repository changes in `manager-sensei` (`#80`/`#81`) and `code-sensei` (`#100`) are owned outside this repo; `fixtures/notes-v2/manager_vectors.json` encodes the `#80` regression expectations.

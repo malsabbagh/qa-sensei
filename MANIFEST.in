@@ -21,3 +21,4 @@ include tests/test_installed_package.py
 include fixtures/notes-service-v2/app.py fixtures/notes-service-v2/datastore.py fixtures/notes-service-v2/Dockerfile.app fixtures/notes-service-v2/Dockerfile.datastore
 include tests/test_container_service.py
 include tests/test_browser_journey.py
+include tests/test_epic18_matrix.py

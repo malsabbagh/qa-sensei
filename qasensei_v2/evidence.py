@@ -99,7 +99,7 @@ def _validate_effects(effects):
     return has_unresolved
 
 
-def _derive_verdict(checks, candidate_unchanged=True):
+def _derive_verdict(checks, candidate_unchanged=True, cleanup_status="clean"):
     if not checks:
         return "incomplete"
     for check in checks:
@@ -107,6 +107,8 @@ def _derive_verdict(checks, candidate_unchanged=True):
             check.get("required", True) or is_witnessed_mismatch(check)
         ):
             return "failed"
+    if cleanup_status == "unresolved":
+        return "incomplete"
     if not candidate_unchanged:
         return "incomplete"
     for check in checks:
@@ -391,7 +393,11 @@ def _finalize_bundle(
         "unresolved_obligations": list(unresolved_obligations),
         "checks": checks,
         "counts": counts_of(checks),
-        "verdict": _derive_verdict(checks, candidate_unchanged=bool(candidate_unchanged)),
+        "verdict": _derive_verdict(
+            checks,
+            candidate_unchanged=bool(candidate_unchanged),
+            cleanup_status=cleanup_status,
+        ),
         "error": error,
     }
     receipt_bytes = canon(receipt_obj)
@@ -979,7 +985,11 @@ def verify_v2_bundle(bundle_dir):
     if (any_unresolved_eff or unresolved_obligations) and cleanup_status != "unresolved":
         raise QAError("cleanup_status must be unresolved when obligations/effects are unresolved", code="invalid_bundle")
 
-    recomputed_verdict = _derive_verdict(checks, candidate_unchanged=bool(receipt.get("candidate_unchanged", True)))
+    recomputed_verdict = _derive_verdict(
+        checks,
+        candidate_unchanged=bool(receipt.get("candidate_unchanged", True)),
+        cleanup_status=cleanup_status,
+    )
     if receipt.get("verdict") != recomputed_verdict:
         raise QAError(
             f"receipt verdict mismatch: got {receipt.get('verdict')!r}, expected {recomputed_verdict!r}",

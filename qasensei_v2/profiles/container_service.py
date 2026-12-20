@@ -359,7 +359,7 @@ class DockerEngine:
                 code="remote_daemon_refused",
             )
 
-    def _run(self, args, *, timeout=30.0, allow_fail=False):
+    def _run(self, args, *, timeout=30.0, allow_fail=False, allow_ambiguous=False):
         self._assert_local_daemon()
         cmd = [self.docker_bin, *args]
         try:
@@ -371,7 +371,8 @@ class DockerEngine:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise AmbiguousCreateError(
+            err_cls = AmbiguousCreateError if allow_ambiguous else LifecycleError
+            raise err_cls(
                 f"docker command timed out: {' '.join(args[:3])}",
                 code="docker_timeout",
             ) from exc
@@ -449,7 +450,7 @@ class DockerEngine:
         for key, val in sorted(labels.items()):
             args.extend(["--label", f"{key}={val}"])
         args.append(name)
-        proc = self._run(args, timeout=budget_seconds)
+        proc = self._run(args, timeout=budget_seconds, allow_ambiguous=True)
         return {"id": proc.stdout.strip(), "name": name, "internal": bool(internal), "labels": dict(labels)}
 
     def create_volume(self, name, labels, *, budget_seconds):
@@ -457,7 +458,7 @@ class DockerEngine:
         for key, val in sorted(labels.items()):
             args.extend(["--label", f"{key}={val}"])
         args.append(name)
-        proc = self._run(args, timeout=budget_seconds)
+        proc = self._run(args, timeout=budget_seconds, allow_ambiguous=True)
         return {"id": proc.stdout.strip(), "name": name, "labels": dict(labels)}
 
     def create_container(
@@ -508,7 +509,7 @@ class DockerEngine:
         for mount in mounts or []:
             args.extend(["-v", f"{mount['volume']}:{mount['target']}"])
         args.append(image_ref)
-        proc = self._run(args, timeout=budget_seconds)
+        proc = self._run(args, timeout=budget_seconds, allow_ambiguous=True)
         return {"id": proc.stdout.strip(), "name": name, "role": role, "image_ref": image_ref}
 
     def start_container(self, container_id, *, budget_seconds):
