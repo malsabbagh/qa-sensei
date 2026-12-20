@@ -16,3 +16,5 @@ include tests/qualify_manager.py tests/qualify_manager_bounds.py
 include tests/test_keyed_replay.py
 include tests/test_contracts_v2.py tests/test_oracle_v2.py
 include tests/test_evidence_v2.py
+include fixtures/notes-cli-v2/builder.py
+include tests/test_installed_package.py

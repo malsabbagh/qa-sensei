@@ -650,6 +650,30 @@ DEFS_V2 = {
         deadline_monotonic=NUMBER,
         status=_choice(*HANDLE_STATUSES),
     ),
+    "installed-package-profile": {
+        "type": "object",
+        "properties": {
+            "wheel_path": ABS,
+            "lock_path": ABS,
+            "dist_name": {"type": "string", "pattern": r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"},
+            "version": TEXT,
+            "module_name": {"type": "string", "pattern": r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"},
+            "entry_point": {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+            "expected_wheel_sha256": SHA,
+            "expected_wheel_size": {"type": "integer", "minimum": 1, "maximum": 67108864},
+            "extra_wheels": _array(ABS, high=16),
+            "install_timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 60.0},
+            "boot_timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 10.0},
+            "op_timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 15.0},
+            "teardown_timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 15.0},
+            "wall_timeout_seconds": {"type": "number", "minimum": 1.0, "maximum": 120.0},
+            "private_root_parent": ABS,
+            "journal_path": ABS,
+            "allow_shell": {"const": False},
+        },
+        "required": ["wheel_path", "lock_path", "dist_name", "version", "module_name", "entry_point"],
+        "additionalProperties": False,
+    },
 }
 
 PUBLIC_V2 = (
@@ -670,6 +694,7 @@ PUBLIC_V2 = (
     "export-v2",
     "verification-v2",
     "service-handle",
+    "installed-package-profile",
 )
 
 
