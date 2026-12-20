@@ -739,6 +739,17 @@ def _validate_checks(
                         f"action {act_name!r} not allowlisted for profile {profile!r}",
                         chk_id,
                     )
+                for act_key in act:
+                    if isinstance(act_key, str) and act_key.lower() in {
+                        "cmd", "command", "shell", "eval", "exec", "script",
+                        "code", "js", "javascript", "bash", "sh", "powershell",
+                    }:
+                        _add_refusal(
+                            refusals,
+                            "forbidden_action_field",
+                            f"shell/eval field forbidden in action payload: {act_key!r}",
+                            chk_id,
+                        )
                 inj = _contains_shell_injection(act)
                 if inj is not None:
                     _add_refusal(

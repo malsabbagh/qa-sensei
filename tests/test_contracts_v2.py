@@ -183,6 +183,17 @@ class ContractsV2Tests(unittest.TestCase):
                 self.assertEqual(len(res["checks"]), 1)
                 self.assertIn(res["verdict"], ("passed", "failed", "incomplete"))
 
+        # Pass mode with divergent setup.observed must fail as expected_mismatch
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "bundle"
+            (bundle / "evidence").mkdir(parents=True)
+            div_plan = copy.deepcopy(plan_dict)
+            div_plan["checks"][0]["setup"]["fixture_mode"] = "pass"
+            div_plan["checks"][0]["setup"]["observed"] = {"different": True}
+            div_res = run_fixture_plan(div_plan, str(bundle))
+            self.assertEqual(div_res["checks"][0]["status"], "failed")
+            self.assertEqual(div_res["checks"][0]["reason"], "expected_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

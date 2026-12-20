@@ -121,6 +121,11 @@ class OracleV2Tests(unittest.TestCase):
         shell_draft["checks"][0]["actions"].append({"action": "shell", "cmd": "echo hi"})
         self.assertFalse(oracle_preview(self.inv, shell_draft, self.pol, self.cat)["valid_for_freeze"])
 
+        # Forbidden shell/eval payload key on allowlisted action refused
+        cmd_field = copy.deepcopy(self.draft)
+        cmd_field["checks"][0]["actions"][0]["cmd"] = "rm -rf /"
+        self.assertFalse(oracle_preview(self.inv, cmd_field, self.pol, self.cat)["valid_for_freeze"])
+
         # Exit-code-only assertion refused
         exit_only = copy.deepcopy(self.draft)
         exit_only["checks"][0]["comparator"] = "exit_code_only"

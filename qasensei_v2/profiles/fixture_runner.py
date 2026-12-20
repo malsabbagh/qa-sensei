@@ -261,6 +261,11 @@ def run_fixture_plan(plan, bundle_dir, captures_dir=None):
                 observed = preset_observed
             elif isinstance(setup.get("observed"), dict):
                 observed = deepcopy(setup["observed"])
+            if canon_no_lf(observed) != canon_no_lf(expected):
+                reported_status = "passed"
+                status = "failed"
+                exit_code = 0
+                reason = "expected_mismatch"
         elif mode == "expected_mismatch":
             observed = (
                 preset_observed
