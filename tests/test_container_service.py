@@ -1,9 +1,12 @@
 """Tests for #20 `container-service/1` lifecycle, fault matrix, reconcile, and real-HTTP fixtures."""
+import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from qasensei_v2.common import is_witnessed_mismatch, loads_strict, read_regular
 from qasensei_v2.contracts import validate_v2
@@ -429,6 +432,135 @@ class TestLocalSocketRealHTTP(unittest.TestCase):
         self.assertEqual(res["verdict"], "passed")
         self.assertEqual(res["cleanup_status"], "clean")
         self.assertTrue(all(c["status"] == "passed" for c in res["checks"]))
+
+
+class TestReviewRegressionGuards(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_missing_expected_sha256_refused(self):
+        plan = _make_plan(mode="B")
+        del plan["subject"]["artifact"]["expected_sha256"]
+        with self.assertRaises(LifecycleError) as ctx:
+            run_container_service_plan(plan, Path(self.tmpdir.name) / "b", engine=FakeContainerEngine(mode="B"))
+        self.assertEqual(ctx.exception.code, "missing_image_digest")
+
+    def test_c_store_refuses_app_origin_fallback_without_direct_probe(self):
+        class NoDirectProbeEngine(FakeContainerEngine):
+            probe_datastore_note = None
+
+        eng = NoDirectProbeEngine(mode="B")
+        jpath = str(Path(self.tmpdir.name) / "nodirect.json")
+        ctrl = ContainerLifecycleController(eng, journal_path=jpath)
+        deadline = time.monotonic() + 30.0
+        handle = ctrl.start_service(**_start_kwargs(run_id="nodirect", deadline_monotonic=deadline))
+        try:
+            ctrl._journal["resources"]["datastore"]["internal_url"] = "http://qa-ds-fake:8081"
+            with self.assertRaises(LifecycleError) as ctx:
+                ctrl.run_c_store(handle, deadline_monotonic=deadline)
+            self.assertEqual(ctx.exception.code, "datastore_probe_unavailable")
+        finally:
+            ctrl.teardown(handle, deadline_monotonic=time.monotonic() + 30.0)
+
+    def test_teardown_and_reconcile_return_unresolved_on_expired_budget(self):
+        eng = FakeContainerEngine(mode="B")
+        jpath = str(Path(self.tmpdir.name) / "budget.json")
+        ctrl = ContainerLifecycleController(eng, journal_path=jpath)
+        handle = ctrl.start_service(**_start_kwargs(run_id="expb", deadline_monotonic=time.monotonic() + 30.0))
+        td = ctrl.teardown(handle, deadline_monotonic=time.monotonic() - 1.0)
+        self.assertEqual(td["cleanup_status"], "unresolved")
+        self.assertTrue(td["unresolved_obligations"])
+        self.assertEqual(td["unresolved_obligations"][0]["kind"], "container")
+
+        # Reconcile with discovery failure also returns unresolved instead of raising.
+        def _boom(*args, **kwargs):
+            raise RuntimeError("daemon unavailable")
+
+        with mock.patch.object(eng, "discover_by_labels", side_effect=_boom):
+            rec = ctrl.reconcile(jpath)
+        self.assertEqual(rec["cleanup_status"], "unresolved")
+        self.assertTrue(rec["unresolved_obligations"])
+
+    def test_docker_engine_load_outbound_and_network_internal(self):
+        eng = DockerEngine(docker_bin="docker")
+        # 1. load_image accepts both "Loaded image ID:" and "Loaded image:"
+        archive = Path(self.tmpdir.name) / "img.tar"
+        archive.write_bytes(b"tar")
+        img_id = "sha256:" + ("c" * 64)
+        for load_stdout, expected_ref in (
+            (f"Loaded image ID: {img_id}\n", img_id),
+            ("Loaded image: app:1.0\n", "app:1.0"),
+        ):
+            def _fake_run(args, timeout, allow_fail=False, _stdout=load_stdout, _exp=expected_ref):
+                if args[0] == "load":
+                    return subprocess.CompletedProcess(args, 0, stdout=_stdout, stderr="")
+                self.assertEqual(args, ["image", "inspect", _exp])
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout=json.dumps([{"Id": img_id, "RepoDigests": [], "Os": "linux", "Architecture": "amd64"}]),
+                    stderr="",
+                )
+
+            with mock.patch.object(eng, "_run", side_effect=_fake_run):
+                loaded = eng.load_image(str(archive), None, platform="linux/amd64", budget_seconds=5)
+                self.assertEqual(loaded["runtime_image_id"], img_id)
+
+        # 2. probe_outbound requires explicit marker
+        with mock.patch.object(eng, "_run", return_value=subprocess.CompletedProcess(["exec"], 0, stdout="QA_OUTBOUND_BLOCKED\n", stderr="")):
+            self.assertEqual(eng.probe_outbound("cid", budget_seconds=5), {"blocked": True, "detail": "outbound_blocked"})
+        with mock.patch.object(eng, "_run", return_value=subprocess.CompletedProcess(["exec"], 0, stdout="", stderr="")):
+            self.assertEqual(eng.probe_outbound("cid", budget_seconds=5), {"blocked": False, "detail": "outbound_probe_failed"})
+        with mock.patch.object(eng, "_run", return_value=subprocess.CompletedProcess(["exec"], 42, stdout="QA_OUTBOUND_REACHABLE\n", stderr="")):
+            self.assertEqual(eng.probe_outbound("cid", budget_seconds=5), {"blocked": False, "detail": "outbound_reachable"})
+
+        # 3. inspect_container derives network_internal from actual network inspect
+        for is_internal in (True, False):
+            def _fake_inspect(args, timeout, allow_fail=False, _internal=is_internal):
+                if args[0] == "inspect":
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        stdout=json.dumps([{
+                            "Id": "cid1",
+                            "Name": "/app",
+                            "Image": img_id,
+                            "State": {"Status": "running", "Running": True, "ExitCode": 0, "StartedAt": "2026-01-01T00:00:00Z"},
+                            "Config": {"Labels": {}, "User": "65532:65532"},
+                            "HostConfig": {"ReadonlyRootfs": True, "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges"]},
+                            "NetworkSettings": {"Ports": {}, "Networks": {"qa-net": {"NetworkID": "nid1"}}},
+                            "Mounts": [],
+                        }]),
+                        stderr="",
+                    )
+                if args[0] == "image":
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps([{"Os": "linux", "Architecture": "amd64"}]), stderr="")
+                if args[0] == "network":
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps([{"Internal": _internal}]), stderr="")
+                raise AssertionError(args)
+
+            with mock.patch.object(eng, "_run", side_effect=_fake_inspect):
+                insp = eng.inspect_container("cid1", budget_seconds=5)
+                self.assertEqual(insp["network_internal"], is_internal)
+
+    def test_replace_failure_records_state_and_teardown_recovers(self):
+        eng = FakeContainerEngine(mode="B")
+        jpath = str(Path(self.tmpdir.name) / "repfail.json")
+        ctrl = ContainerLifecycleController(eng, journal_path=jpath)
+        deadline = time.monotonic() + 30.0
+        handle = ctrl.start_service(**_start_kwargs(run_id="repfail", deadline_monotonic=deadline))
+        with mock.patch.object(eng, "create_container", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                ctrl.replace_service(handle, deadline_monotonic=deadline)
+        jdata = loads_strict(read_regular(jpath))
+        self.assertEqual(jdata["state"], "replace_failed_reconcile_required")
+        self.assertIsNone(jdata["resources"]["app"])
+        self.assertEqual(jdata["pending_intent"]["status"], "failed_reconcile_required")
+        td = ctrl.teardown(handle, deadline_monotonic=time.monotonic() + 30.0)
+        self.assertEqual(td["cleanup_status"], "clean")
 
 
 @unittest.skipUnless(

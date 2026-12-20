@@ -21,7 +21,13 @@ def _write_json_atomic(path, payload):
     data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".notes-")
     try:
-        os.write(fd, data)
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise OSError("short write to datastore notes file")
+            total += written
         os.fsync(fd)
         os.close(fd)
         fd = None

@@ -341,6 +341,9 @@ class ContainerEngine(Protocol):
     def probe_outbound(self, container_id, *, budget_seconds):
         ...
 
+    def probe_datastore_note(self, ds_container_id, note_id, *, budget_seconds):
+        ...
+
 
 class DockerEngine:
     """Local-only Docker CLI wrapper enforcing containment, --pull=never, and no global prune."""
@@ -413,8 +416,10 @@ class DockerEngine:
         proc = self._run(["load", "-i", str(archive_path)], timeout=budget_seconds)
         image_ref = None
         for line in proc.stdout.splitlines():
-            if "Loaded image" in line and ":" in line:
-                image_ref = line.split(":", 1)[1].strip()
+            if line.startswith("Loaded image ID:"):
+                image_ref = line[len("Loaded image ID:"):].strip()
+            elif line.startswith("Loaded image:"):
+                image_ref = line[len("Loaded image:"):].strip()
         if not image_ref:
             raise LifecycleError("docker load did not report an image", code="image_load_failed")
         insp = self._run(["image", "inspect", image_ref], timeout=budget_seconds)
@@ -525,6 +530,21 @@ class DockerEngine:
         if img_proc.returncode == 0:
             idata = loads_strict(img_proc.stdout)[0]
             img_platform = f"{idata.get('Os', '')}/{idata.get('Architecture', '')}"
+        attached_nets = net_settings.get("Networks") or {}
+        if not attached_nets:
+            network_internal = False
+        else:
+            network_internal = True
+            for net_name, net_cfg in attached_nets.items():
+                net_ref = (net_cfg or {}).get("NetworkID") or net_name
+                nproc = self._run(["network", "inspect", net_ref], timeout=budget_seconds, allow_fail=True)
+                if nproc.returncode != 0:
+                    network_internal = False
+                    break
+                ndata = loads_strict(nproc.stdout)[0]
+                if not bool(ndata.get("Internal")):
+                    network_internal = False
+                    break
         return {
             "id": data.get("Id", ""),
             "name": str(data.get("Name") or "").lstrip("/"),
@@ -538,7 +558,7 @@ class DockerEngine:
             "labels": dict(config.get("Labels") or {}),
             "ports": ports,
             "mounts": [{"volume": m.get("Name", ""), "target": m.get("Destination", "")} for m in (data.get("Mounts") or [])],
-            "network_internal": True,
+            "network_internal": network_internal,
             "hardening": {
                 "user": config.get("User"),
                 "read_only": bool(host_cfg.get("ReadonlyRootfs")),
@@ -594,11 +614,37 @@ class DockerEngine:
     def probe_outbound(self, container_id, *, budget_seconds):
         script = (
             "import socket, sys; s=socket.socket(); s.settimeout(1.5); "
-            "r=s.connect_ex(('1.1.1.1', 443)); s.close(); sys.exit(0 if r != 0 else 42)"
+            "r=s.connect_ex(('1.1.1.1', 443)); s.close(); "
+            "print('QA_OUTBOUND_BLOCKED' if r != 0 else 'QA_OUTBOUND_REACHABLE'); "
+            "sys.exit(0 if r != 0 else 42)"
         )
         proc = self._run(["exec", container_id, "python3", "-c", script], timeout=budget_seconds, allow_fail=True)
-        blocked = proc.returncode == 0
-        return {"blocked": blocked, "detail": "outbound_blocked" if blocked else "outbound_reachable"}
+        lines = proc.stdout.splitlines()
+        if proc.returncode == 0 and "QA_OUTBOUND_BLOCKED" in lines:
+            return {"blocked": True, "detail": "outbound_blocked"}
+        if proc.returncode == 42 or "QA_OUTBOUND_REACHABLE" in lines:
+            return {"blocked": False, "detail": "outbound_reachable"}
+        return {"blocked": False, "detail": "outbound_probe_failed"}
+
+    def probe_datastore_note(self, ds_container_id, note_id, *, budget_seconds):
+        quoted = urllib.parse.quote(str(note_id), safe="")
+        script = (
+            "import json, sys, urllib.error, urllib.request; "
+            f"url='http://127.0.0.1:{DEFAULT_DATASTORE_PORT}/notes/{quoted}'; "
+            "try:\n"
+            " r=urllib.request.urlopen(url, timeout=5); raw=r.read(); code=r.status\n"
+            "except urllib.error.HTTPError as e:\n"
+            " raw=e.read(); code=e.code\n"
+            "print(json.dumps({'status': code, 'json': json.loads(raw.decode('utf-8')) if raw else None}))"
+        )
+        proc = self._run(["exec", ds_container_id, "python3", "-c", script], timeout=budget_seconds, allow_fail=True)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise LifecycleError(
+                f"datastore exec probe failed: {proc.stderr.strip()[:200] or 'exec_error'}",
+                code="datastore_probe_failed",
+            )
+        parsed = loads_strict(proc.stdout)
+        return {"status": int(parsed["status"]), "body": b"", "json": parsed.get("json")}
 
 
 def _load_fixture_module(name, fixture_dir=None):
@@ -815,6 +861,15 @@ class LocalSocketEngine:
 
     def probe_outbound(self, container_id, *, budget_seconds):
         return {"blocked": True, "detail": "local_socket_isolated"}
+
+    def probe_datastore_note(self, ds_container_id, note_id, *, budget_seconds):
+        with self._lock:
+            rec = self._containers.get(ds_container_id)
+            ds_url = rec.get("internal_url") if rec else None
+        if not ds_url:
+            raise LifecycleError("datastore internal_url unavailable", code="datastore_probe_unavailable")
+        quoted = urllib.parse.quote(str(note_id), safe="")
+        return self.probe_http(f"{ds_url}/notes/{quoted}", budget_seconds=budget_seconds)
 
 
 class FakeContainerEngine:
@@ -1189,6 +1244,14 @@ class FakeContainerEngine:
     def probe_outbound(self, container_id, *, budget_seconds):
         blocked = "outbound_traffic_leak" not in self.faults
         return {"blocked": blocked, "detail": "outbound_blocked" if blocked else "outbound_reachable"}
+
+    def probe_datastore_note(self, ds_container_id, note_id, *, budget_seconds):
+        rec = self._containers.get(ds_container_id)
+        ds_url = rec.get("internal_url") if rec else None
+        if not ds_url:
+            raise LifecycleError("datastore internal_url unavailable", code="datastore_probe_unavailable")
+        quoted = urllib.parse.quote(str(note_id), safe="")
+        return self.probe_http(f"{ds_url}/notes/{quoted}", budget_seconds=budget_seconds)
 
 
 def _extract_loopback_origin(inspect_data, app_port=DEFAULT_APP_PORT):
@@ -1619,105 +1682,122 @@ class ContainerLifecycleController:
         self._save_journal()
 
         # Stop and remove ONLY the app container; datastore & volume stay untouched.
-        self.engine.stop_container(
-            old_app["id"],
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="stop_old_app", clock=self._clock),
-        )
-        self.engine.remove_container(
-            old_app["id"],
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="remove_old_app", clock=self._clock),
-        )
-        self._journal["resources"]["app_history"].append(old_app)
+        old_removed = False
+        new_app = None
+        try:
+            self.engine.stop_container(
+                old_app["id"],
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="stop_old_app", clock=self._clock),
+            )
+            self.engine.remove_container(
+                old_app["id"],
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="remove_old_app", clock=self._clock),
+            )
+            old_removed = True
+            self._journal["resources"]["app_history"].append(old_app)
+            self._journal["resources"]["app"] = None
+            self._save_journal()
 
-        app_labels = self._labels(run_id, owner_nonce, "app")
-        app_name = f"qa-app-{owner_nonce[:8]}-g{next_gen}"
-        app_env = {
-            "NOTES_MODE": mode,
-            "NOTES_DATASTORE_URL": ds.get("internal_url", f"http://{ds['name']}:{DEFAULT_DATASTORE_PORT}"),
-            "NOTES_DATASTORE_ID": ds["id"],
-        }
-        new_app = self._create_with_discovery(
-            "container",
-            app_name,
-            app_labels,
-            lambda: self.engine.create_container(
+            app_labels = self._labels(run_id, owner_nonce, "app")
+            app_name = f"qa-app-{owner_nonce[:8]}-g{next_gen}"
+            app_env = {
+                "NOTES_MODE": mode,
+                "NOTES_DATASTORE_URL": ds.get("internal_url", f"http://{ds['name']}:{DEFAULT_DATASTORE_PORT}"),
+                "NOTES_DATASTORE_ID": ds["id"],
+            }
+            new_app = self._create_with_discovery(
+                "container",
                 app_name,
-                "app",
-                image_ref,
-                network=net["id"],
-                env=app_env,
-                labels=app_labels,
-                mounts=[],
-                publish_loopback_port=DEFAULT_APP_PORT,
-                hardening=self._hardening,
-                budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="create_new_app", clock=self._clock),
-            ),
-            run_id=run_id,
-            owner_nonce=owner_nonce,
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="discover_new_app", clock=self._clock),
-        )
-        self._journal["resources"]["app"] = new_app
-        self._save_journal()
+                app_labels,
+                lambda: self.engine.create_container(
+                    app_name,
+                    "app",
+                    image_ref,
+                    network=net["id"],
+                    env=app_env,
+                    labels=app_labels,
+                    mounts=[],
+                    publish_loopback_port=DEFAULT_APP_PORT,
+                    hardening=self._hardening,
+                    budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="create_new_app", clock=self._clock),
+                ),
+                run_id=run_id,
+                owner_nonce=owner_nonce,
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="discover_new_app", clock=self._clock),
+            )
+            self._journal["resources"]["app"] = new_app
+            self._save_journal()
 
-        self.engine.start_container(
-            new_app["id"],
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="start_new_app", clock=self._clock),
-        )
-        app_inspect = self.engine.inspect_container(
-            new_app["id"],
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="inspect_new_app", clock=self._clock),
-        )
-        ds_inspect = self.engine.inspect_container(
-            ds["id"],
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="inspect_datastore_after_replace", clock=self._clock),
-        )
-        origin, outbound = self._verify_app_containment(
-            app_inspect,
-            expected_image_digest=before_snapshot["image_digest"],
-            expected_platform=before_snapshot["platform"],
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="probe_outbound_after_replace", clock=self._clock),
-        )
-        app_health = self._wait_ready(
-            f"{origin}/health",
-            deadline_monotonic=deadline_monotonic,
-            phase_budget=self.budgets["readiness_seconds"],
-        )
+            self.engine.start_container(
+                new_app["id"],
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["replacement_seconds"], phase="start_new_app", clock=self._clock),
+            )
+            app_inspect = self.engine.inspect_container(
+                new_app["id"],
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="inspect_new_app", clock=self._clock),
+            )
+            ds_inspect = self.engine.inspect_container(
+                ds["id"],
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="inspect_datastore_after_replace", clock=self._clock),
+            )
+            origin, outbound = self._verify_app_containment(
+                app_inspect,
+                expected_image_digest=before_snapshot["image_digest"],
+                expected_platform=before_snapshot["platform"],
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["readiness_seconds"], phase="probe_outbound_after_replace", clock=self._clock),
+            )
+            app_health = self._wait_ready(
+                f"{origin}/health",
+                deadline_monotonic=deadline_monotonic,
+                phase_budget=self.budgets["readiness_seconds"],
+            )
 
-        ds_start_identity = ds_inspect.get("datastore_start_identity") or ds.get("start_identity") or ds_inspect.get("started_at", "")
-        volume_id = ds_inspect.get("volume_id") or vol["id"]
+            ds_start_identity = ds_inspect.get("datastore_start_identity") or ds.get("start_identity") or ds_inspect.get("started_at", "")
+            volume_id = ds_inspect.get("volume_id") or vol["id"]
 
-        readiness_proof = normalized_sha(
-            {
-                "app_id": app_inspect["id"],
-                "datastore_id": ds_inspect["id"],
+            readiness_proof = normalized_sha(
+                {
+                    "app_id": app_inspect["id"],
+                    "datastore_id": ds_inspect["id"],
+                    "datastore_start_identity": ds_start_identity,
+                    "volume_id": volume_id,
+                    "origin": origin,
+                    "outbound": outbound,
+                    "app_health": app_health,
+                    "generation": next_gen,
+                }
+            )
+            after_handle = {
+                "schema": HANDLE_SCHEMA,
+                "run_id": before_snapshot["run_id"],
+                "operation_id": before_snapshot["operation_id"],
+                "subject_digest": before_snapshot["subject_digest"],
+                "generation": next_gen,
+                "origin": origin,
+                "app_instance_id": app_inspect["id"],
+                "datastore_instance_id": ds_inspect["id"],
                 "datastore_start_identity": ds_start_identity,
                 "volume_id": volume_id,
-                "origin": origin,
-                "outbound": outbound,
-                "app_health": app_health,
-                "generation": next_gen,
+                "image_digest": before_snapshot["image_digest"],
+                "platform": before_snapshot["platform"],
+                "scope": before_snapshot["scope"],
+                "readiness_proof_sha256": readiness_proof,
+                "created_at": now_iso(),
+                "deadline_monotonic": float(deadline_monotonic),
+                "status": "active",
             }
-        )
-        after_handle = {
-            "schema": HANDLE_SCHEMA,
-            "run_id": before_snapshot["run_id"],
-            "operation_id": before_snapshot["operation_id"],
-            "subject_digest": before_snapshot["subject_digest"],
-            "generation": next_gen,
-            "origin": origin,
-            "app_instance_id": app_inspect["id"],
-            "datastore_instance_id": ds_inspect["id"],
-            "datastore_start_identity": ds_start_identity,
-            "volume_id": volume_id,
-            "image_digest": before_snapshot["image_digest"],
-            "platform": before_snapshot["platform"],
-            "scope": before_snapshot["scope"],
-            "readiness_proof_sha256": readiness_proof,
-            "created_at": now_iso(),
-            "deadline_monotonic": float(deadline_monotonic),
-            "status": "active",
-        }
-        verify_replacement_transition(before_snapshot, after_handle)
+            verify_replacement_transition(before_snapshot, after_handle)
+        except Exception as exc:
+            if old_removed and new_app is None:
+                self._journal["resources"]["app"] = None
+            self._journal["state"] = "replace_failed_reconcile_required"
+            intent = self._journal.get("pending_intent") or {"kind": "replace_app"}
+            intent["status"] = "failed_reconcile_required"
+            intent["error"] = str(exc)
+            intent["old_removed"] = old_removed
+            self._journal["pending_intent"] = intent
+            self._save_journal()
+            raise
         self._journal["handles"].append(deepcopy(after_handle))
         self._journal["state"] = "active"
         self._clear_intent()
@@ -1753,18 +1833,24 @@ class ContainerLifecycleController:
         r1j = read1.get("json") or {}
         initial_matches = read1["status"] == 200 and r1j.get("found") is True and r1j.get("text") == note_text
 
-        # 4. Dispose volatile client/adapter and reconnect independently
+        # 4. Dispose volatile client/adapter and reconnect independently to the datastore
+        # Never fall back to the app origin, which could read volatile app memory.
         ds = (self._journal or {}).get("resources", {}).get("datastore") or {}
+        ds_id = ds.get("id")
         ds_url = ds.get("internal_url")
-        if ds_url and ds_url.startswith("http://127.0.0.1:"):
+        probe_budget = _remaining(deadline, self.budgets["assertions_seconds"], phase="c_store_reconnect", clock=self._clock)
+        probe_fn = getattr(self.engine, "probe_datastore_note", None)
+        if callable(probe_fn) and ds_id:
+            read2 = probe_fn(ds_id, note_id, budget_seconds=probe_budget)
+        elif ds_url and ds_url.startswith("http://127.0.0.1:"):
             read2 = self.engine.probe_http(
                 f"{ds_url}/notes/{note_id}",
-                budget_seconds=_remaining(deadline, self.budgets["assertions_seconds"], phase="c_store_reconnect", clock=self._clock),
+                budget_seconds=probe_budget,
             )
         else:
-            read2 = self.engine.probe_http(
-                f"{origin}/api/notes/{note_id}?fresh=1",
-                budget_seconds=_remaining(deadline, self.budgets["assertions_seconds"], phase="c_store_reconnect", clock=self._clock),
+            raise LifecycleError(
+                "direct datastore reconnect probe unavailable (refusing volatile app fallback)",
+                code="datastore_probe_unavailable",
             )
         r2j = read2.get("json") or {}
         found_after = read2["status"] == 200 and r2j.get("found") is True
@@ -1803,8 +1889,8 @@ class ContainerLifecycleController:
             steps.append(("network", res["network"]["id"]))
 
         for kind, rid in steps:
-            budget = _remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase=f"teardown_{kind}", clock=self._clock)
             try:
+                budget = _remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase=f"teardown_{kind}", clock=self._clock)
                 if kind == "container":
                     self.engine.stop_container(rid, budget_seconds=budget)
                     self.engine.remove_container(rid, budget_seconds=budget)
@@ -1819,7 +1905,7 @@ class ContainerLifecycleController:
                 raise
             except Exception as exc:
                 obligation = {
-                    "kind": f"container_{kind}",
+                    "kind": kind,
                     "count": 1,
                     "status": "unresolved",
                     "recovery_ref": f"journal:{self._journal_path}#{kind}:{rid}",
@@ -1828,11 +1914,55 @@ class ContainerLifecycleController:
                 unresolved.append(obligation)
                 self._journal["unresolved_effects"].append({"kind": kind, "id": rid, "error": str(exc)})
 
-        remaining_owned = self._discover_exact_owned(
-            run_id,
-            owner_nonce,
-            budget_seconds=_remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase="teardown_verify", clock=self._clock),
-        )
+        try:
+            verify_budget = _remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase="teardown_verify", clock=self._clock)
+            remaining_owned = self._discover_exact_owned(
+                run_id,
+                owner_nonce,
+                budget_seconds=verify_budget,
+            )
+        except InterruptionError:
+            self._journal["unresolved_effects"].append({"kind": "discovery", "id": run_id, "reason": "interrupted"})
+            self._save_journal()
+            raise
+        except Exception as exc:
+            remaining_owned = {"containers": [], "volumes": [], "networks": []}
+            obligation = {
+                "kind": "discovery",
+                "count": 1,
+                "status": "unresolved",
+                "recovery_ref": f"journal:{self._journal_path}#reconcile",
+            }
+            validate_v2("unresolved-obligation", obligation)
+            unresolved.append(obligation)
+            self._journal["unresolved_effects"].append({"kind": "discovery", "id": run_id, "error": str(exc)})
+
+        # Recover any leftover exact-owned resources not yet tracked in recorded steps.
+        if (
+            self._journal.get("state") == "replace_failed_reconcile_required"
+            and (remaining_owned["containers"] or remaining_owned["volumes"] or remaining_owned["networks"])
+        ):
+            for kind, bucket in (("container", "containers"), ("volume", "volumes"), ("network", "networks")):
+                for item in remaining_owned[bucket]:
+                    rid = item["id"]
+                    try:
+                        budget = _remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase=f"teardown_recover_{kind}", clock=self._clock)
+                        if kind == "container":
+                            self.engine.stop_container(rid, budget_seconds=budget)
+                            self.engine.remove_container(rid, budget_seconds=budget)
+                        elif kind == "volume":
+                            self.engine.remove_volume(rid, budget_seconds=budget)
+                        elif kind == "network":
+                            self.engine.remove_network(rid, budget_seconds=budget)
+                        removed.append({"kind": kind, "id": rid})
+                    except Exception as exc:
+                        self._journal["unresolved_effects"].append({"kind": kind, "id": rid, "error": str(exc)})
+            try:
+                verify_budget = _remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase="teardown_recover_verify", clock=self._clock)
+                remaining_owned = self._discover_exact_owned(run_id, owner_nonce, budget_seconds=verify_budget)
+            except Exception as exc:
+                self._journal["unresolved_effects"].append({"kind": "discovery", "id": run_id, "error": str(exc)})
+
         leftover_count = (
             len(remaining_owned["containers"])
             + len(remaining_owned["volumes"])
@@ -1867,34 +1997,70 @@ class ContainerLifecycleController:
             raise LifecycleError("invalid container journal schema", code="invalid_journal")
         run_id = data["run_id"]
         owner_nonce = data["owner_nonce"]
-        owned = self._discover_exact_owned(run_id, owner_nonce, budget_seconds=self.budgets["teardown_seconds"])
-
+        deadline_monotonic = float(self._clock()) + float(self.budgets["teardown_seconds"])
         removed = []
         unresolved = []
+        owned = {"containers": [], "volumes": [], "networks": []}
+        try:
+            owned = self._discover_exact_owned(
+                run_id,
+                owner_nonce,
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase="reconcile_discover", clock=self._clock),
+            )
+        except Exception as exc:
+            obligation = {
+                "kind": "discovery",
+                "count": 1,
+                "status": "unresolved",
+                "recovery_ref": f"journal:{journal_path}#reconcile",
+            }
+            validate_v2("unresolved-obligation", obligation)
+            unresolved.append(obligation)
+            data.setdefault("unresolved_effects", []).append({"kind": "discovery", "id": run_id, "error": str(exc)})
+
         # Reverse order: containers -> volumes -> networks
         for kind, bucket in (("container", "containers"), ("volume", "volumes"), ("network", "networks")):
             for item in owned[bucket]:
                 rid = item["id"]
                 try:
+                    budget = _remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase=f"reconcile_{kind}", clock=self._clock)
                     if kind == "container":
-                        self.engine.stop_container(rid, budget_seconds=self.budgets["teardown_seconds"])
-                        self.engine.remove_container(rid, budget_seconds=self.budgets["teardown_seconds"])
+                        self.engine.stop_container(rid, budget_seconds=budget)
+                        self.engine.remove_container(rid, budget_seconds=budget)
                     elif kind == "volume":
-                        self.engine.remove_volume(rid, budget_seconds=self.budgets["teardown_seconds"])
+                        self.engine.remove_volume(rid, budget_seconds=budget)
                     elif kind == "network":
-                        self.engine.remove_network(rid, budget_seconds=self.budgets["teardown_seconds"])
+                        self.engine.remove_network(rid, budget_seconds=budget)
                     removed.append({"kind": kind, "id": rid})
                 except Exception as exc:
                     obligation = {
-                        "kind": f"container_{kind}",
+                        "kind": kind,
                         "count": 1,
                         "status": "unresolved",
                         "recovery_ref": f"journal:{journal_path}#{kind}:{rid}",
                     }
                     validate_v2("unresolved-obligation", obligation)
                     unresolved.append(obligation)
+                    data.setdefault("unresolved_effects", []).append({"kind": kind, "id": rid, "error": str(exc)})
 
-        remaining = self._discover_exact_owned(run_id, owner_nonce, budget_seconds=self.budgets["teardown_seconds"])
+        remaining = {"containers": [], "volumes": [], "networks": []}
+        try:
+            remaining = self._discover_exact_owned(
+                run_id,
+                owner_nonce,
+                budget_seconds=_remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase="reconcile_verify", clock=self._clock),
+            )
+        except Exception as exc:
+            obligation = {
+                "kind": "discovery",
+                "count": 1,
+                "status": "unresolved",
+                "recovery_ref": f"journal:{journal_path}#reconcile",
+            }
+            validate_v2("unresolved-obligation", obligation)
+            unresolved.append(obligation)
+            data.setdefault("unresolved_effects", []).append({"kind": "discovery", "id": run_id, "error": str(exc)})
+
         leftover_count = (
             len(remaining["containers"]) + len(remaining["volumes"]) + len(remaining["networks"])
         )
@@ -1949,7 +2115,12 @@ def run_container_service_plan(plan, bundle_dir, captures_dir=None, *, engine=No
     artifact = subject.get("artifact") if isinstance(subject.get("artifact"), dict) else {}
     mode = runtime_profile.get("mode") or subject.get("label") or "B"
     platform = artifact.get("platform") or FIRST_QUALIFICATION_PLATFORM
-    image_digest = artifact.get("expected_sha256") or sha256_bytes(f"fixture:{mode}".encode("utf-8"))
+    image_digest = artifact.get("expected_sha256")
+    if not image_digest:
+        raise LifecycleError(
+            "container-service/1 requires artifact.expected_sha256 (digest-pinned image)",
+            code="missing_image_digest",
+        )
     budgets = {**DEFAULT_BUDGETS, **(runtime_profile.get("budgets") or {})}
 
     if engine is None:

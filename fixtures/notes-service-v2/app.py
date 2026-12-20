@@ -297,7 +297,10 @@ def _make_handler(state):
                     return self._send_json(503, {"error": str(exc)})
                 return self._send_json(201, saved)
             if parsed.path == "/save":
-                form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+                try:
+                    form = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+                except UnicodeDecodeError:
+                    return self._send_json(400, {"error": "invalid UTF-8 form body"})
                 payload = {
                     "id": form.get("id", [None])[0] or None,
                     "title": form.get("title", [""])[0],
