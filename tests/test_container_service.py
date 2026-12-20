@@ -686,8 +686,6 @@ class TestRealDockerEngineOptIn(unittest.TestCase):
                             self.assertEqual(td["cleanup_status"], "clean", td)
 
                 # Reconcile cleans exact-owned resources while preserving an unrelated sentinel container.
-                last_j = loads_strict(read_regular(str(tmp_path / "real-j-B_landed.json")))
-                app_img_ref = last_j["handles"][0]["image_digest"]
                 rec_jpath = str(tmp_path / "real-j-reconcile.json")
                 rec_ctrl = ContainerLifecycleController(engine, journal_path=rec_jpath)
                 rec_ctrl.start_service(
@@ -714,7 +712,7 @@ class TestRealDockerEngineOptIn(unittest.TestCase):
                 self.assertEqual(rec["cleanup_status"], "clean", rec)
                 insp_s = subprocess.run(["docker", "inspect", sentinel_name], capture_output=True, text=True, check=False)
                 self.assertEqual(insp_s.returncode, 0, "unrelated sentinel container must remain untouched")
-                print(f"REAL_DOCKER_MATRIX_OK: platform={platform} image_digest={app_img_ref}")
+                print(f"REAL_DOCKER_MATRIX_OK: platform={platform} runtime_image_id={img_id}")
             finally:
                 subprocess.run(["docker", "rm", "-f", sentinel_name], capture_output=True, check=False)
                 subprocess.run(["docker", "rmi", "-f", app_tag, ds_tag], capture_output=True, check=False)

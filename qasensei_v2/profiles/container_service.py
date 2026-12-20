@@ -414,6 +414,12 @@ class DockerEngine:
 
     def load_image(self, archive_path, expected_sha256, *, platform, budget_seconds):
         archive_sha, _size = fp(archive_path)
+        if expected_sha256 and archive_sha != expected_sha256:
+            raise LifecycleError(
+                "container archive sha256 mismatch",
+                code="archive_digest_mismatch",
+                details={"expected": expected_sha256, "observed": archive_sha},
+            )
         proc = self._run(["load", "-i", str(archive_path)], timeout=budget_seconds)
         image_ref = None
         for line in proc.stdout.splitlines():
@@ -427,12 +433,6 @@ class DockerEngine:
         data = loads_strict(insp.stdout)[0]
         runtime_id = str(data.get("Id") or "")
         cfg_hex = _extract_digest_hex(runtime_id)
-        if expected_sha256 and expected_sha256 not in (archive_sha, cfg_hex):
-            raise LifecycleError(
-                "container archive sha256 mismatch",
-                code="archive_digest_mismatch",
-                details={"expected": expected_sha256, "archive_sha256": archive_sha, "config_digest": cfg_hex},
-            )
         repo_digests = data.get("RepoDigests") or []
         index_digest = repo_digests[0].split("@", 1)[1] if repo_digests and "@" in repo_digests[0] else None
         img_plat = f"{data.get('Os', '')}/{data.get('Architecture', '')}"
