@@ -205,7 +205,8 @@ class OriginGuard:
     @staticmethod
     def _compile_route(route):
         _validate_relative_route(route)
-        return re.compile(rf"^{re.escape(route).replace(r'\{id\}', r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')}$")
+        escaped = re.escape(route).replace(r"\{id\}", r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+        return re.compile(f"^{escaped}$")
 
     def _deny(self, reason):
         self._violations[reason] = self._violations.get(reason, 0) + 1
@@ -840,7 +841,7 @@ def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, cap
         steps_log.append({"step": "reload", "ok": True})
         if not include_replace:
             observed = {"found": True, "same_id": True, "text": reload_res.get("text")}
-            if expected and set(observed) == set(expected) and canon_no_lf(observed) != canon_no_lf(expected):
+            if expected and canon_no_lf(observed) != canon_no_lf(expected):
                 status, reported_status, exit_code, reason = "failed", "passed", 0, "expected_mismatch"
             else:
                 status, reported_status, exit_code, reason = "passed", "passed", 0, None

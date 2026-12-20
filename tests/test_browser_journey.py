@@ -527,6 +527,8 @@ class BrowserJourneyProfileTests(unittest.TestCase):
         try:
             sentinel_url = f"http://127.0.0.1:{sentinel.server_port}/leak?token=abc"
             guard = OriginGuard("http://127.0.0.1:18081")
+            allowed_ok, allowed_reason = guard.check_request("http://127.0.0.1:18081/notes/note-1", "GET", "document")
+            self.assertTrue(allowed_ok, allowed_reason)
             for url, rtype, method in (
                 (sentinel_url, "document", "GET"),
                 ("https://127.0.0.1:18081/notes", "document", "GET"),
