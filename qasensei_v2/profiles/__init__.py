@@ -151,23 +151,15 @@ def _register_builtin_profiles():
         },
         runner=run_fixture_plan,
     )
+    from .installed_package import (
+        PROFILE_DESCRIPTOR as installed_pkg_descriptor,
+        run_installed_package_plan,
+    )
+
     register_profile(
         "installed-package/1",
-        {
-            "id": "installed-package/1",
-            "version": "1.0.0",
-            "installed": False,
-            "qualified": False,
-            "available": False,
-            "supported_operations": ["plan", "run", "replay", "export", "verify"],
-            "missing_prerequisites": ["profile_not_installed"],
-            "effects": ["isolated_venv", "subprocess", "bundle_write"],
-            "limits": {
-                "timeout_seconds_per_check": 60,
-                "max_checks": MAX_CHECKS,
-            },
-            "platforms": ["darwin", "linux"],
-        },
+        installed_pkg_descriptor,
+        runner=run_installed_package_plan,
     )
 
     container_missing = ["profile_not_installed"]

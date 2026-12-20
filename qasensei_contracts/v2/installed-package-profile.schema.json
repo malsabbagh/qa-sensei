@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:installed-package-profile",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "wheel_path": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "lock_path": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "dist_name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "module_name": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+    },
+    "entry_point": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "expected_wheel_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "expected_wheel_size": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 67108864
+    },
+    "extra_wheels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^/"
+      },
+      "maxItems": 16
+    },
+    "install_timeout_seconds": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 60.0
+    },
+    "boot_timeout_seconds": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 10.0
+    },
+    "op_timeout_seconds": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 15.0
+    },
+    "teardown_timeout_seconds": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 15.0
+    },
+    "wall_timeout_seconds": {
+      "type": "number",
+      "minimum": 1.0,
+      "maximum": 120.0
+    },
+    "private_root_parent": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "journal_path": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "allow_shell": {
+      "const": false
+    }
+  },
+  "required": [
+    "wheel_path",
+    "lock_path",
+    "dist_name",
+    "version",
+    "module_name",
+    "entry_point"
+  ],
+  "additionalProperties": false
+}
