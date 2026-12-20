@@ -617,6 +617,15 @@ class TestReviewRegressionGuards(unittest.TestCase):
             proxy.close()
             t.join(timeout=2.0)
 
+    def test_http_call_handles_remote_disconnected_as_503(self):
+        import http.client
+        from qasensei_v2.profiles.container_service import _http_call
+
+        with mock.patch("qasensei_v2.profiles.container_service._NO_PROXY_OPENER.open", side_effect=http.client.RemoteDisconnected("booting")):
+            resp = _http_call("http://127.0.0.1:18080/health", timeout=1.0)
+        self.assertEqual(resp["status"], 503)
+        self.assertIs(resp["json"]["ok"], False)
+
 
 @unittest.skipUnless(
     os.environ.get("QA_SENSEI_REAL_DOCKER") == "1",
