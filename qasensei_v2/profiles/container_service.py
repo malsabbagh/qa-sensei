@@ -636,13 +636,16 @@ class DockerEngine:
     def probe_datastore_note(self, ds_container_id, note_id, *, budget_seconds):
         quoted = urllib.parse.quote(str(note_id), safe="")
         script = (
-            "import json, sys, urllib.error, urllib.request; "
-            f"url='http://127.0.0.1:{DEFAULT_DATASTORE_PORT}/notes/{quoted}'; "
+            "import json, urllib.error, urllib.request\n"
+            f"url='http://127.0.0.1:{DEFAULT_DATASTORE_PORT}/notes/{quoted}'\n"
             "try:\n"
-            " r=urllib.request.urlopen(url, timeout=5); raw=r.read(); code=r.status\n"
+            "    r=urllib.request.urlopen(url, timeout=5)\n"
+            "    raw=r.read()\n"
+            "    code=r.status\n"
             "except urllib.error.HTTPError as e:\n"
-            " raw=e.read(); code=e.code\n"
-            "print(json.dumps({'status': code, 'json': json.loads(raw.decode('utf-8')) if raw else None}))"
+            "    raw=e.read()\n"
+            "    code=e.code\n"
+            "print(json.dumps({'status': code, 'json': json.loads(raw.decode('utf-8')) if raw else None}))\n"
         )
         proc = self._run(["exec", ds_container_id, "python3", "-c", script], timeout=budget_seconds, allow_fail=True)
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -655,18 +658,20 @@ class DockerEngine:
 
     def probe_datastore_health(self, ds_container_id, *, budget_seconds):
         script = (
-            "import json, urllib.error, urllib.request; "
-            f"url='http://127.0.0.1:{DEFAULT_DATASTORE_PORT}/health'; "
+            "import json, urllib.request\n"
+            f"url='http://127.0.0.1:{DEFAULT_DATASTORE_PORT}/health'\n"
             "try:\n"
-            " r=urllib.request.urlopen(url, timeout=3); raw=r.read(); code=r.status\n"
+            "    r=urllib.request.urlopen(url, timeout=3)\n"
+            "    raw=r.read()\n"
+            "    code=r.status\n"
             "except Exception as e:\n"
-            " print(json.dumps({'status': 503, 'json': {'ok': False, 'error': str(e)}}))\n"
+            "    print(json.dumps({'status': 503, 'json': {'ok': False, 'error': str(e)}}))\n"
             "else:\n"
-            " print(json.dumps({'status': code, 'json': json.loads(raw.decode('utf-8')) if raw else None}))"
+            "    print(json.dumps({'status': code, 'json': json.loads(raw.decode('utf-8')) if raw else None}))\n"
         )
         proc = self._run(["exec", ds_container_id, "python3", "-c", script], timeout=budget_seconds, allow_fail=True)
         if proc.returncode != 0 or not proc.stdout.strip():
-            return {"status": 503, "body": b"", "json": {"ok": False}}
+            return {"status": 503, "body": b"", "json": {"ok": False, "stderr": proc.stderr.strip()[:200]}}
         parsed = loads_strict(proc.stdout)
         return {"status": int(parsed["status"]), "body": b"", "json": parsed.get("json")}
 
@@ -1607,11 +1612,17 @@ class ContainerLifecycleController:
             )
         elif callable(getattr(self.engine, "probe_datastore_health", None)):
             phase_end = min(float(deadline_monotonic), float(self._clock()) + float(self.budgets["readiness_seconds"]))
+            last_resp = None
             while True:
                 rem = phase_end - float(self._clock())
                 if rem <= 0:
-                    raise LifecycleError("datastore readiness timed out", code="readiness_timeout")
+                    raise LifecycleError(
+                        "datastore readiness timed out",
+                        code="readiness_timeout",
+                        details={"last": last_resp},
+                    )
                 resp = self.engine.probe_datastore_health(ds["id"], budget_seconds=min(rem, 5.0))
+                last_resp = resp
                 if resp["status"] == 200 and isinstance(resp.get("json"), dict) and resp["json"].get("ok"):
                     ds_health = resp["json"]
                     break

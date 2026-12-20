@@ -562,6 +562,29 @@ class TestReviewRegressionGuards(unittest.TestCase):
         td = ctrl.teardown(handle, deadline_monotonic=time.monotonic() + 30.0)
         self.assertEqual(td["cleanup_status"], "clean")
 
+    def test_docker_engine_exec_probe_scripts_compile(self):
+        eng = DockerEngine(docker_bin="docker")
+        seen_scripts = []
+
+        def _fake_exec(args, timeout, allow_fail=False):
+            self.assertEqual(args[0], "exec")
+            self.assertEqual(args[2:4], ["python3", "-c"])
+            compile(args[4], "<docker-exec>", "exec")
+            seen_scripts.append(args[4])
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                stdout=json.dumps({"status": 200, "json": {"ok": True, "found": True}}),
+                stderr="",
+            )
+
+        with mock.patch.object(eng, "_run", side_effect=_fake_exec):
+            h = eng.probe_datastore_health("ds1", budget_seconds=5)
+            n = eng.probe_datastore_note("ds1", "note-1", budget_seconds=5)
+        self.assertEqual(h["status"], 200)
+        self.assertEqual(n["status"], 200)
+        self.assertEqual(len(seen_scripts), 2)
+
 
 @unittest.skipUnless(
     os.environ.get("QA_SENSEI_REAL_DOCKER") == "1",
