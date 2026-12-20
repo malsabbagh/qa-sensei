@@ -360,6 +360,12 @@ class DockerEngine:
             )
 
     def _run(self, args, *, timeout=30.0, allow_fail=False, allow_ambiguous=False):
+        """Run a local Docker CLI command.
+
+        Callers of create-like operations (create_network, create_volume,
+        create_container) MUST pass allow_ambiguous=True so timeouts preserve
+        durable-journal discovery recovery via AmbiguousCreateError.
+        """
         self._assert_local_daemon()
         cmd = [self.docker_bin, *args]
         try:

@@ -458,13 +458,67 @@ class Epic18MatrixTests(unittest.TestCase):
         self.assertEqual(payload["schema"], "sensei.qa.reconcile/2.0")
         self.assertEqual(payload["cleanup_status"], "clean")
 
+        # Cover installed-package/1 branch: clean (exit 0), unresolved (exit 2), unreadable (exit 2).
+        for rec_status, expected_code in (("clean", 0), ("unresolved", 2)):
+            pkg_out = self.root / f"cli_pkg_{rec_status}.json"
+            with mock.patch(
+                "qasensei_v2.profiles.installed_package.reconcile_installed_package",
+                return_value={"cleanup_status": rec_status, "removed": []},
+            ):
+                with pkg_out.open("w+") as fh:
+                    with redirect_stdout(fh):
+                        pkg_code = dispatch_v2(
+                            ["reconcile", "--format", "2", "--profile", "installed-package/1", "--journal", jpath]
+                        )
+            self.assertEqual(pkg_code, expected_code)
+            pkg_payload = json.loads(pkg_out.read_text(encoding="utf-8"))
+            self.assertEqual(pkg_payload["schema"], "sensei.qa.reconcile/2.0")
+            self.assertEqual(pkg_payload["cleanup_status"], rec_status)
+
+        err_out = self.root / "cli_pkg_err.json"
+        with mock.patch(
+            "qasensei_v2.profiles.installed_package.reconcile_installed_package",
+            side_effect=OSError("missing journal"),
+        ):
+            with err_out.open("w+") as fh:
+                with redirect_stdout(fh):
+                    err_code = dispatch_v2(
+                        ["reconcile", "--format", "2", "--profile", "installed-package/1", "--journal", jpath]
+                    )
+        self.assertEqual(err_code, 2)
+        err_payload = json.loads(err_out.read_text(encoding="utf-8"))
+        self.assertEqual(err_payload["code"], "journal_unreadable")
+
     def test_docker_engine_timeout_ambiguity_restricted_to_create(self):
         eng = DockerEngine(docker_bin="docker")
+        hardening = {
+            "user": "65532:65532",
+            "cap_drop": "ALL",
+            "cpus": "1",
+            "memory": "256m",
+            "pids_limit": "64",
+            "no_new_privileges": True,
+            "read_only": True,
+            "tmpfs": "/tmp:rw,noexec,nosuid,size=16m",
+        }
         with mock.patch("qasensei_v2.profiles.container_service.subprocess.run", side_effect=subprocess.TimeoutExpired(["docker"], 1)):
             with self.assertRaises(AmbiguousCreateError):
                 eng.create_network("n1", {"a": "b"}, budget_seconds=1)
             with self.assertRaises(AmbiguousCreateError):
                 eng.create_volume("v1", {"a": "b"}, budget_seconds=1)
+            with self.assertRaises(AmbiguousCreateError):
+                eng.create_container(
+                    "c1",
+                    "app",
+                    "sha256:" + ("a" * 64),
+                    network="n1",
+                    env={},
+                    labels={"a": "b"},
+                    mounts=[],
+                    publish_loopback_port=8080,
+                    hardening=hardening,
+                    budget_seconds=1,
+                )
             with self.assertRaises(LifecycleError) as ctx:
                 eng.inspect_container("cid", budget_seconds=1)
             self.assertNotIsInstance(ctx.exception, AmbiguousCreateError)

@@ -478,15 +478,18 @@ def _cmd_reconcile(rest):
     parser.add_argument("--journal", required=True)
     args = parser.parse_args(rest)
 
-    if args.profile == "installed-package/1":
-        from .profiles.installed_package import reconcile_installed_package
+    try:
+        if args.profile == "installed-package/1":
+            from .profiles.installed_package import reconcile_installed_package
 
-        result = reconcile_installed_package(args.journal)
-    else:
-        from .profiles.container_service import ContainerLifecycleController, DockerEngine
+            result = reconcile_installed_package(args.journal)
+        else:
+            from .profiles.container_service import ContainerLifecycleController, DockerEngine
 
-        ctrl = ContainerLifecycleController(DockerEngine())
-        result = ctrl.reconcile(args.journal)
+            ctrl = ContainerLifecycleController(DockerEngine())
+            result = ctrl.reconcile(args.journal)
+    except OSError as exc:
+        raise QAError(f"journal unreadable: {exc}", code="journal_unreadable") from exc
 
     cleanup_status = result.get("cleanup_status", "unresolved")
     payload = {
