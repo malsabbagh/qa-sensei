@@ -585,6 +585,38 @@ class TestReviewRegressionGuards(unittest.TestCase):
         self.assertEqual(n["status"], 200)
         self.assertEqual(len(seen_scripts), 2)
 
+    def test_loopback_tcp_proxy_forwards_and_closes(self):
+        import socket
+        from qasensei_v2.profiles.container_service import _LoopbackTcpProxy
+
+        upstream = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen(1)
+        up_port = upstream.getsockname()[1]
+
+        def _echo_once():
+            conn, _ = upstream.accept()
+            try:
+                data = conn.recv(1024)
+                conn.sendall(b"ECHO:" + data)
+            finally:
+                conn.close()
+                upstream.close()
+
+        import threading
+        t = threading.Thread(target=_echo_once, daemon=True)
+        t.start()
+        proxy = _LoopbackTcpProxy("127.0.0.1", up_port)
+        try:
+            with socket.create_connection(("127.0.0.1", proxy.local_port), timeout=5.0) as client:
+                client.sendall(b"ping")
+                client.shutdown(socket.SHUT_WR)
+                resp = client.recv(1024)
+            self.assertEqual(resp, b"ECHO:ping")
+        finally:
+            proxy.close()
+            t.join(timeout=2.0)
+
 
 @unittest.skipUnless(
     os.environ.get("QA_SENSEI_REAL_DOCKER") == "1",

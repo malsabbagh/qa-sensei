@@ -736,14 +736,17 @@ class BrowserJourneyProfileTests(unittest.TestCase):
         "Opt-in real Playwright test (set QA_SENSEI_REAL_BROWSER=1)",
     )
     def test_opt_in_real_playwright_driver_smoke(self):
-        import playwright
+        import importlib.metadata
         from qasensei_v2.profiles.container_service import (
             ContainerLifecycleController,
             LocalSocketEngine,
         )
 
         fixture_dir = Path(__file__).resolve().parent.parent / "fixtures" / "notes-service-v2"
-        pw_ver = getattr(playwright, "__version__", "unknown")
+        try:
+            pw_ver = importlib.metadata.version("playwright")
+        except importlib.metadata.PackageNotFoundError:
+            pw_ver = "unknown"
         with tempfile.TemporaryDirectory(prefix="qa-real-browser-") as tmp:
             root = Path(tmp)
             sentinel, hits = _start_sentinel()
