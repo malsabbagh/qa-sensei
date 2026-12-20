@@ -31,10 +31,11 @@ from ..contracts import schema_digests_v2, validate_v2
 from .fixture_runner import run_fixture_plan
 
 _DESCRIPTORS = {}
+_DESCRIPTOR_FNS = {}
 _RUNNERS = {}
 
 
-def register_profile(profile_id, descriptor, runner=None):
+def register_profile(profile_id, descriptor, runner=None, *, descriptor_fn=None):
     """Register or replace a profile descriptor and optional runner callable."""
     if not isinstance(profile_id, str) or not profile_id:
         raise QAError("profile_id must be a non-empty string", code="invalid_profile")
@@ -46,7 +47,13 @@ def register_profile(profile_id, descriptor, runner=None):
         )
     if runner is not None and not callable(runner):
         raise QAError("profile runner must be callable or None", code="invalid_profile")
+    if descriptor_fn is not None and not callable(descriptor_fn):
+        raise QAError("profile descriptor_fn must be callable or None", code="invalid_profile")
     _DESCRIPTORS[profile_id] = deepcopy(descriptor)
+    if descriptor_fn is None:
+        _DESCRIPTOR_FNS.pop(profile_id, None)
+    else:
+        _DESCRIPTOR_FNS[profile_id] = descriptor_fn
     if runner is None:
         _RUNNERS.pop(profile_id, None)
     else:
@@ -55,7 +62,16 @@ def register_profile(profile_id, descriptor, runner=None):
 
 def discover_profiles():
     """Return sorted list of registered profile descriptors."""
-    return [deepcopy(_DESCRIPTORS[pid]) for pid in sorted(_DESCRIPTORS)]
+    out = []
+    for pid in sorted(_DESCRIPTORS):
+        fn = _DESCRIPTOR_FNS.get(pid)
+        if fn is not None:
+            desc = fn()
+            validate_v2("profile-descriptor", desc)
+            out.append(deepcopy(desc))
+        else:
+            out.append(deepcopy(_DESCRIPTORS[pid]))
+    return out
 
 
 list_profiles = discover_profiles
@@ -173,28 +189,17 @@ def _register_builtin_profiles():
         runner=run_container_service_plan,
     )
 
-    browser_missing = ["profile_not_installed"]
-    if importlib.util.find_spec("playwright") is None:
-        browser_missing.append("playwright_not_installed")
+    from .browser_journey import (
+        PROFILE_DESCRIPTOR as browser_journey_descriptor,
+        build_profile_descriptor as build_browser_journey_descriptor,
+        run_browser_journey_plan,
+    )
+
     register_profile(
         "browser-journey/1",
-        {
-            "id": "browser-journey/1",
-            "version": "1.0.0",
-            "installed": False,
-            "qualified": False,
-            "available": False,
-            "supported_operations": ["plan", "run", "replay", "export", "verify"],
-            "missing_prerequisites": browser_missing,
-            "effects": ["browser_automation", "loopback_http", "screenshot_capture", "bundle_write"],
-            "limits": {
-                "timeout_seconds_per_check": 120,
-                "max_checks": MAX_CHECKS,
-                "max_captures": MAX_CAPTURES,
-                "max_capture_bytes": MAX_CAPTURE_BYTES,
-            },
-            "platforms": ["darwin", "linux"],
-        },
+        browser_journey_descriptor,
+        runner=run_browser_journey_plan,
+        descriptor_fn=build_browser_journey_descriptor,
     )
 
 
