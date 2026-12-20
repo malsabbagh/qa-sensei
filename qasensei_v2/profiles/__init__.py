@@ -162,26 +162,15 @@ def _register_builtin_profiles():
         runner=run_installed_package_plan,
     )
 
-    container_missing = ["profile_not_installed"]
-    if shutil.which("docker") is None:
-        container_missing.append("docker_cli_missing")
+    from .container_service import (
+        PROFILE_DESCRIPTOR as container_svc_descriptor,
+        run_container_service_plan,
+    )
+
     register_profile(
         "container-service/1",
-        {
-            "id": "container-service/1",
-            "version": "1.0.0",
-            "installed": False,
-            "qualified": False,
-            "available": False,
-            "supported_operations": ["plan", "run", "replay", "export", "verify"],
-            "missing_prerequisites": container_missing,
-            "effects": ["container_lifecycle", "loopback_http", "persistent_volume", "bundle_write"],
-            "limits": {
-                "timeout_seconds_per_check": 120,
-                "max_checks": MAX_CHECKS,
-            },
-            "platforms": ["darwin", "linux"],
-        },
+        container_svc_descriptor,
+        runner=run_container_service_plan,
     )
 
     browser_missing = ["profile_not_installed"]

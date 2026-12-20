@@ -1,0 +1,14 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NOTES_APP_HOST=0.0.0.0 \
+    NOTES_APP_PORT=8080 \
+    NOTES_MODE=B
+
+WORKDIR /app
+COPY app.py /app/app.py
+
+USER 65534:65534
+EXPOSE 8080
+ENTRYPOINT ["python3", "/app/app.py"]

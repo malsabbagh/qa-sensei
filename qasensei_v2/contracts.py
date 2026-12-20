@@ -674,6 +674,47 @@ DEFS_V2 = {
         "required": ["wheel_path", "lock_path", "dist_name", "version", "module_name", "entry_point"],
         "additionalProperties": False,
     },
+    "container-service-profile": {
+        "type": "object",
+        "properties": {
+            "profile_id": {"const": "container-service/1"},
+            "image_digest": SHA,
+            "platform": TEXT,
+            "run_id": TEXT,
+            "owner_nonce": TEXT,
+            "journal_path": TEXT,
+            "budgets": _record(
+                load_seconds={"type": "integer", "minimum": 1},
+                start_seconds={"type": "integer", "minimum": 1},
+                readiness_seconds={"type": "integer", "minimum": 1},
+                assertions_seconds={"type": "integer", "minimum": 1},
+                replacement_seconds={"type": "integer", "minimum": 1},
+                teardown_seconds={"type": "integer", "minimum": 1},
+                total_seconds={"type": "integer", "minimum": 1},
+            ),
+            "container_hardening": _record(
+                user=TEXT,
+                cap_drop=TEXT,
+                no_new_privileges=BOOL,
+                read_only=BOOL,
+                tmpfs=TEXT,
+                cpus=TEXT,
+                memory=TEXT,
+                pids_limit=TEXT,
+            ),
+        },
+        "required": [
+            "profile_id",
+            "image_digest",
+            "platform",
+            "run_id",
+            "owner_nonce",
+            "journal_path",
+            "budgets",
+            "container_hardening",
+        ],
+        "additionalProperties": False,
+    },
 }
 
 PUBLIC_V2 = (
@@ -695,6 +736,7 @@ PUBLIC_V2 = (
     "verification-v2",
     "service-handle",
     "installed-package-profile",
+    "container-service-profile",
 )
 
 

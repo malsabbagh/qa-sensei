@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:container-service-profile",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "profile_id": {
+      "const": "container-service/1"
+    },
+    "image_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "platform": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "owner_nonce": {
+      "type": "string",
+      "minLength": 1
+    },
+    "journal_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "budgets": {
+      "type": "object",
+      "properties": {
+        "load_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "start_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "readiness_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "assertions_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "replacement_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "teardown_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "total_seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "load_seconds",
+        "start_seconds",
+        "readiness_seconds",
+        "assertions_seconds",
+        "replacement_seconds",
+        "teardown_seconds",
+        "total_seconds"
+      ],
+      "additionalProperties": false
+    },
+    "container_hardening": {
+      "type": "object",
+      "properties": {
+        "user": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cap_drop": {
+          "type": "string",
+          "minLength": 1
+        },
+        "no_new_privileges": {
+          "type": "boolean"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "tmpfs": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cpus": {
+          "type": "string",
+          "minLength": 1
+        },
+        "memory": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pids_limit": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "user",
+        "cap_drop",
+        "no_new_privileges",
+        "read_only",
+        "tmpfs",
+        "cpus",
+        "memory",
+        "pids_limit"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "profile_id",
+    "image_digest",
+    "platform",
+    "run_id",
+    "owner_nonce",
+    "journal_path",
+    "budgets",
+    "container_hardening"
+  ],
+  "additionalProperties": false
+}
