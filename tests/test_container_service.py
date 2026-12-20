@@ -690,7 +690,7 @@ class TestRealDockerEngineOptIn(unittest.TestCase):
                     ("O", False, True, False),
                     ("A", True, True, True),
                     ("B", True, True, True),
-                    ("faulty-memory", True, True, False),
+                    ("faulty-memory", False, True, False),
                     ("B_landed", True, True, True),
                 ]
                 for label, expect_c_store, expect_c_save, expect_c_restart in matrix:
