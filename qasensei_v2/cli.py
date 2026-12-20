@@ -1,0 +1,502 @@
+"""QA-Sensei v2 CLI detection and subcommand dispatcher."""
+import argparse
+import sys
+
+from .common import (
+    CAP,
+    MAX_CAPTURES,
+    MAX_CAPTURE_BYTES,
+    MAX_CAPTURE_TOTAL_BYTES,
+    MAX_CHECKS,
+    MAX_CRITERIA,
+    MAX_INDEXED,
+    MAX_OBLIGATIONS,
+    MAX_TOP_LEVEL_REFS,
+    OBS_CAP,
+    OUTCOMES,
+    PLAN_CAP,
+    QAError,
+    VERDICTS,
+    emit,
+    loads_strict,
+    read_regular,
+    write_all,
+)
+from . import evidence
+
+
+class _V2Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise QAError(message, code="invalid_arguments")
+
+
+def _has_format_flag(args):
+    return any(a == "--format" or a.startswith("--format=") for a in args)
+
+
+def _extract_format_values(args):
+    values = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--format":
+            if i + 1 < len(args):
+                values.append(args[i + 1])
+                i += 2
+                continue
+            values.append("")
+        elif arg.startswith("--format="):
+            values.append(arg.split("=", 1)[1])
+        i += 1
+    return values
+
+
+def is_v2_invocation(argv):
+    """Return True if argv targets any QA-Sensei v2 command or --format-routed command."""
+    if not argv:
+        return False
+    cmd = argv[0]
+    rest = argv[1:]
+    if cmd == "capabilities":
+        return "--profiles" in rest
+    if cmd == "schema":
+        return "2" in _extract_format_values(rest)
+    if cmd in ("oracle-preview", "oracle-freeze", "bind"):
+        return True
+    if cmd in ("run", "report", "export", "verify-export", "gate"):
+        return _has_format_flag(rest)
+    return False
+
+
+def _blocked(message, code="blocked", details=None):
+    payload = {
+        "version": 2,
+        "status": "blocked",
+        "verdict": "blocked",
+        "error": message,
+        "code": code,
+    }
+    if details:
+        payload["details"] = details
+    emit(payload)
+    return 2
+
+
+def _load_optional_json(path, limit=CAP):
+    if path is None:
+        return None
+    return loads_strict(read_regular(path, limit=limit))
+
+
+def _require_v2_format(rest):
+    values = _extract_format_values(rest)
+    if not values:
+        raise QAError("missing required --format 2", code="unsupported_format")
+    if len(values) != 1 or values[0] != "2":
+        raise QAError(
+            f"unsupported or mixed --format values: {values!r} (only --format 2 is supported)",
+            code="unsupported_format",
+            details={"formats": values},
+        )
+
+
+def _cmd_capabilities(rest):
+    parser = _V2Parser(prog="qa-sensei capabilities")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--profiles", action="store_true")
+    parser.parse_args(rest)
+
+    from .profiles import capabilities_v2
+
+    emit(capabilities_v2())
+    return 0
+
+
+def _cmd_schema(rest):
+    _require_v2_format(rest)
+    parser = _V2Parser(prog="qa-sensei schema")
+    parser.add_argument("name")
+    parser.add_argument("--format", required=True)
+    args = parser.parse_args(rest)
+
+    from . import contracts as v2_contracts
+
+    try:
+        schema_obj = v2_contracts.standalone_v2(args.name)
+    except Exception as exc:
+        raise QAError(f"v2 schema not available: {args.name} ({exc})", code="unknown_schema") from exc
+    emit(schema_obj)
+    return 0
+
+
+def _cmd_oracle(cmd, rest):
+    parser = _V2Parser(prog=f"qa-sensei {cmd}")
+    parser.add_argument("--format", default="2")
+    if cmd == "oracle-preview":
+        parser.add_argument("--inventory", required=True)
+        parser.add_argument("--draft", required=True)
+        parser.add_argument("--policy", default=None)
+        parser.add_argument("--catalog", default=None)
+        parser.add_argument("--out", default=None)
+    elif cmd == "oracle-freeze":
+        parser.add_argument("--inventory", required=True)
+        parser.add_argument("--draft", required=True)
+        parser.add_argument("--approval", required=True)
+        parser.add_argument("--policy", required=True)
+        parser.add_argument("--catalog", required=True)
+        parser.add_argument("--fixtures-dir", default=None)
+        parser.add_argument("--out", required=True)
+        parser.add_argument("--ack-out", default=None)
+    elif cmd == "bind":
+        parser.add_argument("--oracle", required=True)
+        parser.add_argument("--oracle-sha256", required=True)
+        parser.add_argument("--obligation", required=True)
+        parser.add_argument("--scope", required=True)
+        parser.add_argument("--stage", required=True)
+        parser.add_argument("--run-key", required=True)
+        parser.add_argument("--subject", required=True)
+        parser.add_argument("--profile", required=True)
+        parser.add_argument("--candidate", default=None)
+        parser.add_argument("--baseline-permission", default=None)
+        parser.add_argument("--build-evidence-ref", action="append", default=None)
+        parser.add_argument("--runtime-profile", default=None)
+        parser.add_argument("--environment", default=None)
+        parser.add_argument("--task-id", default="")
+        parser.add_argument("--suite", default="")
+        parser.add_argument("--phase", default="")
+        parser.add_argument("--out", required=True)
+    args = parser.parse_args(rest)
+    if args.format != "2":
+        raise QAError(f"unsupported --format {args.format!r}", code="unsupported_format")
+
+    from . import oracle
+    from .common import canon, write_exclusive
+
+    if cmd == "oracle-preview":
+        result = oracle.oracle_preview(
+            read_regular(args.inventory, limit=CAP),
+            read_regular(args.draft, limit=CAP),
+            policy=read_regular(args.policy, limit=CAP) if args.policy else None,
+            catalog=read_regular(args.catalog, limit=CAP) if args.catalog else None,
+        )
+        if args.out is not None:
+            write_exclusive(args.out, canon(result), mode=0o600)
+        emit(result)
+        return 0
+    if cmd == "oracle-freeze":
+        _, ack = oracle.oracle_freeze(
+            read_regular(args.inventory, limit=CAP),
+            read_regular(args.draft, limit=CAP),
+            read_regular(args.approval, limit=CAP),
+            read_regular(args.policy, limit=CAP),
+            read_regular(args.catalog, limit=CAP),
+            fixtures_dir=args.fixtures_dir,
+            out_path=args.out,
+            ack_out=args.ack_out,
+        )
+        emit(ack)
+        return 0
+
+    _, plan_dict, plan_sha = oracle.bind_plan(
+        read_regular(args.oracle, limit=CAP),
+        args.oracle_sha256,
+        args.obligation,
+        args.scope,
+        args.stage,
+        args.run_key,
+        loads_strict(read_regular(args.subject, limit=CAP)),
+        args.profile,
+        candidate_obj=_load_optional_json(args.candidate),
+        baseline_permission=_load_optional_json(args.baseline_permission),
+        build_evidence_refs=args.build_evidence_ref,
+        runtime_profile=_load_optional_json(args.runtime_profile),
+        environment=_load_optional_json(args.environment),
+        task_id=args.task_id,
+        suite=args.suite,
+        phase=args.phase,
+        out_path=args.out,
+    )
+    emit(
+        {
+            "schema": plan_dict["schema"],
+            "status": "passed",
+            "verdict": "passed",
+            "plan_sha256": plan_sha,
+            "plan": args.out,
+            "obligation_id": plan_dict["obligation_id"],
+            "run_key": plan_dict["run_key"],
+            "oracle_sha256": plan_dict["oracle_sha256"],
+        }
+    )
+    return 0
+
+
+def _merge_handoff_args(args):
+    handoff = _load_optional_json(getattr(args, "handoff", None)) or {}
+    if not isinstance(handoff, dict):
+        raise QAError("handoff must be a JSON object", code="invalid_handoff")
+    return handoff
+
+
+def _cmd_run(rest):
+    _require_v2_format(rest)
+    parser = _V2Parser(prog="qa-sensei run")
+    parser.add_argument("--format", required=True)
+    parser.add_argument("--plan", required=True)
+    parser.add_argument("--plan-sha256", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--captures-dir", "--captures", dest="captures", default=None)
+    args = parser.parse_args(rest)
+
+    receipt, exit_code = evidence.run_v2_plan(
+        args.plan,
+        args.plan_sha256,
+        args.out,
+        captures_dir=args.captures,
+    )
+    emit(
+        {
+            "version": 2,
+            "schema": receipt["schema"],
+            "kind": "qa_report",
+            "status": receipt["verdict"],
+            "verdict": receipt["verdict"],
+            "run_key": receipt["run_key"],
+            "plan_sha256": receipt["plan_sha256"],
+            "cleanup_status": receipt["cleanup_status"],
+            "execution_phase": receipt["execution_phase"],
+            "counts": receipt["counts"],
+            "error": receipt["error"],
+            "exit_code": exit_code,
+        }
+    )
+    return exit_code
+
+
+def _cmd_report(rest):
+    _require_v2_format(rest)
+    parser = _V2Parser(prog="qa-sensei report")
+    parser.add_argument("--format", required=True)
+    parser.add_argument("--bundle", required=True)
+    parser.add_argument("--captures-dir", "--captures", dest="captures", default=None)
+    parser.add_argument("--handoff", default=None)
+    parser.add_argument("--build-receipt", default=None)
+    parser.add_argument("--policy", default=None)
+    parser.add_argument("--subject", default=None)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--operation-id", default=None)
+    parser.add_argument("--verification", default=None)
+    parser.add_argument("--render-out", "--markdown", dest="markdown", default=None)
+    args = parser.parse_args(rest)
+
+    handoff = _merge_handoff_args(args)
+    report = evidence.build_report_v2(
+        args.bundle,
+        captures_dir=args.captures,
+        build_receipt=_load_optional_json(args.build_receipt),
+        trusted_policy=_load_optional_json(args.policy) or handoff.get("trusted_policy"),
+        expected_subject=_load_optional_json(args.subject) or handoff.get("subject"),
+        expected_stage=args.stage or handoff.get("stage"),
+        expected_operation=args.operation_id or handoff.get("operation_id"),
+        verification_obj=_load_optional_json(args.verification),
+    )
+    if args.markdown is not None:
+        evidence.render_markdown_v2(report, out_path=args.markdown)
+    emit(report)
+    return 0
+
+
+def _cmd_export(rest):
+    _require_v2_format(rest)
+    parser = _V2Parser(prog="qa-sensei export")
+    parser.add_argument("--format", required=True)
+    parser.add_argument("--bundle", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--report-out", default=None)
+    parser.add_argument("--handoff", default=None)
+    parser.add_argument("--task-id", default=None)
+    parser.add_argument("--suite", default=None)
+    parser.add_argument("--captures-dir", "--captures", dest="captures", default=None)
+    parser.add_argument("--build-receipt", default=None)
+    parser.add_argument("--policy", default=None)
+    parser.add_argument("--subject", default=None)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--operation-id", default=None)
+    parser.add_argument("--dependencies", default=None)
+    args = parser.parse_args(rest)
+
+    handoff = _merge_handoff_args(args)
+    _, export_obj, _, _ = evidence.export_v2(
+        args.bundle,
+        args.out,
+        report_out=args.report_out,
+        task_id=args.task_id if args.task_id is not None else handoff.get("task_id"),
+        suite=args.suite if args.suite is not None else handoff.get("suite"),
+        captures_dir=args.captures,
+        build_receipt=_load_optional_json(args.build_receipt),
+        trusted_policy=_load_optional_json(args.policy) or handoff.get("trusted_policy"),
+        expected_subject=_load_optional_json(args.subject) or handoff.get("subject"),
+        expected_stage=args.stage or handoff.get("stage"),
+        expected_operation=args.operation_id or handoff.get("operation_id"),
+        extra_dependencies=_load_optional_json(args.dependencies),
+    )
+    emit(export_obj)
+    return 0
+
+
+def _cmd_verify_export(rest):
+    _require_v2_format(rest)
+    parser = _V2Parser(prog="qa-sensei verify-export")
+    parser.add_argument("--format", required=True)
+    parser.add_argument("--export", required=True)
+    parser.add_argument("--export-sha256", required=True)
+    parser.add_argument("--bundle", required=True)
+    parser.add_argument("--report", default=None)
+    parser.add_argument("--handoff", default=None)
+    parser.add_argument("--captures-dir", "--captures", dest="captures", default=None)
+    parser.add_argument("--verification", default=None)
+    parser.add_argument("--verification-out", default=None)
+    parser.add_argument("--build-receipt", default=None)
+    parser.add_argument("--policy", default=None)
+    parser.add_argument("--subject", default=None)
+    parser.add_argument("--task-id", default=None)
+    parser.add_argument("--suite", default=None)
+    parser.add_argument("--operation-id", default=None)
+    parser.add_argument("--scope", default=None)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--obligation-id", default=None)
+    parser.add_argument("--plan-sha256", default=None)
+    parser.add_argument("--oracle-sha256", default=None)
+    parser.add_argument("--subject-digest", default=None)
+    parser.add_argument("--expected-artifact-sha256", default=None)
+    args = parser.parse_args(rest)
+
+    handoff = _merge_handoff_args(args)
+    expected_pins = {
+        "task_id": args.task_id if args.task_id is not None else handoff.get("task_id"),
+        "suite": args.suite if args.suite is not None else handoff.get("suite"),
+        "operation_id": args.operation_id or handoff.get("operation_id"),
+        "scope": args.scope or handoff.get("scope"),
+        "stage": args.stage or handoff.get("stage"),
+        "obligation_id": args.obligation_id or handoff.get("obligation_id"),
+        "plan_sha256": args.plan_sha256 or handoff.get("plan_sha256"),
+        "oracle_sha256": args.oracle_sha256 or handoff.get("oracle_sha256"),
+        "subject_digest": args.subject_digest or handoff.get("subject_digest"),
+        "expected_artifact_sha256": (
+            args.expected_artifact_sha256 or handoff.get("expected_artifact_sha256")
+        ),
+    }
+    build_receipt = _load_optional_json(args.build_receipt)
+    trusted_policy = _load_optional_json(args.policy) or handoff.get("trusted_policy")
+    expected_subject = _load_optional_json(args.subject) or handoff.get("subject")
+
+    raw_export, _, report_obj = evidence.verify_export_v2(
+        args.export,
+        args.export_sha256,
+        args.bundle,
+        report_path=args.report,
+        expected_pins=expected_pins,
+        captures_dir=args.captures,
+        verification_path=args.verification,
+        build_receipt=build_receipt,
+        trusted_policy=trusted_policy,
+        expected_subject=expected_subject,
+    )
+    if args.verification_out is not None:
+        from . import provenance
+
+        provenance.create_linked_verification(
+            export_bytes=raw_export,
+            report_obj=report_obj,
+            build_receipt=build_receipt,
+            trusted_policy=trusted_policy,
+            expected_subject=expected_subject,
+            expected_stage=expected_pins.get("stage"),
+            expected_operation=expected_pins.get("operation_id"),
+            out_path=args.verification_out,
+        )
+    write_all(sys.stdout.fileno(), raw_export)
+    return 0
+
+
+def _cmd_gate(rest):
+    _require_v2_format(rest)
+    parser = _V2Parser(prog="qa-sensei gate")
+    parser.add_argument("--format", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--report", default=None)
+    source.add_argument("--export", default=None)
+    source.add_argument("--bundle", default=None)
+    parser.add_argument("--handoff", default=None)
+    parser.add_argument("--require-lineage", action="store_true", default=False)
+    parser.add_argument("--allow-unverified-lineage", action="store_true", default=False)
+    parser.add_argument("--captures-dir", "--captures", dest="captures", default=None)
+    parser.add_argument("--build-receipt", default=None)
+    parser.add_argument("--policy", default=None)
+    parser.add_argument("--subject", default=None)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--operation-id", default=None)
+    args = parser.parse_args(rest)
+
+    if args.require_lineage and args.allow_unverified_lineage:
+        return _blocked(
+            "conflicting flags: --require-lineage and --allow-unverified-lineage",
+            code="conflicting_lineage_flags",
+        )
+
+    handoff = _merge_handoff_args(args)
+    if args.report is not None:
+        obj = loads_strict(read_regular(args.report, limit=CAP))
+    elif args.export is not None:
+        obj = loads_strict(read_regular(args.export, limit=CAP))
+    else:
+        obj = evidence.build_report_v2(
+            args.bundle,
+            captures_dir=args.captures,
+            build_receipt=_load_optional_json(args.build_receipt),
+            trusted_policy=_load_optional_json(args.policy) or handoff.get("trusted_policy"),
+            expected_subject=_load_optional_json(args.subject) or handoff.get("subject"),
+            expected_stage=args.stage or handoff.get("stage"),
+            expected_operation=args.operation_id or handoff.get("operation_id"),
+        )
+
+    require_lineage = not args.allow_unverified_lineage
+    decision = evidence.gate_v2(
+        obj,
+        require_lineage=require_lineage,
+        allow_unverified_lineage=args.allow_unverified_lineage,
+    )
+    emit(decision)
+    return decision["exit_code"]
+
+
+def dispatch_v2(argv):
+    """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
+    try:
+        if not argv:
+            raise QAError("missing command", code="invalid_arguments")
+        cmd = argv[0]
+        rest = argv[1:]
+        if cmd == "capabilities":
+            return _cmd_capabilities(rest)
+        if cmd == "schema":
+            return _cmd_schema(rest)
+        if cmd in ("oracle-preview", "oracle-freeze", "bind"):
+            return _cmd_oracle(cmd, rest)
+        if cmd == "run":
+            return _cmd_run(rest)
+        if cmd == "report":
+            return _cmd_report(rest)
+        if cmd == "export":
+            return _cmd_export(rest)
+        if cmd == "verify-export":
+            return _cmd_verify_export(rest)
+        if cmd == "gate":
+            return _cmd_gate(rest)
+        return _blocked(f"unsupported v2 command: {cmd}", code="unsupported_command")
+    except QAError as exc:
+        return _blocked(str(exc), code=exc.code, details=exc.details)
+    except BrokenPipeError:
+        return 2
+    except Exception as exc:
+        return _blocked(str(exc), code="internal_error")

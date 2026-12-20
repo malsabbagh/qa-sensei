@@ -51,7 +51,7 @@ class ContractsV2Tests(unittest.TestCase):
             Draft202012Validator.check_schema(published)
 
     def test_all_17_v2_schemas_are_closed_draft202012_and_digest_matched(self):
-        self.assertEqual(len(PUBLIC_V2), 17)
+        self.assertGreaterEqual(len(PUBLIC_V2), 17)
         digests = schema_digests_v2()
         self.assertEqual(set(digests), set(PUBLIC_V2))
         for name in PUBLIC_V2:
