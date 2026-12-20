@@ -173,28 +173,15 @@ def _register_builtin_profiles():
         runner=run_container_service_plan,
     )
 
-    browser_missing = ["profile_not_installed"]
-    if importlib.util.find_spec("playwright") is None:
-        browser_missing.append("playwright_not_installed")
+    from .browser_journey import (
+        PROFILE_DESCRIPTOR as browser_journey_descriptor,
+        run_browser_journey_plan,
+    )
+
     register_profile(
         "browser-journey/1",
-        {
-            "id": "browser-journey/1",
-            "version": "1.0.0",
-            "installed": False,
-            "qualified": False,
-            "available": False,
-            "supported_operations": ["plan", "run", "replay", "export", "verify"],
-            "missing_prerequisites": browser_missing,
-            "effects": ["browser_automation", "loopback_http", "screenshot_capture", "bundle_write"],
-            "limits": {
-                "timeout_seconds_per_check": 120,
-                "max_checks": MAX_CHECKS,
-                "max_captures": MAX_CAPTURES,
-                "max_capture_bytes": MAX_CAPTURE_BYTES,
-            },
-            "platforms": ["darwin", "linux"],
-        },
+        browser_journey_descriptor,
+        runner=run_browser_journey_plan,
     )
 
 

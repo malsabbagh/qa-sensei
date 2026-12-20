@@ -715,6 +715,56 @@ DEFS_V2 = {
         ],
         "additionalProperties": False,
     },
+    "browser-journey-profile": {
+        "title": "QA-Sensei browser-journey/1 action and assertion record",
+        "type": "object",
+        "properties": {
+            "profile_id": {"const": "browser-journey/1"},
+            "include_replace": BOOL,
+            "note_text": TEXT,
+            "confirmation_text": TEXT,
+            "routes": _record(
+                health={"type": "string", "pattern": r"^/[^\\]*$"},
+                save={"type": "string", "pattern": r"^/[^\\]*$"},
+                reopen={"type": "string", "pattern": r"^/[^\\]*$"},
+            ),
+            "actions": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "enum": [
+                                "navigate",
+                                "fill",
+                                "submit_once",
+                                "assert_visible_text",
+                                "capture_id",
+                                "reload",
+                                "reopen_route",
+                                "replace_service",
+                                "close_context",
+                                "open_clean_context",
+                            ]
+                        },
+                        "route": {"type": "string", "pattern": r"^/[^\\]*$"},
+                        "target": TEXT,
+                        "value": STRING,
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            },
+            "reopen_assertion": _record(
+                found=BOOL,
+                same_id=BOOL,
+                text=NULLABLE_TEXT,
+            ),
+        },
+        "required": ["profile_id", "include_replace", "note_text", "confirmation_text", "routes"],
+        "additionalProperties": False,
+    },
 }
 
 PUBLIC_V2 = (
@@ -737,6 +787,7 @@ PUBLIC_V2 = (
     "service-handle",
     "installed-package-profile",
     "container-service-profile",
+    "browser-journey-profile",
 )
 
 
