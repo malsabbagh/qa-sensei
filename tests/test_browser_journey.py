@@ -372,16 +372,33 @@ class BrowserJourneyProfileTests(unittest.TestCase):
         self.assertEqual(PROFILE_DESCRIPTOR["id"], PROFILE_ID)
         self.assertEqual(PROFILE_SCHEMA_DEF["additionalProperties"], False)
         self.assertEqual(PROFILE_SCHEMA_DEF["properties"]["profile_id"]["const"], PROFILE_ID)
-        with mock.patch("qasensei_v2.profiles.browser_journey.probe_playwright", return_value=False):
+        with (
+            mock.patch("qasensei_v2.profiles.browser_journey.probe_playwright", return_value=False),
+            mock.patch("qasensei_v2.profiles.browser_journey.detect_host_platform", return_value="linux/amd64"),
+        ):
             desc = build_profile_descriptor()
             self.assertFalse(desc["installed"])
             self.assertFalse(desc["available"])
-            self.assertIn("playwright_not_installed", desc["missing_prerequisites"])
-        with mock.patch("qasensei_v2.profiles.browser_journey.probe_playwright", return_value=True):
+            self.assertFalse(desc["qualified"])
+            self.assertEqual(desc["missing_prerequisites"], ["playwright_not_installed"])
+        with (
+            mock.patch("qasensei_v2.profiles.browser_journey.probe_playwright", return_value=True),
+            mock.patch("qasensei_v2.profiles.browser_journey.detect_host_platform", return_value="linux/amd64"),
+        ):
             desc = build_profile_descriptor()
             self.assertTrue(desc["installed"])
-            self.assertFalse(desc["qualified"])
+            self.assertTrue(desc["available"])
+            self.assertTrue(desc["qualified"])
             self.assertEqual(desc["missing_prerequisites"], [])
+        with (
+            mock.patch("qasensei_v2.profiles.browser_journey.probe_playwright", return_value=True),
+            mock.patch("qasensei_v2.profiles.browser_journey.detect_host_platform", return_value="darwin/arm64"),
+        ):
+            desc = build_profile_descriptor()
+            self.assertTrue(desc["installed"])
+            self.assertTrue(desc["available"])
+            self.assertFalse(desc["qualified"])
+            self.assertEqual(desc["missing_prerequisites"], ["unqualified_platform:darwin/arm64"])
 
     def test_action_allowlist_and_forbidden_inputs(self):
         valid = [{"action": name} for name in ALLOWLISTED_ACTIONS]

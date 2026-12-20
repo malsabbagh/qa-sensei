@@ -8,6 +8,7 @@ from copy import deepcopy
 import importlib.util
 import json
 from pathlib import Path
+import platform as _platform
 import re
 import shutil
 import struct
@@ -62,17 +63,30 @@ def probe_playwright():
     return importlib.util.find_spec("playwright") is not None
 
 
+def detect_host_platform():
+    sys_name = _platform.system().lower()
+    machine = _platform.machine().lower()
+    arch_map = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
+    return f"{sys_name}/{arch_map.get(machine, machine)}"
+
+
 def build_profile_descriptor():
     """Build a schema-valid `profile-descriptor` for `browser-journey/1`."""
     has_pw = probe_playwright()
+    host_plat = detect_host_platform()
+    missing = []
+    if not has_pw:
+        missing.append("playwright_not_installed")
+    if host_plat != QUALIFICATION_TARGET:
+        missing.append(f"unqualified_platform:{host_plat}")
     return validate_v2("profile-descriptor", {
         "id": PROFILE_ID,
         "version": PROFILE_VERSION,
         "installed": has_pw,
-        "qualified": False,
+        "qualified": bool(has_pw and host_plat == QUALIFICATION_TARGET),
         "available": has_pw,
         "supported_operations": ["plan", "run", "replay", "export", "verify"],
-        "missing_prerequisites": [] if has_pw else ["playwright_not_installed"],
+        "missing_prerequisites": missing,
         "effects": ["browser_automation", "loopback_http", "screenshot_capture", "bundle_write"],
         "limits": {
             "timeout_seconds_per_check": 120,

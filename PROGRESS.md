@@ -87,13 +87,15 @@ The workflow reruns on every push. No package-registry release is claimed.
 
 ## Not implemented or not qualified
 
-Real Linux amd64 Docker Engine (`container-service/1`) and Playwright Chromium
-(`browser-journey/1`) qualification remain opt-in (`workflow_dispatch` with
-`QA_SENSEI_REAL_DOCKER=1` / `QA_SENSEI_REAL_BROWSER=1`); both profiles report
-`qualified: false` until those real-runtime runs execute. Peer repository work
-in `manager-sensei` (`#80`/`#81`) and `code-sensei` (`#100`) is outside this
-repository. The local control suite validates this runner, not every downstream
-product's acceptance criteria or a live automated four-CLI workflow.
+`container-service/1` (`#20`) and `browser-journey/1` (`#23`) are qualified on
+`linux/amd64` via the `pipefail`-enforced opt-in `workflow_dispatch` CI run
+([`50641489422`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422)
+on `0673450`). Non-`linux/amd64` platforms remain `qualified: false` (and emit
+`unqualified_platform:<os>/<arch>`). Peer repository work in `code-sensei`
+(`#100`/`#101`), `review-sensei` (`#681`/`#682`), and `manager-sensei` (`#81`
+Stage 2) is outside this repository. The local control suite validates this
+runner, not every downstream product's acceptance criteria or a live automated
+four-CLI workflow.
 
 ## Epic #18 v2 acceptance verification (December 20, 2026)
 
@@ -103,6 +105,10 @@ product's acceptance criteria or a live automated four-CLI workflow.
 - `#22` (`installed-package/1`): isolated wheel installation, decoy `PATH`/`PYTHONPATH` resistance, and durable journal recovery.
 - `#20` (`container-service/1`): local-only `DockerEngine` (hardened, internal network verified, explicit `QA_OUTBOUND_BLOCKED` marker, direct `probe_datastore_note`), `LocalSocketEngine` real loopback HTTP, and `FakeContainerEngine`.
 - `#23` (`browser-journey/1`): lazy Playwright import, `OriginGuard`, allowlisted actions, `HttpJourneyDriver`, and `FakeBrowserDriver`.
+- Verified real Linux `amd64` qualification ([run `50641489422`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422) on `0673450`, `set -euo pipefail`, installed wheel, zero skips, zero failures):
+  - `real-docker-opt-in` ([job `156262463852`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422/job/156262463852)): Docker Engine `29.4.2`, API `1.54`, kernel `7.0.0-1024-azure`, `linux/amd64`, wheel SHA-256 `78ef272029719e87143bfb6931196429d802e25233375cb6b5486a23a8e33980`, `app_sha256=d749b35421de66d1124c4a7e391d8ad9411f4cbe81b0b55c128fa162f7b012b3`, `ds_sha256=93a110a7b682c7e0bd603d07c313e4e531d263fe598ce56c19a82e3f94f6ea31`, `runtime_image_id=sha256:78e5f1e052ead5cce7d20bed64f69121181a212fb5675fc267dd90370189e3ea`, `Ran 2 tests in 39.503s — OK`.
+  - `real-browser-opt-in` ([job `156262463294`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422/job/156262463294)): Playwright `1.66.1`, Chrome for Testing `161.0.8219.4` (`chromium-1260`), `chromium_sandbox=True` (`kernel.apparmor_restrict_unprivileged_userns = 0`), wheel SHA-256 `217d192ed8af80e920d3c9c984ece324878cc19604f1d156001ce7ef5754e81d`, `Ran 1 test in 9.518s — OK`.
+  - `test (3.11)` ([job `156262463708`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422/job/156262463708)) and `test (3.14)` ([job `156262463719`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422/job/156262463719)): `success`.
 - See [docs/v2-acceptance-guide.md](docs/v2-acceptance-guide.md) for worked CLI transcripts, schema/fixture digests, and simulated vs real qualification boundaries.
 
 ## Recording future progress

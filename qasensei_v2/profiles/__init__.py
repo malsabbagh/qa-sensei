@@ -180,6 +180,7 @@ def _register_builtin_profiles():
 
     from .container_service import (
         PROFILE_DESCRIPTOR as container_svc_descriptor,
+        build_profile_descriptor as build_container_service_descriptor,
         run_container_service_plan,
     )
 
@@ -187,6 +188,7 @@ def _register_builtin_profiles():
         "container-service/1",
         container_svc_descriptor,
         runner=run_container_service_plan,
+        descriptor_fn=build_container_service_descriptor,
     )
 
     from .browser_journey import (
