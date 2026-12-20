@@ -7,6 +7,8 @@ from pathlib import Path
 import platform as _platform
 import re
 import shutil
+import socket
+import socketserver
 import subprocess
 import tempfile
 import threading
@@ -345,11 +347,73 @@ class ContainerEngine(Protocol):
         ...
 
 
+class _LoopbackTcpProxy:
+    """Pure-stdlib 127.0.0.1:0 TCP forwarder to a container on an --internal Docker network."""
+
+    def __init__(self, target_ip, target_port):
+        self.target_ip = str(target_ip)
+        self.target_port = int(target_port)
+
+        class _RelayHandler(socketserver.BaseRequestHandler):
+            def handle(handler_self):
+                try:
+                    upstream = socket.create_connection((self.target_ip, self.target_port), timeout=5.0)
+                except OSError:
+                    return
+                downstream = handler_self.request
+
+                def _pump(src, dst):
+                    try:
+                        while True:
+                            chunk = src.recv(65536)
+                            if not chunk:
+                                break
+                            dst.sendall(chunk)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            dst.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+
+                t1 = threading.Thread(target=_pump, args=(downstream, upstream), daemon=True)
+                t2 = threading.Thread(target=_pump, args=(upstream, downstream), daemon=True)
+                t1.start()
+                t2.start()
+                t1.join()
+                t2.join()
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+
+        class _ThreadedLoopback(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._server = _ThreadedLoopback(("127.0.0.1", 0), _RelayHandler)
+        self.local_port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        try:
+            self._server.shutdown()
+            self._server.server_close()
+        except OSError:
+            pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
 class DockerEngine:
     """Local-only Docker CLI wrapper enforcing containment, --pull=never, and no global prune."""
 
     def __init__(self, *, docker_bin="docker"):
         self.docker_bin = docker_bin
+        self._app_ports = {}
+        self._loopback_proxies = {}
 
     def _assert_local_daemon(self):
         docker_host = os.environ.get("DOCKER_HOST", "")
@@ -516,10 +580,32 @@ class DockerEngine:
             args.extend(["-v", f"{mount['volume']}:{mount['target']}"])
         args.append(image_ref)
         proc = self._run(args, timeout=budget_seconds, allow_ambiguous=True)
-        return {"id": proc.stdout.strip(), "name": name, "role": role, "image_ref": image_ref}
+        cid = proc.stdout.strip()
+        if publish_loopback_port is not None and cid:
+            self._app_ports[cid] = int(publish_loopback_port)
+        return {"id": cid, "name": name, "role": role, "image_ref": image_ref}
 
     def start_container(self, container_id, *, budget_seconds):
         self._run(["start", container_id], timeout=budget_seconds)
+        target_port = self._app_ports.get(container_id)
+        if target_port is not None:
+            insp = self._run(["inspect", container_id], timeout=budget_seconds, allow_fail=True)
+            if insp.returncode == 0:
+                data = loads_strict(insp.stdout)[0]
+                net_settings = data.get("NetworkSettings") or {}
+                has_published = any(bool(b) for b in (net_settings.get("Ports") or {}).values())
+                if not has_published:
+                    target_ip = None
+                    for net_cfg in (net_settings.get("Networks") or {}).values():
+                        ip = (net_cfg or {}).get("IPAddress") or ""
+                        if ip:
+                            target_ip = ip
+                            break
+                    if target_ip:
+                        old_proxy = self._loopback_proxies.pop(container_id, None)
+                        if old_proxy is not None:
+                            old_proxy.close()
+                        self._loopback_proxies[container_id] = _LoopbackTcpProxy(target_ip, target_port)
 
     def inspect_container(self, container_id, *, budget_seconds):
         proc = self._run(["inspect", container_id], timeout=budget_seconds)
@@ -532,6 +618,9 @@ class DockerEngine:
         for cport, bindings in (net_settings.get("Ports") or {}).items():
             if bindings:
                 ports[cport] = [{"host_ip": b.get("HostIp", ""), "host_port": b.get("HostPort", "")} for b in bindings]
+        if not ports and container_id in self._loopback_proxies:
+            proxy = self._loopback_proxies[container_id]
+            ports[f"{proxy.target_port}/tcp"] = [{"host_ip": "127.0.0.1", "host_port": str(proxy.local_port)}]
         img_proc = self._run(["image", "inspect", data.get("Image", "")], timeout=budget_seconds, allow_fail=True)
         img_platform = ""
         if img_proc.returncode == 0:
@@ -575,9 +664,16 @@ class DockerEngine:
         }
 
     def stop_container(self, container_id, *, budget_seconds):
+        proxy = self._loopback_proxies.pop(container_id, None)
+        if proxy is not None:
+            proxy.close()
         self._run(["stop", "-t", "5", container_id], timeout=budget_seconds, allow_fail=True)
 
     def remove_container(self, container_id, *, budget_seconds):
+        proxy = self._loopback_proxies.pop(container_id, None)
+        if proxy is not None:
+            proxy.close()
+        self._app_ports.pop(container_id, None)
         self._run(["rm", "-f", container_id], timeout=budget_seconds)
 
     def remove_volume(self, volume_id, *, budget_seconds):
