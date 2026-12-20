@@ -774,6 +774,11 @@ class AP(argparse.ArgumentParser):
         raise E(msg)
 
 def main(argv=None):
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv:
+        from qasensei_v2.cli import is_v2_invocation, dispatch_v2
+        if is_v2_invocation(raw_argv):
+            return dispatch_v2(raw_argv)
     p = AP(prog='qa-sensei')
     sub = p.add_subparsers(dest='cmd', required=True)
     x = sub.add_parser('plan')

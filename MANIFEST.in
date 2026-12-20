@@ -15,3 +15,4 @@ include fixtures/manager-m1/v1/evidence-limits.json
 include tests/qualify_manager.py tests/qualify_manager_bounds.py
 include tests/test_keyed_replay.py
 include tests/test_contracts_v2.py tests/test_oracle_v2.py
+include tests/test_evidence_v2.py
