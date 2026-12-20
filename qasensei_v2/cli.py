@@ -301,7 +301,7 @@ def _cmd_report(rest):
         verification_obj=_load_optional_json(args.verification),
     )
     if args.markdown is not None:
-        evidence.render_markdown_v2(report, out_path=args.markdown)
+        evidence.render_markdown_v2(report, out_path=args.markdown, bundle_dir=args.bundle)
     emit(report)
     return 0
 

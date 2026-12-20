@@ -250,6 +250,8 @@ class EvidenceV2Tests(unittest.TestCase):
             self.assertEqual(json.loads(rep_cli.stdout)["verdict"], "passed")
             # No overwrite on Markdown render
             _cli("report", "--format", "2", "--bundle", str(bundle), "--render-out", str(md_path), expect=2)
+            # Refuses rendering Markdown inside bundle directory
+            _cli("report", "--format", "2", "--bundle", str(bundle), "--render-out", str(bundle / "report.md"), expect=2)
 
             exp_path = out_dir / "export.json"
             rep_path = out_dir / "report.json"

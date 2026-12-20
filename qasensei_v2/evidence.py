@@ -1234,7 +1234,7 @@ def _esc(value):
     return escaped.replace("![", "\\![").replace("](", "]\\(")
 
 
-def render_markdown_v2(report, out_path=None):
+def render_markdown_v2(report, out_path=None, *, bundle_dir=None):
     """Render deterministic, HTML-escaped Markdown summary with no active HTML or external loads."""
     if not isinstance(report, dict):
         raise QAError("report must be an object", code="invalid_input")
@@ -1343,7 +1343,7 @@ def render_markdown_v2(report, out_path=None):
 
     sanitized = sanitize_bytes("\n".join(lines).encode("utf-8"))
     if out_path is not None:
-        bundle_hint = report.get("bundle")
+        bundle_hint = bundle_dir or report.get("bundle")
         if isinstance(bundle_hint, str) and bundle_hint and _is_inside(out_path, bundle_hint):
             raise QAError("markdown output must be outside bundle directory", code="output_inside_bundle")
         write_exclusive(out_path, sanitized, mode=0o600)
@@ -1582,14 +1582,16 @@ def verify_export_v2(
     if not isinstance(report_obj, dict) or report_obj.get("schema") != REPORT_SCHEMA:
         raise QAError("invalid report schema", code="invalid_report")
 
-    # Verify bundle refs against actual files in bundle_dir.
+    # Verify bundle root and refs without following symlinks.
+    _check_bundle_root(bundle_dir)
     for ref_key, filename in (
         ("manifest_ref", "manifest.json"),
         ("receipt_ref", "receipt.json"),
         ("marker_ref", "COMPLETE"),
     ):
         ref_obj = export_obj[ref_key]
-        actual_sha, actual_size = fp(os.path.join(bundle_dir, filename))
+        resolved_ref = check_path_no_symlink(bundle_dir, filename)
+        actual_sha, actual_size = fp(resolved_ref)
         if actual_sha != ref_obj["sha256"] or actual_size != ref_obj["bytes"]:
             raise QAError(f"{filename} mismatch against export {ref_key}", code="artifact_mismatch")
 
@@ -1674,7 +1676,7 @@ def verify_export_v2(
                 code="report_mismatch",
                 details={"field": field},
             )
-    if captures_dir is not None and report_obj.get("optional_captures_status") != recomputed["optional_captures_status"]:
+    if report_obj.get("optional_captures_status") != recomputed["optional_captures_status"]:
         raise QAError("report optional_captures_status disagrees with inspected captures", code="capture_mismatch")
     if build_receipt is not None or trusted_policy is not None or verification_obj is not None:
         for field in ("artifact_match", "lineage_status", "lineage_verified", "conflicts", "source_qualified"):
