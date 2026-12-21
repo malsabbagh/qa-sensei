@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 from urllib.parse import urlsplit
 
@@ -21,7 +22,6 @@ from .common import (
     S40,
     S64,
     canon_no_lf,
-    fp,
     normalized_sha,
     sha256_bytes,
 )
@@ -602,18 +602,34 @@ def build_source_subject_from_git(repo_path, *, repository_id, base_commit):
             )
         rel = os.fsdecode(raw_path)
         full = os.path.join(repo, rel)
-        _digest, size = fp(full)
-        blob_hasher = hashlib.sha1(b"blob " + str(size).encode("ascii") + b"\0")
-        with open(full, "rb") as stream:
-            while True:
-                chunk = stream.read(65536)
-                if not chunk:
-                    break
-                blob_hasher.update(chunk)
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(full, open_flags)
+        except OSError as exc:
+            raise QAError(f"not a regular file or symlink rejected: {rel}", code="unsafe_path") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise QAError(f"not a regular file: {rel}", code="unsafe_path")
+            if bool(st.st_mode & 0o111) != (mode == b"100755"):
+                raise QAError("working tree file mode differs from HEAD", code="dirty_source_subject")
+            blob_hasher = hashlib.sha1(b"blob " + str(st.st_size).encode("ascii") + b"\0")
+            with os.fdopen(fd, "rb") as stream:
+                fd = None
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    blob_hasher.update(chunk)
+        finally:
+            if fd is not None:
+                os.close(fd)
         if blob_hasher.hexdigest().encode("ascii") != oid:
             raise QAError("working tree bytes differ from HEAD", code="dirty_source_subject")
-        if bool(os.lstat(full).st_mode & 0o111) != (mode == b"100755"):
-            raise QAError("working tree file mode differs from HEAD", code="dirty_source_subject")
         seen.add(raw_path)
 
     if seen != set(tree_map):
@@ -800,11 +816,29 @@ def verify_portable_qa_bundle(
                 code="execution_binding_mismatch",
             )
 
-    declared_captures = receipt.get("declared_captures")
+    receipt_captures = receipt.get("declared_captures")
+    plan_captures = plan.get("declared_captures")
+    if plan_captures is None:
+        plan_captures = plan.get("captures")
+    declared_captures = (
+        receipt_captures
+        if receipt_captures
+        else (plan_captures if isinstance(plan_captures, list) else receipt_captures)
+    )
     capture_status, capture_notices = evidence.inspect_captures(captures_dir, declared_captures)
     if capture_status == "tampered":
         raise QAError(
             f"captures tampered: {capture_notices}",
+            code="unverified_evidence",
+            details={"capture_notices": capture_notices},
+        )
+    has_required_captures = isinstance(declared_captures, list) and any(
+        isinstance(entry, dict) and not entry.get("optional", False)
+        for entry in declared_captures
+    )
+    if require_verified_lineage and capture_status == "absent" and has_required_captures:
+        raise QAError(
+            f"required captures absent: {capture_notices}",
             code="unverified_evidence",
             details={"capture_notices": capture_notices},
         )

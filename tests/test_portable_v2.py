@@ -1006,6 +1006,40 @@ class PortableCandidateV2Tests(unittest.TestCase):
                 portable.verify_portable_qa_bundle(str(tampered), cand_v2)
             self.assertEqual(ctx.exception.code, "artifact_mismatch")
 
+            # Refuse absent required capture when require_verified_lineage=True.
+            cap_plan_path = root / "cap-plan.json"
+            cap_plan = copy.deepcopy(plan_obj)
+            cap_plan["declared_captures"] = [
+                {
+                    "capture_id": "req-cap",
+                    "role": "screenshot",
+                    "rel_path": "req.png",
+                    "media_type": "image/png",
+                    "size": 10,
+                    "sha256": "c" * 64,
+                    "optional": False,
+                }
+            ]
+            cap_plan_bytes = canon(cap_plan)
+            cap_plan_path.write_bytes(cap_plan_bytes)
+            cap_bundle = root / "cap-bundle"
+            _, cap_exit = evidence.run_v2_plan(
+                str(cap_plan_path),
+                sha256_bytes(cap_plan_bytes),
+                str(cap_bundle),
+            )
+            self.assertEqual(cap_exit, 0)
+            with self.assertRaises(QAError) as ctx:
+                portable.verify_portable_qa_bundle(
+                    str(cap_bundle),
+                    cand_v2,
+                    build_receipt=build_receipt,
+                    trusted_policy=trusted_policy,
+                    expected_subject=expected_subject,
+                    require_verified_lineage=True,
+                )
+            self.assertEqual(ctx.exception.code, "unverified_evidence")
+
 
 if __name__ == "__main__":
     unittest.main()
