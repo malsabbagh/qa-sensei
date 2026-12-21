@@ -1,8 +1,11 @@
 # QASensei pilot
 Part of the four-CLI Sensei family: CodeSensei implements, ReviewSensei reviews,
 ManagerSensei coordinates, and QASensei independently verifies. CodeSensei is the
-new name for TaskAlong; existing `taskalong` command, import and state identities
-remain compatibility contracts until an explicit migration is qualified.
+new name for TaskAlong. Its
+[pre-release cutover](https://github.com/malsabbagh/code-sensei/issues/76) is
+complete: the `taskalong` command, import and state identities have no
+compatibility alias, shim or migration there. QA-Sensei keeps its own `sensei-qa`
+alias and historical evidence.
 
 
 Independent local QA process runner for the four-pillar Sensei pilot. Standalone bootstrap
