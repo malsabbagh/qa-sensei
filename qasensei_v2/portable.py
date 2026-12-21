@@ -595,7 +595,11 @@ def build_source_subject_from_git(repo_path, *, repository_id, base_commit):
         if stage != b"0" or tree_map.get(raw_path) != (mode, oid):
             raise QAError("repository index differs from HEAD", code="dirty_source_subject")
         if mode not in (b"100644", b"100755"):
-            raise QAError("symlink or gitlink in candidate checkout", code="unsafe_checkout_entry")
+            mode_label = mode.decode("ascii", "replace")
+            raise QAError(
+                f"unsupported Git entry mode {mode_label} (symlink, gitlink, or special entry)",
+                code="unsafe_checkout_entry",
+            )
         rel = os.fsdecode(raw_path)
         full = os.path.join(repo, rel)
         _digest, size = fp(full)
@@ -767,6 +771,15 @@ def verify_portable_qa_bundle(
             raise QAError(
                 "bundle fixture_digests digest disagrees with verification_contract",
                 code="verification_contract_mismatch",
+            )
+
+    binding = validated["execution_binding"]
+    for label, source_obj in (("receipt", receipt), ("plan", plan)):
+        recorded_env = source_obj.get("environment_sha256")
+        if recorded_env is not None and recorded_env != binding["environment_sha256"]:
+            raise QAError(
+                f"bundle {label} environment_sha256 disagrees with execution_binding",
+                code="execution_binding_mismatch",
             )
 
     declared_captures = receipt.get("declared_captures")

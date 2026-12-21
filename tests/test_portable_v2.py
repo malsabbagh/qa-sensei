@@ -328,6 +328,7 @@ class PortableCandidateV2Tests(unittest.TestCase):
             "https://localhost/org/repo",
             "git@localhost:org/repo.git",
             "https://user:secret@github.com/org/repo.git",
+            "https://github.com/org/%2e%2e/repo",
             "org/../other",
             "org/repo\n",
             "org/repo with spaces",
@@ -877,6 +878,30 @@ class PortableCandidateV2Tests(unittest.TestCase):
             with self.assertRaises(QAError) as ctx:
                 portable.verify_portable_qa_bundle(str(relocated), bad_oracle_cand)
             self.assertEqual(ctx.exception.code, "oracle_mismatch")
+
+            # Refuse execution_binding.environment_sha256 drift against bundle plan.
+            bad_env_cand = portable.build_candidate_v2(
+                source_subject=cand_v2["source_subject"],
+                verification_contract=cand_v2["verification_contract"],
+                execution_binding=portable.build_execution_binding(
+                    component="qa",
+                    execution_id="exec-portable-1",
+                    workspace_digest=cand_v2["execution_binding"]["workspace_digest"],
+                    environment_sha256="f" * 64,
+                    tool_version="2.0.0a1",
+                    generation_profile="fixture-double/1",
+                ),
+            )
+            with self.assertRaises(QAError) as ctx:
+                portable.verify_portable_qa_bundle(
+                    str(relocated),
+                    bad_env_cand,
+                    build_receipt=build_receipt,
+                    trusted_policy=trusted_policy,
+                    expected_subject=expected_subject,
+                    require_verified_lineage=True,
+                )
+            self.assertEqual(ctx.exception.code, "execution_binding_mismatch")
 
             # Refuse unverified evidence (missing receipt, untrusted producer, wrong output digest, wrong stage).
             with self.assertRaises(QAError) as ctx:
