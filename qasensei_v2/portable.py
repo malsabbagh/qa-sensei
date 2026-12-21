@@ -722,6 +722,8 @@ def verify_portable_qa_bundle(
     expected_policy_sha256=None,
     expected_fixture_sha256=None,
     expected_component="qa",
+    expected_workspace_digest=None,
+    expected_execution_id=None,
     expected_v1_projection_sha256=None,
     build_receipt=None,
     trusted_policy=None,
@@ -731,8 +733,12 @@ def verify_portable_qa_bundle(
 ):
     """Verify a v2 QA bundle offline against a portable sensei.candidate/2.0 envelope.
 
-    Never opens historical checkout paths. Refuses mismatched oracle, missing context,
-    unverified evidence (when required), or tampered/incomplete bundles.
+    Never opens historical checkout paths. `expected_component` defaults to `"qa"`
+    for QA bundles. Refuses mismatched oracle, suite, fixture, environment_sha256
+    (when recorded in the bundle), missing context, unverified evidence (when
+    required), or tampered/incomplete bundles. Offline verification cannot inspect
+    the producing workspace directly unless the caller pins `expected_workspace_digest`
+    and/or `expected_execution_id`; the returned summary reports `binding_pinned`.
     """
     validated = validate_candidate_v2(
         candidate_v2,
@@ -774,6 +780,18 @@ def verify_portable_qa_bundle(
             )
 
     binding = validated["execution_binding"]
+    if expected_workspace_digest is not None:
+        _require_sha256(expected_workspace_digest, "expected_workspace_digest")
+        if binding["workspace_digest"] != expected_workspace_digest:
+            raise QAError(
+                "execution_binding.workspace_digest does not match expected pin",
+                code="execution_binding_mismatch",
+            )
+    if expected_execution_id is not None and binding["execution_id"] != expected_execution_id:
+        raise QAError(
+            "execution_binding.execution_id does not match expected pin",
+            code="execution_binding_mismatch",
+        )
     for label, source_obj in (("receipt", receipt), ("plan", plan)):
         recorded_env = source_obj.get("environment_sha256")
         if recorded_env is not None and recorded_env != binding["environment_sha256"]:
@@ -813,6 +831,9 @@ def verify_portable_qa_bundle(
         "source_subject_sha256": validated["source_subject_sha256"],
         "verification_contract_sha256": validated["verification_contract_sha256"],
         "execution_binding_sha256": validated["execution_binding_sha256"],
+        "binding_pinned": (
+            expected_workspace_digest is not None or expected_execution_id is not None
+        ),
         "v1_projection_sha256": validated["v1_projection_sha256"],
         "plan_sha256": plan_sha,
         "verdict": receipt["verdict"],

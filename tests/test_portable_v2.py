@@ -560,6 +560,32 @@ class PortableCandidateV2Tests(unittest.TestCase):
             self.assertEqual(res.returncode, 2)
             self.assertIn("symlink or gitlink", json.loads(res.stdout)["error"])
 
+            # 3b. Tracked regular file swapped with a symlink on disk rejected via fp() lstat check.
+            swap_repo = root / "swap-symlink-repo"
+            swap_base, _ = _init_sample_repo(swap_repo)
+            (swap_repo / "app.txt").unlink()
+            os.symlink("check.py", swap_repo / "app.txt")
+            with self.assertRaises(QAError) as ctx:
+                portable.build_source_subject_from_git(
+                    str(swap_repo), repository_id="malsabbagh/swap", base_commit=swap_base
+                )
+            self.assertEqual(ctx.exception.code, "unsafe_path")
+
+            # 3c. Non-directory repo_path and non-commit base OID rejected.
+            not_a_dir = root / "not-a-dir"
+            not_a_dir.write_text("file", encoding="utf-8")
+            with self.assertRaises(QAError) as ctx:
+                portable.build_source_subject_from_git(
+                    str(not_a_dir), repository_id="malsabbagh/nad", base_commit=swap_base
+                )
+            self.assertEqual(ctx.exception.code, "invalid_repository")
+            tree_oid = _git(swap_repo, "rev-parse", "HEAD^{tree}")
+            with self.assertRaises(QAError) as ctx:
+                portable.build_source_subject_from_git(
+                    str(swap_repo), repository_id="malsabbagh/swap", base_commit=tree_oid
+                )
+            self.assertEqual(ctx.exception.code, "invalid_oid")
+
             # 4. Gitlink checkout rejected on v1 and v2.
             gl_repo = root / "gitlink-repo"
             gl_base, _ = _init_sample_repo(gl_repo)
@@ -851,17 +877,39 @@ class PortableCandidateV2Tests(unittest.TestCase):
                 cand_v2,
                 expected_portable_identity_sha256=cand_v2["portable_identity_sha256"],
                 expected_oracle_sha256=oracle_sha,
+                expected_workspace_digest=cand_v2["execution_binding"]["workspace_digest"],
+                expected_execution_id="exec-portable-1",
                 build_receipt=build_receipt,
                 trusted_policy=trusted_policy,
                 expected_subject=expected_subject,
                 require_verified_lineage=True,
             )
+            self.assertTrue(summary["binding_pinned"])
             self.assertFalse(summary["delivery_authorized"])
             self.assertIsNone(summary["publication"])
             self.assertEqual(summary["fabricated_passes"], 0)
             self.assertEqual(summary["lineage_status"], "verified")
             self.assertTrue(summary["lineage_verified"])
             self.assertEqual(summary["verdict"], "passed")
+
+            # Without caller workspace/execution pins, binding_pinned is explicitly False.
+            summary_unpinned = portable.verify_portable_qa_bundle(
+                str(relocated),
+                cand_v2,
+                expected_portable_identity_sha256=cand_v2["portable_identity_sha256"],
+                expected_oracle_sha256=oracle_sha,
+            )
+            self.assertFalse(summary_unpinned["binding_pinned"])
+
+            # Refuse mismatched workspace_digest / execution_id pins.
+            for bad_pin in (
+                {"expected_workspace_digest": "0" * 64},
+                {"expected_execution_id": "exec-other"},
+            ):
+                with self.subTest(bad_binding_pin=bad_pin):
+                    with self.assertRaises(QAError) as ctx:
+                        portable.verify_portable_qa_bundle(str(relocated), cand_v2, **bad_pin)
+                    self.assertEqual(ctx.exception.code, "execution_binding_mismatch")
 
             # Refuse mismatched oracle against bundle.
             bad_oracle_cand = portable.build_candidate_v2(
