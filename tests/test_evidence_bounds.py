@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from qasensei_v2.common import CAP, MAX_TOP_LEVEL_REFS
+from qasensei_v2.evidence import MANAGER_RESULT_SCHEMA, check_manager_projection
 from qualify_invoice import ROOT, command, completed, digest, git
 
 
@@ -196,3 +198,179 @@ class EvidenceBounds(BundleFixture):
                     self.assertIn(stream_path, error["error"])
                 else:
                     self.assertEqual(error["error"], reason)
+
+    def _ref(self, role, locator, size=1, sha="a" * 64):
+        return {
+            "role": role,
+            "producer": "qasensei",
+            "media_type": "application/json",
+            "locator": locator,
+            "bytes": size,
+            "sha256": sha,
+        }
+
+    def test_format0_operator_attestation_and_profile_bounds(self):
+        profile = json.loads((ROOT / "fixtures/manager-m1/v1/evidence-limits.json").read_bytes())
+        operator = profile["operator_profile"]
+        projection = profile["projection_profile"]
+        cases = profile["format_0_cases"]
+
+        self.assertEqual(operator["format"], 0)
+        self.assertEqual(operator["proof_scope"], "operator_attestations")
+        self.assertFalse(operator["native_evidence_complete"])
+        self.assertFalse(operator["transitive_verification_from_manifest_only"])
+        self.assertEqual(operator["max_top_level_artifacts"], MAX_TOP_LEVEL_REFS)
+        self.assertEqual(operator["max_bytes_per_artifact"], CAP)
+        self.assertEqual(projection["schema"], MANAGER_RESULT_SCHEMA)
+        self.assertEqual(projection["max_top_level_refs"], MAX_TOP_LEVEL_REFS)
+        self.assertEqual(projection["max_dependencies"], MAX_TOP_LEVEL_REFS - 4)
+        self.assertEqual(
+            projection["required_root_refs"],
+            ["report_ref", "manifest_ref", "receipt_ref", "marker_ref"],
+        )
+
+        # Exact 16 accepted / 17 refused top-level artifact boundary for projections.
+        roots = {
+            "report_ref": self._ref("report", "report.json"),
+            "manifest_ref": self._ref("manifest", "bundle/manifest.json"),
+            "receipt_ref": self._ref("receipt", "bundle/receipt.json"),
+            "marker_ref": self._ref("marker", "bundle/COMPLETE"),
+        }
+        deps_12 = [self._ref(f"dep-{i}", f"deps/d{i}.json") for i in range(12)]
+        deps_13 = [*deps_12, self._ref("dep-12", "deps/d12.json")]
+        ok_16 = check_manager_projection(None, {**roots, "dependencies": deps_12})
+        self.assertTrue(ok_16["representable"])
+        self.assertEqual(ok_16["schema"], MANAGER_RESULT_SCHEMA)
+        self.assertEqual(ok_16["top_level_ref_count"], 16)
+        self.assertEqual(ok_16["reasons"], [])
+        self.assertTrue(cases["16-top-level-artifacts"]["accepted_as_operator_attestation"])
+        self.assertFalse(cases["16-top-level-artifacts"]["accepted_as_native_verified"])
+        self.assertEqual(cases["16-top-level-artifacts"]["top_level_count"], 16)
+
+        bad_17 = check_manager_projection(None, {**roots, "dependencies": deps_13})
+        self.assertFalse(bad_17["representable"])
+        self.assertEqual(bad_17["top_level_ref_count"], 17)
+        self.assertEqual(bad_17["reasons"], [operator["refusal"]["qa_projection_limit_reason"]])
+        self.assertFalse(cases["17-top-level-artifacts"]["accepted_as_operator_attestation"])
+        self.assertFalse(cases["17-top-level-artifacts"]["accepted_as_native_verified"])
+        self.assertEqual(cases["17-top-level-artifacts"]["top_level_count"], 17)
+        self.assertEqual(cases["17-top-level-artifacts"]["reason"], operator["refusal"]["qa_projection_limit_reason"])
+
+        # Missing required root ref is refused without inventing bytes.
+        for missing_key in projection["required_root_refs"]:
+            with self.subTest(missing_root_ref=missing_key):
+                incomplete = {k: v for k, v in roots.items() if k != missing_key}
+                res = check_manager_projection(None, {**incomplete, "dependencies": []})
+                self.assertFalse(res["representable"])
+                self.assertIn(f"invalid_{missing_key}", res["reasons"])
+
+        # Small positive fixture: 1 check -> 4 indexed entries + separate COMPLETE marker.
+        root, repo, bundle, export, verify, plan_sha = self.make_bundle(1)
+        manifest = json.loads((bundle / "manifest.json").read_bytes())
+        self.assert_index_matches_files(bundle, manifest["artifacts"], 4)
+        ledger = repo / ".observations"
+        before = ledger.read_bytes()
+
+        # Format 0 is never accepted as a native verified export or readback.
+        f0_exp = cases["format-0-verify-export"]
+        for subcmd, extra in (
+            ("verify-export", ("--bundle", bundle, *verify)),
+            ("report", ("--bundle", bundle)),
+            ("gate", ("--bundle", bundle)),
+        ):
+            with self.subTest(format_0_subcmd=subcmd):
+                res = command(subcmd, "--format", "0", *extra)
+                self.assertEqual(res.returncode, f0_exp["exit"], res.stdout)
+                body = json.loads(res.stdout)
+                self.assertEqual(body["status"], f0_exp["status"])
+                self.assertEqual(body["verdict"], f0_exp["verdict"])
+                self.assertEqual(body["code"], f0_exp["code"])
+                self.assertEqual(ledger.read_bytes(), before)
+
+        # Never infer verified transitive evidence from a manifest alone or incomplete metadata.
+        for case_name, files_to_copy in (
+            ("manifest-only", ("manifest.json",)),
+            ("manifest-and-complete-without-indexed-bytes", ("manifest.json", "COMPLETE")),
+            ("metadata-without-stream-bytes", ("manifest.json", "COMPLETE", "plan.json", "receipt.json")),
+        ):
+            with self.subTest(transitive_case=case_name):
+                dest = root / case_name
+                dest.mkdir()
+                for name in files_to_copy:
+                    shutil.copy2(bundle / name, dest / name)
+                res = command("verify-export", "--bundle", dest, *verify)
+                exp = cases[case_name]
+                self.assertEqual(res.returncode, exp["exit"], res.stdout)
+                body = json.loads(res.stdout)
+                self.assertEqual(body["status"], exp["status"])
+                self.assertEqual(body["verdict"], exp["verdict"])
+                if "error_contains" in exp:
+                    self.assertIn(exp["error_contains"], body["error"])
+                else:
+                    self.assertEqual(body["error"], exp["error"])
+                self.assertEqual(ledger.read_bytes(), before)
+
+        # Refuse verified export claims outside the negotiated/pinned profile.
+        prof_exp = cases["outside-negotiated-profile"]
+        export_sha = digest(export)
+        cand_path = root / "candidate.json"
+        bad_cand = root / "bad-candidate.json"
+        cand_data = json.loads(cand_path.read_bytes())
+        cand_data["fixture_sha256"] = "0" * 64
+        bad_cand.write_text(json.dumps(cand_data), encoding="utf-8")
+
+        for label, args, expected_error in (
+            (
+                "plan-sha256",
+                (
+                    "--bundle", bundle, "--export", export, "--export-sha256", export_sha,
+                    "--plan-sha256", "0" * 64, "--candidate", cand_path,
+                    "--task-id", "qa", "--suite", "closure",
+                ),
+                prof_exp["plan_sha256_error"],
+            ),
+            (
+                "task-id",
+                (
+                    "--bundle", bundle, "--export", export, "--export-sha256", export_sha,
+                    "--plan-sha256", plan_sha, "--candidate", cand_path,
+                    "--task-id", "other-task", "--suite", "closure",
+                ),
+                prof_exp["binding_error"],
+            ),
+            (
+                "suite",
+                (
+                    "--bundle", bundle, "--export", export, "--export-sha256", export_sha,
+                    "--plan-sha256", plan_sha, "--candidate", cand_path,
+                    "--task-id", "qa", "--suite", "other-suite",
+                ),
+                prof_exp["binding_error"],
+            ),
+            (
+                "export-sha256",
+                (
+                    "--bundle", bundle, "--export", export, "--export-sha256", "0" * 64,
+                    "--plan-sha256", plan_sha, "--candidate", cand_path,
+                    "--task-id", "qa", "--suite", "closure",
+                ),
+                prof_exp["export_sha256_error"],
+            ),
+            (
+                "candidate",
+                (
+                    "--bundle", bundle, "--export", export, "--export-sha256", export_sha,
+                    "--plan-sha256", plan_sha, "--candidate", bad_cand,
+                    "--task-id", "qa", "--suite", "closure",
+                ),
+                prof_exp["candidate_error"],
+            ),
+        ):
+            with self.subTest(outside_profile=label):
+                res = command("verify-export", *args)
+                self.assertEqual(res.returncode, prof_exp["exit"], res.stdout)
+                body = json.loads(res.stdout)
+                self.assertEqual(body["status"], prof_exp["status"])
+                self.assertEqual(body["verdict"], prof_exp["verdict"])
+                self.assertEqual(body["error"], expected_error)
+                self.assertEqual(ledger.read_bytes(), before)

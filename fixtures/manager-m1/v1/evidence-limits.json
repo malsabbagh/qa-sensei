@@ -35,5 +35,76 @@
     "wrong-size": "artifact hash mismatch",
     "changed": "artifact hash mismatch",
     "missing": "[Errno 2]"
+  },
+  "operator_profile": {
+    "format": 0,
+    "proof_scope": "operator_attestations",
+    "native_evidence_complete": false,
+    "max_top_level_artifacts": 16,
+    "max_bytes_per_artifact": 1048576,
+    "transitive_verification_from_manifest_only": false,
+    "refusal": {
+      "manager_receipt_error_code": "invalid_receipt",
+      "manager_artifact_error_code": "invalid_artifact",
+      "qa_cli_unsupported_format_code": "unsupported_format",
+      "qa_projection_limit_reason": "top_level_ref_limit_exceeded"
+    }
+  },
+  "projection_profile": {
+    "schema": "sensei.result/1.0",
+    "required_root_refs": ["report_ref", "manifest_ref", "receipt_ref", "marker_ref"],
+    "max_top_level_refs": 16,
+    "max_dependencies": 12
+  },
+  "format_0_cases": {
+    "16-top-level-artifacts": {
+      "accepted_as_operator_attestation": true,
+      "accepted_as_native_verified": false,
+      "top_level_count": 16
+    },
+    "17-top-level-artifacts": {
+      "accepted_as_operator_attestation": false,
+      "accepted_as_native_verified": false,
+      "top_level_count": 17,
+      "reason": "top_level_ref_limit_exceeded"
+    },
+    "format-0-verify-export": {
+      "accepted_as_native_verified": false,
+      "exit": 2,
+      "status": "blocked",
+      "verdict": "blocked",
+      "code": "unsupported_format"
+    },
+    "manifest-only": {
+      "accepted_as_native_verified": false,
+      "exit": 2,
+      "status": "blocked",
+      "verdict": "blocked",
+      "error": "unfinished bundle"
+    },
+    "manifest-and-complete-without-indexed-bytes": {
+      "accepted_as_native_verified": false,
+      "exit": 2,
+      "status": "blocked",
+      "verdict": "blocked",
+      "error": "unfinished bundle"
+    },
+    "metadata-without-stream-bytes": {
+      "accepted_as_native_verified": false,
+      "exit": 2,
+      "status": "blocked",
+      "verdict": "blocked",
+      "error_contains": "[Errno 2]"
+    },
+    "outside-negotiated-profile": {
+      "accepted_as_native_verified": false,
+      "exit": 2,
+      "status": "blocked",
+      "verdict": "blocked",
+      "plan_sha256_error": "stale or unexpected reviewed plan",
+      "binding_error": "export differs from the expected candidate, task, suite or native evidence",
+      "export_sha256_error": "retained export digest mismatch",
+      "candidate_error": "shared candidate does not match the retained plan"
+    }
   }
 }
