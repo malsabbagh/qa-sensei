@@ -1,0 +1,1 @@
+{"check_id":"CHK-restart","effects":[],"mode":"expected_mismatch","observed":{"found":false,"text":null},"status":"passed","subject":"volatile"}

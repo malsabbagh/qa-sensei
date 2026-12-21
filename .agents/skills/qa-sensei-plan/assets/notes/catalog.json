@@ -1,0 +1,23 @@
+{
+  "schema": "sensei.qa.profile-catalog/1.0",
+  "catalog_id": "notes-example-catalog",
+  "version": "1.0",
+  "profiles": {
+    "installed-package/1": {
+      "allowed_actions": [
+        "assert_json",
+        "cli_add",
+        "cli_boot",
+        "cli_show",
+        "install_offline",
+        "teardown",
+        "verify_install",
+        "verify_wheel"
+      ],
+      "max_timeout_seconds": 60,
+      "profile_digest": "321077851e13cb7bd2f625a725ecd31ddea16d00c128dafd73b57e03a36ec6ca",
+      "requires_teardown": true,
+      "version": "1"
+    }
+  }
+}

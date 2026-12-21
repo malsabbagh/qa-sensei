@@ -1,0 +1,1 @@
+{"check_id":"CHK-restart","effects":[],"mode":"pass","observed":{"found":true,"text":"survives a restart"},"status":"passed","subject":"durable"}

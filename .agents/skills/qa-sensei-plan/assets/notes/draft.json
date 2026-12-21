@@ -1,0 +1,275 @@
+{
+  "schema": "sensei.qa.oracle-draft/1.0",
+  "initiative_id": "INIT-notes-restart",
+  "selected_scope": "integrated_feature",
+  "selected_criteria": [
+    "C-boot",
+    "C-save",
+    "C-restart"
+  ],
+  "mappings": [
+    {
+      "criterion_id": "C-boot",
+      "check_ids": [
+        "CHK-boot"
+      ]
+    },
+    {
+      "criterion_id": "C-save",
+      "check_ids": [
+        "CHK-save"
+      ]
+    },
+    {
+      "criterion_id": "C-restart",
+      "check_ids": [
+        "CHK-restart"
+      ]
+    }
+  ],
+  "deferrals": [
+    {
+      "criterion_id": "C-sync",
+      "owner": "notes-team",
+      "authority_ref": "DEC-sync-1",
+      "reason": "Device sync is out of this release.",
+      "scope": "integrated_feature"
+    }
+  ],
+  "decisions": [
+    {
+      "decision_ref": "DEC-sync-1",
+      "status": "approved",
+      "criterion_ids": [
+        "C-sync"
+      ],
+      "scope": "integrated_feature"
+    }
+  ],
+  "checks": [
+    {
+      "check_id": "CHK-boot",
+      "profile": "installed-package/1",
+      "profile_digest": "321077851e13cb7bd2f625a725ecd31ddea16d00c128dafd73b57e03a36ec6ca",
+      "purpose": "Prove C-boot: the installed CLI starts and reports its version.",
+      "actions": [
+        {
+          "action": "cli_boot",
+          "op": "version"
+        }
+      ],
+      "setup": {
+        "seed": "empty"
+      },
+      "depends_on": [],
+      "fixture_hashes": {},
+      "inputs": [],
+      "outputs": [],
+      "expected": {
+        "stdout": "notes-cli 1.0.0"
+      },
+      "comparator": "exact_json",
+      "required_evidence": [
+        "check_receipt"
+      ],
+      "effects": [
+        "offline_venv_install",
+        "local_process_exec",
+        "local_temp_state"
+      ],
+      "timeout_seconds": 15,
+      "resource_limits": {
+        "max_output_bytes": 16384
+      },
+      "teardown": {
+        "action": "teardown",
+        "required": true
+      }
+    },
+    {
+      "check_id": "CHK-save",
+      "profile": "installed-package/1",
+      "profile_digest": "321077851e13cb7bd2f625a725ecd31ddea16d00c128dafd73b57e03a36ec6ca",
+      "purpose": "Prove C-save: add returns the new ID and the exact text.",
+      "actions": [
+        {
+          "action": "cli_add",
+          "op": "add",
+          "text": "buy oat milk"
+        }
+      ],
+      "setup": {
+        "seed": "empty"
+      },
+      "depends_on": [],
+      "fixture_hashes": {},
+      "inputs": [],
+      "outputs": [],
+      "expected": {
+        "id": "$last_id",
+        "text": "buy oat milk"
+      },
+      "comparator": "exact_json",
+      "required_evidence": [
+        "check_receipt"
+      ],
+      "effects": [
+        "offline_venv_install",
+        "local_process_exec",
+        "local_temp_state"
+      ],
+      "timeout_seconds": 15,
+      "resource_limits": {
+        "max_output_bytes": 16384
+      },
+      "teardown": {
+        "action": "teardown",
+        "required": true
+      }
+    },
+    {
+      "check_id": "CHK-restart",
+      "profile": "installed-package/1",
+      "profile_digest": "321077851e13cb7bd2f625a725ecd31ddea16d00c128dafd73b57e03a36ec6ca",
+      "purpose": "Prove C-restart: a later process reads the note saved by an earlier one.",
+      "actions": [
+        {
+          "action": "cli_add",
+          "op": "add",
+          "text": "survives a restart"
+        },
+        {
+          "action": "cli_show",
+          "op": "show",
+          "note_id": "$last_id"
+        }
+      ],
+      "setup": {
+        "seed": "empty"
+      },
+      "depends_on": [],
+      "fixture_hashes": {
+        "requirement.md": "896d0456866d3814bd3291adafc67b58ae286d7810d8bea9775544c0c5e8f8e3"
+      },
+      "inputs": [],
+      "outputs": [],
+      "expected": {
+        "id": "$last_id",
+        "text": "survives a restart"
+      },
+      "comparator": "exact_json",
+      "required_evidence": [
+        "check_receipt"
+      ],
+      "effects": [
+        "offline_venv_install",
+        "local_process_exec",
+        "local_temp_state"
+      ],
+      "timeout_seconds": 15,
+      "resource_limits": {
+        "max_output_bytes": 16384
+      },
+      "teardown": {
+        "action": "teardown",
+        "required": true
+      }
+    }
+  ],
+  "obligations": [
+    {
+      "obligation_id": "OBL-boot",
+      "purpose": "Story S-install on the candidate build.",
+      "scope": "story",
+      "stage": "pre_merge",
+      "subject_rule": "The exact wheel named by its SHA-256",
+      "check_ids": [
+        "CHK-boot"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "target_values": {}
+    },
+    {
+      "obligation_id": "OBL-save",
+      "purpose": "Story S-save on the candidate build.",
+      "scope": "story",
+      "stage": "pre_merge",
+      "subject_rule": "The exact wheel named by its SHA-256",
+      "check_ids": [
+        "CHK-save"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "target_values": {}
+    },
+    {
+      "obligation_id": "OBL-persist",
+      "purpose": "Integrated restart behavior before merge.",
+      "scope": "integrated_feature",
+      "stage": "pre_merge",
+      "subject_rule": "The exact wheel named by its SHA-256",
+      "check_ids": [
+        "CHK-boot",
+        "CHK-save",
+        "CHK-restart"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "target_values": {},
+      "required_check_ids": [
+        "CHK-boot",
+        "CHK-save",
+        "CHK-restart"
+      ]
+    },
+    {
+      "obligation_id": "OBL-persist-landed",
+      "purpose": "Integrated restart behavior on the landed build.",
+      "scope": "integrated_feature",
+      "stage": "landed",
+      "subject_rule": "The exact wheel named by its SHA-256",
+      "check_ids": [
+        "CHK-boot",
+        "CHK-save",
+        "CHK-restart"
+      ],
+      "expected_verdict": "passed",
+      "expected_witness": null,
+      "target_values": {},
+      "required_check_ids": [
+        "CHK-boot",
+        "CHK-save",
+        "CHK-restart"
+      ]
+    },
+    {
+      "obligation_id": "OBL-persist-control",
+      "purpose": "Negative control on a memory-only build.",
+      "scope": "integrated_feature",
+      "stage": "pre_merge",
+      "subject_rule": "The exact wheel named by its SHA-256",
+      "check_ids": [
+        "CHK-boot",
+        "CHK-save",
+        "CHK-restart"
+      ],
+      "expected_verdict": "failed",
+      "expected_witness": {
+        "check_id": "CHK-restart",
+        "observed": {
+          "found": false,
+          "id": null,
+          "text": null
+        }
+      },
+      "target_values": {},
+      "required_check_ids": [
+        "CHK-boot",
+        "CHK-save",
+        "CHK-restart"
+      ]
+    }
+  ],
+  "questions": []
+}

@@ -135,6 +135,15 @@ effect order before implementation is justified.
 Run bootstrap controls with `python -m unittest discover -s . -p test_qasensei.py -v`.
 See [DESIGN.md](DESIGN.md) for trust, restart and scope boundaries.
 
+## Agent skills
+
+Three independent skill folders guide an agent through
+[planning checks](.agents/skills/qa-sensei-plan/SKILL.md),
+[running an approved plan](.agents/skills/qa-sensei-run/SKILL.md) and
+[verifying evidence offline](.agents/skills/qa-sensei-verify/SKILL.md). See
+[docs/skills.md](docs/skills.md) for prompts, prerequisites, installing one folder
+from a reviewed revision, updates and removal.
+
 ## Development status
 
 See [PROGRESS.md](PROGRESS.md) for implemented capabilities and

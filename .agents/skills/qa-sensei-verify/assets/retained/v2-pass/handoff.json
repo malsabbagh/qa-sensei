@@ -1,0 +1,29 @@
+{
+  "schema": "sensei.qa.handoff/2.0",
+  "task_id": "notes",
+  "suite": "notes-restart",
+  "operation_id": "op-durable",
+  "scope": "integrated_feature",
+  "stage": "pre_merge",
+  "obligation_id": "OBL-persist",
+  "plan_sha256": "39290cbcc0aa1d5d742eb0e6715671122274c8b0bbc089a5553e21e3383d70fa",
+  "oracle_sha256": "b6d90e8c31831b3746e56d90571641825267626ff63c6a5271f60d156506a8e9",
+  "subject_digest": "4db50446cff9799b0229e854420e3f770d83a85688ed994700ed7d06ed15b34d",
+  "expected_artifact_sha256": "7a82c145e6c8c7dcfb16c9a0c79e76c4be26c1f892a03e4784beb9f294d45569",
+  "trusted_policy_sha256": "9fa0ee23a89e456d48658a53d0894dc663b9118a26d8076eacb46efe436d3626",
+  "trusted_policy": {
+    "policy_id": "notes-build-trust",
+    "trusted_producers": [
+      "code-sensei"
+    ],
+    "trusted_builders": [
+      "builder-synthetic"
+    ],
+    "allowed_attestation_prefixes": [
+      "attest://code-sensei/"
+    ],
+    "require_authenticated": true
+  },
+  "candidate": null,
+  "expected_verdict": "passed"
+}

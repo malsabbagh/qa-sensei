@@ -1,0 +1,1 @@
+{"check_id":"CHK-save","effects":[{"count":1,"kind":"fixture_resource","recovery_ref":"fixture-cleanup:CHK-save","status":"unresolved"}],"mode":"unresolved_cleanup","observed":{"saved":true,"text":"buy oat milk"},"status":"passed","subject":"lingering"}

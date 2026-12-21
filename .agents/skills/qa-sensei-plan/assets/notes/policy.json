@@ -1,0 +1,19 @@
+{
+  "schema": "sensei.qa.policy/1.0",
+  "policy_id": "notes-example-policy",
+  "version": "1.0",
+  "allowed_comparators": [
+    "exact_json"
+  ],
+  "allowed_effects": [
+    "offline_venv_install",
+    "local_process_exec",
+    "local_temp_state"
+  ],
+  "revoked_authority_refs": [],
+  "limits": {
+    "max_checks": 8,
+    "max_criteria": 8,
+    "max_obligations": 8
+  }
+}
