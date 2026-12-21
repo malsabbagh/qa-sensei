@@ -373,10 +373,40 @@ class EvidenceV2Tests(unittest.TestCase):
             self.assertNotIn("<script>", md)
             self.assertIn("&lt;script&gt;", md)
 
-            # > 16 top-level refs refused in check_manager_projection
-            too_many = [{"role": f"d{i}", "producer": "p", "media_type": "application/json", "locator": f"d{i}.json", "bytes": 1, "sha256": "a" * 64} for i in range(MAX_TOP_LEVEL_REFS)]
-            proj = check_manager_projection(rep, {"dependencies": too_many})
-            self.assertFalse(proj["representable"])
+            # Exact 16 accepted / 17 refused top-level refs in projection and export_v2.
+            def _mk_ref(role, locator):
+                return {"role": role, "producer": "qasensei", "media_type": "application/json", "locator": locator, "bytes": 1, "sha256": "a" * 64}
+
+            roots = {
+                "report_ref": _mk_ref("report", "report.json"),
+                "manifest_ref": _mk_ref("manifest", "bundle/manifest.json"),
+                "receipt_ref": _mk_ref("receipt", "bundle/receipt.json"),
+                "marker_ref": _mk_ref("marker", "bundle/COMPLETE"),
+            }
+            deps_12 = [_mk_ref(f"d{i}", f"d{i}.json") for i in range(MAX_TOP_LEVEL_REFS - 4)]
+            deps_13 = [*deps_12, _mk_ref("d12", "d12.json")]
+            ok_16 = check_manager_projection(rep, {**roots, "dependencies": deps_12})
+            self.assertTrue(ok_16["representable"])
+            self.assertEqual(ok_16["top_level_ref_count"], 16)
+            self.assertEqual(ok_16["reasons"], [])
+
+            bad_17 = check_manager_projection(rep, {**roots, "dependencies": deps_13})
+            self.assertFalse(bad_17["representable"])
+            self.assertEqual(bad_17["top_level_ref_count"], 17)
+            self.assertEqual(bad_17["reasons"], ["top_level_ref_limit_exceeded"])
+
+            out_17 = root / "out-17"
+            with self.assertRaises(QAError) as ctx_17:
+                export_v2(str(root / "bundle"), str(out_17), extra_dependencies=deps_13)
+            self.assertEqual(ctx_17.exception.code, "top_level_ref_limit_exceeded")
+            self.assertFalse((out_17 / "export.json").exists())
+            self.assertFalse((out_17 / "report.json").exists())
+
+            out_16 = root / "out-16"
+            _, exp_16, _, _ = export_v2(str(root / "bundle"), str(out_16), extra_dependencies=deps_12)
+            self.assertEqual(exp_16["top_level_ref_count"], 16)
+            self.assertEqual(len(exp_16["dependencies"]), 12)
+            self.assertTrue((out_16 / "export.json").is_file())
 
     def test_capabilities_v2_cli_preserves_v1_default(self):
         v1 = json.loads(_cli("capabilities", "--json").stdout)
