@@ -21,6 +21,7 @@ from .common import (
     SCOPES,
     STAGES,
     VERDICTS,
+    canon_no_lf,
     sha256_bytes,
 )
 from .lifecycle import HANDLE_SCHEMA, HANDLE_STATUSES
@@ -765,6 +766,60 @@ DEFS_V2 = {
         "required": ["profile_id", "include_replace", "note_text", "confirmation_text", "routes"],
         "additionalProperties": False,
     },
+    "source-subject-v2": _record(
+        schema=_fixed("sensei.source-subject/2.0"),
+        repository_id={
+            "type": "string",
+            "minLength": 1,
+            "pattern": (
+                r"^(?:(?:https?|ssh|git)://(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+"
+                r"(?::[0-9]{1,5})?(?:/[A-Za-z0-9._-]+)+|"
+                r"git@[A-Za-z0-9.-]+:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*|"
+                r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+)$"
+            ),
+        },
+        base_commit=OID,
+        merge_base_commit=OID,
+        commit=OID,
+        tree=OID,
+        diff_sha256=SHA,
+        dirty=_fixed(False),
+        untracked_sha256=SHA,
+    ),
+    "verification-contract-v2": _record(
+        schema=_fixed("sensei.verification-contract/2.0"),
+        policy_sha256=SHA,
+        suite_id=TEXT,
+        oracle_sha256=SHA,
+        fixture_sha256=SHA,
+        required_roles={
+            "type": "array",
+            "items": _choice("code", "manager", "qa", "review"),
+            "minItems": 1,
+            "maxItems": 4,
+            "uniqueItems": True,
+        },
+    ),
+    "execution-binding-v2": _record(
+        schema=_fixed("sensei.execution-binding/2.0"),
+        component=_choice("manager", "code", "qa", "review"),
+        execution_id=TEXT,
+        workspace_digest=SHA,
+        environment_sha256=SHA,
+        tool_version=TEXT,
+        generation_profile=TEXT,
+    ),
+    "candidate-v2": _record(
+        schema=_fixed("sensei.candidate/2.0"),
+        source_subject=_ref("source-subject-v2"),
+        source_subject_sha256=SHA,
+        verification_contract=_ref("verification-contract-v2"),
+        verification_contract_sha256=SHA,
+        portable_identity_sha256=SHA,
+        execution_binding=_ref("execution-binding-v2"),
+        execution_binding_sha256=SHA,
+        v1_projection_sha256=NULLABLE_SHA,
+    ),
 }
 
 PUBLIC_V2 = (
@@ -788,6 +843,10 @@ PUBLIC_V2 = (
     "installed-package-profile",
     "container-service-profile",
     "browser-journey-profile",
+    "source-subject-v2",
+    "verification-contract-v2",
+    "execution-binding-v2",
+    "candidate-v2",
 )
 
 
@@ -916,9 +975,15 @@ def _validate(schema, value, path):
         ):
             raise InvalidV2(f"{path} has an invalid length")
         prefix = schema.get("prefixItems", [])
+        seen = set() if schema.get("uniqueItems") else None
         for idx, item in enumerate(value):
             child = prefix[idx] if idx < len(prefix) else schema.get("items", {})
             _validate(child, item, f"{path}[{idx}]")
+            if seen is not None:
+                key = canon_no_lf(item)
+                if key in seen:
+                    raise InvalidV2(f"{path} contains duplicate items")
+                seen.add(key)
     if isinstance(value, dict):
         properties = schema.get("properties", {})
         missing = set(schema.get("required", ())) - value.keys()

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:verification-contract-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.verification-contract/2.0"
+    },
+    "policy_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "suite_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "oracle_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "fixture_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "required_roles": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "code",
+          "manager",
+          "qa",
+          "review"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 4,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "schema",
+    "policy_sha256",
+    "suite_id",
+    "oracle_sha256",
+    "fixture_sha256",
+    "required_roles"
+  ],
+  "additionalProperties": false
+}

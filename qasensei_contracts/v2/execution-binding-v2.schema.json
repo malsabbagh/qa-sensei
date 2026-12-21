@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:execution-binding-v2",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.execution-binding/2.0"
+    },
+    "component": {
+      "enum": [
+        "manager",
+        "code",
+        "qa",
+        "review"
+      ]
+    },
+    "execution_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "workspace_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "environment_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tool_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generation_profile": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "schema",
+    "component",
+    "execution_id",
+    "workspace_digest",
+    "environment_sha256",
+    "tool_version",
+    "generation_profile"
+  ],
+  "additionalProperties": false
+}
