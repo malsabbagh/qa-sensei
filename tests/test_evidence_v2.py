@@ -253,34 +253,69 @@ class EvidenceV2Tests(unittest.TestCase):
             # Refuses rendering Markdown inside bundle directory
             _cli("report", "--format", "2", "--bundle", str(bundle), "--render-out", str(bundle / "report.md"), expect=2)
 
-            exp_path = out_dir / "export.json"
-            rep_path = out_dir / "report.json"
-            _cli("export", "--format", "2", "--bundle", str(bundle), "--out", str(exp_path), "--report-out", str(rep_path), "--task-id", "task-qa", "--suite", "notes-v2")
-            exp_bytes = exp_path.read_bytes()
+            transfer = producer / "transfer"
+            receipt = producer / "build-receipt.json"
+            policy = producer / "policy.json"
+            operation_id = json.loads(rep_cli.stdout)["operation_id"]
+            receipt.write_bytes(canon(_build_receipt(op=operation_id)))
+            policy.write_bytes(canon(_trusted_policy()))
+            pins = ("--task-id", "task-qa", "--suite", "notes-v2")
+            _cli(
+                "export", "--format", "2", "--bundle", str(bundle),
+                "--out", str(transfer), "--build-receipt", str(receipt),
+                "--policy", str(policy), *pins,
+            )
+            exp_bytes = (transfer / "export.json").read_bytes()
             exp_sha = sha256_bytes(exp_bytes)
+            explicit_export = out_dir / "export.json"
+            explicit_report = out_dir / "report.json"
+            _cli(
+                "export", "--format", "2", "--bundle", str(bundle),
+                "--out", str(explicit_export), "--report-out", str(explicit_report),
+                "--build-receipt", str(receipt), "--policy", str(policy), *pins,
+            )
+            self.assertEqual(explicit_export.read_bytes(), exp_bytes)
+            self.assertEqual(explicit_report.read_bytes(), (transfer / "report.json").read_bytes())
 
-            # Relocate to a new directory and delete producer completely
+            # Move the completed bundle and exported files, not the producer.
             reloc = root / "offline"
             reloc.mkdir()
             shutil.copytree(bundle, reloc / "bundle")
-            shutil.copy2(exp_path, reloc / "export.json")
-            shutil.copy2(rep_path, reloc / "report.json")
+            shutil.copytree(transfer, reloc / "transfer")
+            shutil.copy2(receipt, reloc / receipt.name)
+            shutil.copy2(policy, reloc / policy.name)
             shutil.rmtree(producer)
 
-            # Double offline verify-export with byte-identical output
+            def retained_files():
+                return {p.relative_to(reloc): p.read_bytes()
+                        for p in reloc.rglob("*") if p.is_file()}
+
+            retained = retained_files()
+            exp_path = reloc / "transfer" / "export.json"
+            rep_path = reloc / "transfer" / "report.json"
+            common = (
+                "--bundle", str(reloc / "bundle"),
+                "--build-receipt", str(reloc / receipt.name),
+                "--policy", str(reloc / policy.name), *pins,
+            )
+            prefix = ("verify-export", "--format", "2")
+            verify = (*prefix, "--export", str(exp_path), *common)
             for _ in range(2):
-                ver = _cli(
-                    "verify-export", "--format", "2",
-                    "--export", str(reloc / "export.json"),
-                    "--export-sha256", exp_sha,
-                    "--bundle", str(reloc / "bundle"),
-                    "--report", str(reloc / "report.json"),
-                    "--task-id", "task-qa", "--suite", "notes-v2",
-                )
+                ver = _cli(*verify, "--export-sha256", exp_sha)
                 self.assertEqual(ver.stdout.encode("utf-8"), exp_bytes)
+                self.assertEqual(retained_files(), retained)
+
+            self.assertEqual(json.loads(rep_path.read_bytes())["verdict"], "passed")
+            self.assertIn("invalid_arguments", _cli(*verify, expect=2).stdout)
+            self.assertIn("export_sha256_mismatch", _cli(
+                *verify, "--export-sha256", "0" * 64, expect=2).stdout)
+            self.assertIn("unsafe_path", _cli(
+                *prefix, "--export", str(exp_path.parent), "--export-sha256",
+                exp_sha, *common, expect=2).stdout)
+            self.assertEqual(retained_files(), retained)
 
             # Linked verification does not mutate original export/report
-            rep_obj = json.loads((reloc / "report.json").read_bytes())
+            rep_obj = json.loads(rep_path.read_bytes())
             ver_path = reloc / "verification.json"
             _, ver_obj = create_linked_verification(
                 export_bytes=exp_bytes,
@@ -303,7 +338,7 @@ class EvidenceV2Tests(unittest.TestCase):
                 build_receipt=_build_receipt(op=rep_obj["operation_id"]),
                 trusted_policy=_trusted_policy(),
             )
-            self.assertEqual((reloc / "export.json").read_bytes(), exp_bytes)
+            self.assertEqual(exp_path.read_bytes(), exp_bytes)
 
     def test_gate_exit_rules_failure_plus_unresolved_cleanup_and_lineage_modes(self):
         with tempfile.TemporaryDirectory() as td:
