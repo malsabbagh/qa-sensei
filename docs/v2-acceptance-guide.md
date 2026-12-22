@@ -7,6 +7,63 @@ v1 exit codes remain unchanged, and the wheel keeps `dependencies = []`.
 
 ## Worked CLI transcript
 
+This sequence runs offline with an installed `qa-sensei`, `python3` and POSIX
+shell tools. Set `QA_SOURCE` to a checkout or unpacked source distribution of the
+installed revision, then run the blocks in order, in one shell, from an empty
+scratch directory.
+
+`fixture-double/1` is a deterministic test double. The sequence demonstrates the
+evidence protocol and says nothing about a real product; the subject, build
+receipt and trust policy are synthetic. For a real service, bind the real profile
+(for example [`container-service/1`](container-service-profile.md)) with its
+pinned artifact digest on a qualified host.
+
+```sh
+sha256() { python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
+
+mkdir qa-producer && cd qa-producer
+cp "$QA_SOURCE"/fixtures/notes-v2/inventory.json "$QA_SOURCE"/fixtures/notes-v2/draft.json \
+  "$QA_SOURCE"/fixtures/notes-v2/approval.json "$QA_SOURCE"/fixtures/notes-v2/policy.json \
+  "$QA_SOURCE"/fixtures/notes-v2/catalog.json .
+
+cat > subject.json <<'EOF'
+{"kind": "service", "label": "B", "source_qualified": false, "candidate_ref": "cand-B",
+ "operation_id": "op-1",
+ "artifact": {"kind": "fixture", "platform": "any", "algorithm": "sha256", "digest_scope": "fixture",
+  "expected_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+EOF
+```
+
+`policy.json` above is the oracle policy. The `--policy` option of `report`,
+`export`, `verify-export` and `gate` takes a different file: the build trust
+policy.
+
+```sh
+cat > build-receipt.json <<'EOF'
+{"schema": "sensei.code.build-receipt/1.0", "producer": "code-sensei", "operation_id": "op-1",
+ "receipt_id": "br-op-1", "plan_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+ "revision": "rev-1", "scope": "integrated_feature", "stage": "pre_merge", "repository": "/repos/notes",
+ "base_commit": "1111111111111111111111111111111111111111",
+ "commit": "2222222222222222222222222222222222222222",
+ "tree": "3333333333333333333333333333333333333333",
+ "diff_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+ "recipe_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+ "materials_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+ "builder_id": "builder-synthetic", "builder_profile": "synthetic/1", "platform": "any",
+ "output_kind": "fixture", "digest_algorithm": "sha256", "digest_scope": "fixture",
+ "output_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "authenticated": true, "attestation_ref": "attest://code-sensei/op-1",
+ "created_at": "2026-12-20T00:00:00Z"}
+EOF
+cat > build-policy.json <<'EOF'
+{"policy_id": "notes-v2-build-trust", "trusted_producers": ["code-sensei"],
+ "trusted_builders": ["builder-synthetic"], "allowed_attestation_prefixes": ["attest://code-sensei/"],
+ "require_authenticated": true}
+EOF
+```
+
+Freeze the oracle, bind one obligation and execute it once:
+
 ```sh
 # 1. Discover v2 schemas, limits, and live profile availability
 qa-sensei capabilities --profiles --json
@@ -18,48 +75,105 @@ qa-sensei oracle-preview --inventory inventory.json --draft draft.json \
 qa-sensei oracle-freeze --inventory inventory.json --draft draft.json \
   --approval approval.json --policy policy.json --catalog catalog.json \
   --out oracle.json --ack-out oracle-ack.json
+ORACLE_SHA="$(sha256 oracle.json)"
 
 # 3. Bind a frozen obligation to an exact execution subject
 qa-sensei bind --oracle oracle.json --oracle-sha256 "$ORACLE_SHA" \
   --obligation OBL-INT-B --scope integrated_feature --stage pre_merge \
-  --run-key run-1 --subject subject.json --profile container-service/1 \
-  --task-id "$TASK_ID" --suite "$SUITE" --out plan.json
+  --run-key run-1 --subject subject.json --profile fixture-double/1 \
+  --task-id notes --suite notes-v2 --out plan.json
+PLAN_SHA="$(sha256 plan.json)"
 
 # 4. Execute once into an exclusively created bundle directory
 qa-sensei run --format 2 --plan plan.json --plan-sha256 "$PLAN_SHA" --out bundle/
+```
 
-# 5. Report, export, verify-export, and gate (read-only, zero redispatch)
+Report and export outside the completed bundle. `--out transfer/` creates that
+directory with `transfer/export.json` and its sibling `transfer/report.json`
+(alternatively, name both files with `--out` and `--report-out`). Neither command
+redispatches a check. Record the export digest now, on the producer.
+
+```sh
+# 5. Report and export (read the bundle only)
 qa-sensei report --format 2 --bundle bundle/ --build-receipt build-receipt.json \
-  --policy policy.json --stage pre_merge --operation-id op-1 \
-  --render-out report.md
+  --policy build-policy.json --stage pre_merge --operation-id op-1 --render-out report.md
 qa-sensei export --format 2 --bundle bundle/ --out transfer/ \
-  --task-id "$TASK_ID" --suite "$SUITE" \
-  --build-receipt build-receipt.json --policy policy.json
-# On the producer, record the digest of the just-created export file.
-EXPORT_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' transfer/export.json)
+  --build-receipt build-receipt.json --policy build-policy.json
+EXPORT_SHA256="$(sha256 transfer/export.json)"
+```
 
-# On the verifier, use the expected digest from the producer's trusted handoff.
-qa-sensei verify-export --format 2 --export transfer/export.json \
-  --export-sha256 "$EXPORT_SHA256" --bundle bundle/ \
-  --task-id "$TASK_ID" --suite "$SUITE" \
-  --build-receipt build-receipt.json --policy policy.json
+Send `$EXPORT_SHA256`, `$PLAN_SHA`, `$ORACLE_SHA` and the expected task, suite,
+operation, obligation, scope and stage with the handoff record, separately from
+the transferred files. Never hash the received `export.json` and pass that value
+back as the expected digest; it would accept a replaced export.
+
+```sh
+# 6. Relocate the evidence. The trust policy is the consumer's own file.
+mkdir ../qa-consumer
+cp -R bundle transfer build-receipt.json ../qa-consumer/
+cp build-policy.json ../qa-consumer/
+cd ../qa-consumer
+```
+
+```sh
+# 7. Verify offline with the retained pins, twice, then gate
+for replay in replay-1.json replay-2.json; do
+  qa-sensei verify-export --format 2 --export transfer/export.json \
+    --export-sha256 "$EXPORT_SHA256" --bundle bundle/ \
+    --build-receipt build-receipt.json --policy build-policy.json \
+    --task-id notes --suite notes-v2 --operation-id op-1 --obligation-id OBL-INT-B \
+    --scope integrated_feature --stage pre_merge \
+    --plan-sha256 "$PLAN_SHA" --oracle-sha256 "$ORACLE_SHA" > "$replay"
+  cmp transfer/export.json "$replay"
+done
 qa-sensei gate --format 2 --bundle bundle/ --build-receipt build-receipt.json \
-  --policy policy.json
+  --policy build-policy.json --operation-id op-1 --stage pre_merge
+```
 
-# 6. Recover leftover owned resources from a durable journal
+Every command above exits `0`. `verify-export` returns the retained export
+bytes and the gate reports `verdict: "passed"` with `lineage_status: "verified"`.
+It also reports `source_qualified: false`, because this subject binds an artifact
+digest and no source candidate. Verification succeeds for an authentic failed
+result too; read `verdict` and gate it. If a plan declares captures, keep `transfer/` outside the completed bundle, carry
+both `transfer/export.json` and its sibling `report.json` along with the bundle,
+build receipt, policy and captures directory, and pass `--captures-dir` to
+`report`, `export`, `verify-export` and `gate` (omitting it leaves
+`optional_captures_status` `absent` on a raw `gate --format 2` call).
+
+## Refusals at verification
+
+Each case exits `2` with a `status: "blocked"` JSON result and leaves the
+evidence unchanged.
+
+| Case | `code` |
+| --- | --- |
+| `--export-sha256` omitted | `invalid_arguments` |
+| Wrong digest, or an altered `export.json` | `export_sha256_mismatch` |
+| `--export` names a directory, such as `transfer/` | `unsafe_path` |
+| `--export` names a missing file | `internal_error` (the message names the path) |
+| `--bundle` names a missing directory | `invalid_bundle` |
+| Receipt and policy that do not reproduce the recorded lineage, such as `--policy` without `--build-receipt` | `provenance_mismatch` |
+
+`verify-export` recomputes lineage only when you pass `--build-receipt`,
+`--policy` or `--verification`. With none of them it returns the producer's
+recorded `lineage_status` without checking it, so pass the consumer's receipt and
+policy whenever lineage matters.
+
+## Recovering owned resources
+
+Only when a receipt or report lists an unresolved obligation whose
+`recovery_ref` names a journal, and you are authorized to remove those resources:
+
+```sh
 qa-sensei reconcile --format 2 --profile installed-package/1 --journal journal.json
 qa-sensei reconcile --format 2 --profile container-service/1 --journal journal.json
 ```
 
-Set `TASK_ID` and `SUITE` from the expected handoff. Keep `transfer/`
-outside the completed bundle and carry both `transfer/export.json` and its
-sibling `report.json` to the verifier along with the bundle, build receipt,
-policy and any captures. Use `--captures-dir` on both commands when captures
-are stored separately. Retain other expected pins with `--handoff` or their
-explicit flags when applicable. Do not compute the expected digest from the
-received export.
+Use the profile and journal path from that obligation; the container form calls
+the local Docker CLI. A missing journal exits `2` with `journal_unreadable`.
+The `fixture-double/1` sequence above creates no journal.
 
-Exit codes for `gate --format 2`:
+## Exit codes for `gate --format 2`
 - `0`: `verdict == "passed"`, clean cleanup, valid proof, verified lineage.
 - `1`: witnessed behavioral failure (`verdict == "failed"`) without holds (when lineage is allowed unverified or verified).
 - `2`: hold or incomplete (`invalid_required_proof`, `tampered_captures`, `unresolved_cleanup`, `lineage_mismatch`, missing lineage when required, or `incomplete` verdict). Failure + unresolved cleanup preserves BOTH `verdict == "failed"` and `cleanup_status == "unresolved"` with exit code `2`.
@@ -67,6 +181,7 @@ Exit codes for `gate --format 2`:
 ## Pin acquisition and staging
 
 - **Oracle pin:** Freeze once with `oracle-freeze` and retain `oracle_sha256` alongside `design_sha256` and `policy_sha256`. Never mutate a frozen oracle; bind a new plan per stage (`pre_merge` vs `post_merge`).
+- **Export pin:** Hash the exact `export.json` bytes at production and deliver the value with the expected handoff, apart from the files. `verify-export` requires it as `--export-sha256`.
 - **Build receipt pin (Code `#100`):** Pass the exact stage-matched `sensei.code.build-receipt/1.0`. Reusing a `pre_merge` receipt for `post_merge` fails with `lineage_status: "mismatch"` even when `output_sha256` bytes are identical.
 - **Artifact pin:**
   - `installed-package/1` pins `expected_wheel_sha256` and `lock_path`.

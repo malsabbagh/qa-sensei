@@ -3,12 +3,15 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
+from qasensei_v2.contracts import validate_v2
 from qasensei_v2.common import (
     MAX_CHECKS,
     MAX_TOP_LEVEL_REFS,
@@ -37,6 +40,7 @@ from qualify_invoice import CLI
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTES_V2 = ROOT / "fixtures" / "notes-v2"
+GUIDE = ROOT / "docs" / "v2-acceptance-guide.md"
 
 
 def _load(name):
@@ -453,6 +457,143 @@ class EvidenceV2Tests(unittest.TestCase):
         # Schema v2 CLI
         sv2 = json.loads(_cli("schema", "--format", "2", "export-v2").stdout)
         self.assertEqual(sv2["$id"], "urn:qasensei:schema:2.0:export-v2")
+
+
+def _guide_section(heading):
+    return GUIDE.read_text(encoding="utf-8").split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def _guide_blocks(heading):
+    return re.findall(r"^```sh\n(.*?)^```$", _guide_section(heading), re.DOTALL | re.MULTILINE)
+
+
+def _guide_commands(blocks):
+    """Published qa-sensei invocations (continuation lines joined) as argument lists."""
+    lines = "".join(blocks).replace("\\\n", " ").splitlines()
+    return [shlex.split(line) for line in lines if line.strip().startswith("qa-sensei ")]
+
+
+def _tree(root):
+    return {
+        str(path.relative_to(root)): sha256_bytes(path.read_bytes()) if path.is_file() else None
+        for path in sorted(root.rglob("*"))
+    }
+
+
+class PublishedWalkthroughTests(unittest.TestCase):
+    """Run the shell blocks of docs/v2-acceptance-guide.md unchanged against the installed wheel."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        (self.root / "home").mkdir()
+        self.blocks = _guide_blocks("Worked CLI transcript")
+        (self.verify_at,) = [i for i, block in enumerate(self.blocks) if "qa-sensei verify-export" in block]
+        self.env = {
+            "HOME": str(self.root / "home"),
+            "LC_ALL": "C",
+            "PATH": os.pathsep.join([str(CLI.parent), str(Path(sys.executable).parent), "/usr/bin", "/bin"]),
+            "QA_SOURCE": str(ROOT),
+        }
+
+    def _run(self, argv, cwd, **env):
+        return subprocess.run(argv, cwd=cwd, env={**self.env, **env}, capture_output=True, text=True, timeout=120)
+
+    def _sh(self, blocks, cwd, **env):
+        return self._run(["/bin/sh", "-c", "set -eu\n" + "".join(blocks)], cwd, **env)
+
+    def _produce(self, blocks):
+        """Run every block before verification, then remove the producer directory."""
+        keep_pins = 'printf "%s\\n" "$ORACLE_SHA" "$PLAN_SHA" "$EXPORT_SHA256" > ../pins\n'
+        proc = self._sh([*blocks[: self.verify_at], keep_pins], self.root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        names = ("ORACLE_SHA", "PLAN_SHA", "EXPORT_SHA256")
+        pins = dict(zip(names, (self.root / "pins").read_text(encoding="ascii").split(), strict=True))
+        shutil.rmtree(self.root / "qa-producer")
+        return pins, self.root / "qa-consumer"
+
+    def _verify_and_gate(self, blocks, consumer, pins):
+        """Run the published verification block; only the two replay files may appear."""
+        export_bytes = (consumer / "transfer" / "export.json").read_bytes()
+        self.assertEqual(sha256_bytes(export_bytes), pins["EXPORT_SHA256"])
+        before = _tree(consumer)
+        proc = self._sh(blocks[self.verify_at:], consumer, **pins)
+        after = _tree(consumer)
+        for replay in ("replay-1.json", "replay-2.json"):
+            self.assertEqual((consumer / replay).read_bytes(), export_bytes, proc.stdout + proc.stderr)
+            del after[replay]
+        self.assertEqual(after, before)
+        self.assertEqual(sorted(os.listdir(self.root)), ["home", "pins", "qa-consumer"])
+        self.assertEqual(os.listdir(self.root / "home"), [])
+        gate = json.loads(proc.stdout.splitlines()[-1])
+        self.assertEqual(gate["exit_code"], proc.returncode, proc.stderr)
+        return json.loads(export_bytes), gate
+
+    def test_published_sequence_verifies_twice_after_relocation(self):
+        pins, consumer = self._produce(self.blocks)
+        validate_v2("build-receipt", json.loads((consumer / "build-receipt.json").read_bytes()))
+        export, gate = self._verify_and_gate(self.blocks, consumer, pins)
+        self.assertEqual(export["verdict"], "passed")
+        self.assertEqual((export["task_id"], export["suite"]), ("notes", "notes-v2"))
+        self.assertEqual(
+            (gate["exit_code"], gate["verdict"], gate["lineage_status"], gate["source_qualified"]),
+            (0, "passed", "verified", False),
+        )
+
+    def test_published_sequence_preserves_an_authentic_failed_verdict(self):
+        blocks = [block.replace('"label": "B"', '"label": "faulty-memory"') for block in self.blocks]
+        self.assertNotEqual(blocks, self.blocks)
+        pins, consumer = self._produce(blocks)
+        export, gate = self._verify_and_gate(blocks, consumer, pins)
+        self.assertEqual(export["verdict"], "failed")
+        self.assertEqual((gate["exit_code"], gate["verdict"]), (1, "failed"))
+
+    def test_published_verification_refuses_missing_or_wrong_digest_and_wrong_path(self):
+        pins, consumer = self._produce(self.blocks)
+        (command,) = [c for c in _guide_commands([self.blocks[self.verify_at]]) if c[1] == "verify-export"]
+        argv = [str(CLI), *(pins.get(arg.lstrip("$"), arg) for arg in command[1 : command.index(">")])]
+
+        def replaced(option, value):
+            index = argv.index(option)
+            return [*argv[: index + 1], value, *argv[index + 2 :]]
+
+        def dropped(option):
+            index = argv.index(option)
+            return [*argv[:index], *argv[index + 2 :]]
+
+        altered = consumer / "transfer" / "altered.json"
+        altered.write_bytes((consumer / "transfer" / "export.json").read_bytes() + b" ")
+        cases = {
+            "missing digest": (dropped("--export-sha256"), "invalid_arguments"),
+            "wrong digest": (replaced("--export-sha256", "0" * 64), "export_sha256_mismatch"),
+            "altered export": (replaced("--export", "transfer/altered.json"), "export_sha256_mismatch"),
+            "export directory": (replaced("--export", "transfer/"), "unsafe_path"),
+            "missing export": (replaced("--export", "transfer/missing.json"), "internal_error"),
+            "missing bundle": (replaced("--bundle", "missing-bundle/"), "invalid_bundle"),
+            "policy without receipt": (dropped("--build-receipt"), "provenance_mismatch"),
+        }
+        before = _tree(consumer)
+        for name, (args, code) in cases.items():
+            with self.subTest(name):
+                proc = self._run(args, consumer)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                result = json.loads(proc.stdout)
+                self.assertEqual((result["status"], result["code"]), ("blocked", code))
+        self.assertEqual(_tree(consumer), before)
+        rows = _guide_section("Refusals at verification").split("| --- | --- |\n", 1)[1]
+        documented = set(re.findall(r"\| `(\w+)`", rows))
+        self.assertEqual(documented, {code for _, code in cases.values()})
+
+    def test_published_recovery_commands_parse_and_need_a_retained_journal(self):
+        commands = _guide_commands(_guide_blocks("Recovering owned resources"))
+        self.assertEqual(
+            [c[c.index("--profile") + 1] for c in commands], ["installed-package/1", "container-service/1"]
+        )
+        for command in commands:
+            proc = self._run([str(CLI), *command[1:]], self.root)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["code"], "journal_unreadable")
 
 
 if __name__ == "__main__":
