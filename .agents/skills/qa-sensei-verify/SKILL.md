@@ -68,12 +68,18 @@ export.
 
 ## Workflow
 
-1. Run `verify-export` with every retained pin, the captures directory when the plan declares
-   captures, and for v2 the build receipt and trust policy. Exit 0 returns the original export
-   bytes: the evidence is authentic relative to your pins. Its verdict can still be `failed`.
-2. Only then gate the bundle with the same receipt, policy, captures and stage. Exit 0 pass,
-   1 witnessed failure without holds, 2 incomplete, held or invalid. A failure with unresolved
-   cleanup keeps both facts and exits 2.
+1. Run `verify-export` with every retained pin, `--captures-dir` whenever the plan or receipt
+   declares captures, and for v2 the build receipt and trust policy. Exit 0 returns the
+   original export bytes: the evidence is authentic relative to your pins. Its verdict can still
+   be `failed`.
+2. Only then gate the bundle with the same receipt, policy, `--captures-dir` and stage. Before
+   claiming a pass, check capture declarations in both `plan.json` and `receipt.json`: if any
+   declared capture has `optional: false` and `--captures-dir` was omitted, missing, empty,
+   altered, symlinked or contains unexpected files, stop with a hold even if raw
+   `qa-sensei gate --format 2` exits 0 with `optional_captures_status` `absent`. Leave
+   undeclared or optional-only capture rules unchanged. Exit 0 pass, 1 witnessed failure
+   without holds, 2 incomplete, held or invalid. A failure with unresolved cleanup keeps both
+   facts and exits 2.
 3. Answer separately:
    - Integrity: did `verify-export` pass against independent pins?
    - Behavior: verdict, failed or blocked checks, observed values.
@@ -92,8 +98,10 @@ export.
 - Never repair evidence, add files inside a bundle, substitute a new digest or rerun checks.
 - Never put any output inside a bundle. `verify-export --verification-out` does not refuse such a
   path, and the sealed bundle then fails every read.
-- Always pass `--captures-dir` when captures are declared; a v2 gate without it does not hold on
-  them.
+- Always pass `--captures-dir` through `report`, `export`, `verify-export` and `gate` when
+  the plan or receipt declares captures; a raw v2 `gate` without it exits 0 with
+  `optional_captures_status` `absent` even when a declared capture has `optional: false`. Treat
+  that as a hold until the captures are supplied and verified.
 - Do not add `--allow-unverified-lineage` unless the reviewer's policy explicitly allows it.
 
 ## Failures

@@ -196,6 +196,18 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
     args = parser.parse_args()
     work, out = args.work.resolve(), args.out.resolve()
+    if out.exists():
+        if not out.is_dir():
+            raise SystemExit(f"refused: --out is not a directory: {out}")
+        if any(out.iterdir()):
+            raise SystemExit(f"refused: --out already exists and is non-empty: {out}")
+        raise SystemExit(f"refused: --out already exists: {out}")
+    if work.exists():
+        if not work.is_dir():
+            raise SystemExit(f"refused: --work is not a directory: {work}")
+        if any(work.iterdir()):
+            raise SystemExit(f"refused: --work already exists and is non-empty: {work}")
+        raise SystemExit(f"refused: --work already exists: {work}")
     work.mkdir(parents=True)
     out.mkdir(parents=True)
     make_v1(work, out, "v1-pass", "fix")

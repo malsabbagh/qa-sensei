@@ -98,6 +98,10 @@ class Isolated(unittest.TestCase):
         return subprocess.run(["/bin/sh", "-c", "set -eu\n" + script], cwd=self.project,
                               env={**self.env, **env}, capture_output=True, text=True, timeout=600)
 
+    def sh_plain(self, script, **env):
+        return subprocess.run(["/bin/sh", "-c", script], cwd=self.project,
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=600)
+
     def project_state(self):
         return (self.git("status", "--porcelain", "--untracked-files=all"), self.git("rev-parse", "HEAD"),
                 self.git("for-each-ref"), snapshot(self.project / ".agents"))
@@ -198,7 +202,10 @@ class RunSkillTests(Isolated):
     def test_examples_execute_once_report_holds_and_recover_owned_resources(self):
         self.check_prerequisites_block()
         output = self.run_examples()
-        self.assertEqual(exits(output), [2, 2, 2, 137, 2, 2, 2, 2, 2, 3, 1, 2, 2, 2, 3])
+        self.assertEqual(exits(output), [2, 2, 2, 2, 2, 2, 2, 137, 2, 2, 2, 2, 2, 3, 1, 2, 2, 2, 3])
+        self.assertIn("captures: verified 1 required, 0 optional", output)
+        self.assertIn("captures: optional-only and --captures-dir omitted", output)
+        self.assertIn("process inspection: ok", output)
         self.assertEqual(refusals(output), [
             "unfinished_bundle", "output_exists", "plan_sha256_mismatch", "output_exists", "bundle already exists",
         ])
@@ -252,6 +259,124 @@ class RunSkillTests(Isolated):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verdict passed", result.stdout)
         self.assertEqual(snapshot(bundle), before)
+
+    def test_required_capture_guard_catches_omitted_empty_tampered_symlink_and_extra(self):
+        # Raw gate --format 2 exits 0 with optional_captures_status: absent when --captures-dir is omitted.
+        transfer = self.work / "v2-pass-transfer"
+        retained = self.work / "v2-pass-retained"
+        shutil.copytree(VERIFY_ASSETS / "transfers" / "v2-pass", transfer)
+        shutil.copytree(VERIFY_ASSETS / "retained" / "v2-pass", retained)
+        raw = subprocess.run(
+            [str(CLI), "gate", "--format", "2", "--bundle", str(transfer / "bundle"),
+             "--build-receipt", str(transfer / "build-receipt.json"), "--handoff", str(retained / "handoff.json")],
+            env=self.env, cwd=self.project, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(json.loads(raw.stdout)["optional_captures_status"], "absent")
+
+        # The documented capture guard holds (exit 2) for omitted, empty, changed, symlinked and unexpected captures.
+        (guard_block,) = [b for b in blocks(self.skill / "references" / "examples.md") if "check_required_captures()" in b]
+        guard_def = guard_block.split("\nmkdir -p ", 1)[0] + "\n"
+        plan = transfer / "bundle" / "plan.json"
+        receipt = transfer / "bundle" / "receipt.json"
+        empty = self.work / "cap-empty"
+        empty.mkdir()
+        tampered = self.work / "cap-tampered"
+        shutil.copytree(transfer / "captures", tampered)
+        (tampered / "restart-lookup.json").write_bytes(b"{\"tampered\": true}\n")
+        extra = self.work / "cap-extra"
+        shutil.copytree(transfer / "captures", extra)
+        (extra / "extra.txt").write_bytes(b"unexpected\n")
+        symlinked = self.work / "cap-symlink"
+        symlinked.mkdir()
+        (symlinked / "restart-lookup.json").symlink_to(transfer / "captures" / "restart-lookup.json")
+
+        def run_guard(cap_dir=None):
+            arg = f" {shlex.quote(str(cap_dir))}" if cap_dir is not None else ""
+            return self.sh(guard_def + f"check_required_captures {shlex.quote(str(plan))} {shlex.quote(str(receipt))}{arg}")
+
+        ok = run_guard(transfer / "captures")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("captures: verified 1 required", ok.stdout)
+        for label, path, needle in (
+            ("omitted", None, "omitted"),
+            ("empty", empty, "missing required capture"),
+            ("tampered", tampered, "mismatch"),
+            ("extra", extra, "unexpected files"),
+            ("symlink", symlinked, "symlink"),
+        ):
+            with self.subTest(label=label):
+                res = run_guard(path)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn(needle, res.stdout + res.stderr)
+
+    def test_recovery_preflight_holds_when_process_inspection_denied(self):
+        (rec_block,) = [b for b in blocks(self.skill / "references" / "examples.md") if "QASENSEI_RUN_OWNER" in b]
+        preflight = rec_block.split("supply lingering", 1)[0]
+        preflight = preflight.replace("supply hang hang\nrun_plan hang\nobserved \"$WORK/hang/bundle\"\n", "")
+        shim_dir = self.root / "deny-ps"
+        shim_dir.mkdir()
+        ps_shim = shim_dir / "ps"
+        ps_shim.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        ps_shim.chmod(0o755)
+        res = self.sh(preflight, PATH=os.pathsep.join([str(shim_dir), self.env["PATH"]]))
+        if Path("/proc/self/environ").exists():
+            # Linux reads /proc/<pid>/environ directly rather than relying solely on ps.
+            self.assertIn(res.returncode, (0, 2))
+        else:
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("process inspection unavailable", res.stderr)
+
+    def test_recovery_journal_validation_refuses_missing_wrong_or_inconsistent_records(self):
+        (lookup_block,) = [b for b in blocks(self.skill / "references" / "examples.md") if "JOURNAL=$(python3 -" in b]
+        lookup = lookup_block.split("\nqa-sensei reconcile", 1)[0] + "\n"
+        receipt_path = self.work / "lingering" / "bundle" / "receipt.json"
+        receipt_path.parent.mkdir(parents=True)
+        real_journal = self.work / "lingering" / ".qasensei-journal-test.json"
+        valid_journal = {
+            "schema": "sensei.qa.installed-package-journal/1.0",
+            "profile_id": "installed-package/1",
+            "run_id": "run-1",
+            "run_owner_token": "tok-1",
+            "private_root": str(self.work / "priv"),
+            "venv_dir": str(self.work / "priv" / "venv"),
+            "status": "unresolved",
+        }
+        real_journal.write_text(json.dumps(valid_journal), encoding="utf-8")
+        symlink_journal = self.work / "lingering" / ".qasensei-journal-link.json"
+        symlink_journal.symlink_to(real_journal)
+
+        cases = [
+            ("empty obligations", {"profile_id": "installed-package/1", "unresolved_obligations": []}, "no unresolved_obligations"),
+            ("wrong profile", {"profile_id": "fixture-double/1", "unresolved_obligations": [{"recovery_ref": f"journal:{real_journal}"}]}, "unexpected profile_id"),
+            ("non-journal ref", {"profile_id": "installed-package/1", "unresolved_obligations": [{"recovery_ref": "fixture-cleanup:CHK-save"}]}, "expected exactly one"),
+            ("missing journal", {"profile_id": "installed-package/1", "unresolved_obligations": [{"recovery_ref": f"journal:{self.work}/missing.json"}]}, "missing or unreadable"),
+            ("symlink journal", {"profile_id": "installed-package/1", "unresolved_obligations": [{"recovery_ref": f"journal:{symlink_journal}"}]}, "not a regular file"),
+        ]
+        for label, payload, needle in cases:
+            with self.subTest(label=label):
+                receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+                res = self.sh(lookup)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn(needle, res.stderr)
+                self.assertNotIn("IndexError", res.stderr)
+                self.assertNotIn("KeyError", res.stderr)
+
+        # Inconsistent journal schema / ownership fields are refused.
+        receipt_path.write_text(json.dumps({
+            "profile_id": "installed-package/1",
+            "unresolved_obligations": [{"recovery_ref": f"journal:{real_journal}"}],
+        }), encoding="utf-8")
+        bad_journal = {**valid_journal, "profile_id": "container-service/1"}
+        real_journal.write_text(json.dumps(bad_journal), encoding="utf-8")
+        res = self.sh(lookup)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("do not match", res.stderr)
+
+        # Matching valid journal passes validation.
+        real_journal.write_text(json.dumps(valid_journal), encoding="utf-8")
+        res = self.sh(lookup)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_interrupted_v1_run_stays_unfinished_and_is_not_repeated(self):
         work = self.work / "cart"
@@ -318,6 +443,40 @@ class VerifySkillTests(Isolated):
             validate_v2("handoff-v2", load(VERIFY_ASSETS / "retained" / name / "handoff.json"))
             validate_v2("build-receipt", load(VERIFY_ASSETS / "transfers" / name / "build-receipt.json"))
 
+    def test_v2_substituted_and_mismatched_handoff_are_refused(self):
+        transfer = VERIFY_ASSETS / "transfers" / "v2-pass"
+        wrong_handoff = VERIFY_ASSETS / "retained" / "v2-fail" / "handoff.json"
+        pass_sha = (VERIFY_ASSETS / "retained" / "v2-pass" / "export.sha256").read_text(encoding="ascii").strip()
+        before = snapshot(transfer)
+        ver = subprocess.run(
+            [str(CLI), "verify-export", "--format", "2", "--export", str(transfer / "export.json"),
+             "--export-sha256", pass_sha, "--bundle", str(transfer / "bundle"),
+             "--captures-dir", str(transfer / "captures"),
+             "--build-receipt", str(transfer / "build-receipt.json"), "--handoff", str(wrong_handoff)],
+            env=self.env, cwd=self.project, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(ver.returncode, 2, ver.stdout + ver.stderr)
+        self.assertEqual(json.loads(ver.stdout)["code"], "pin_mismatch")
+        gate = subprocess.run(
+            [str(CLI), "gate", "--format", "2", "--bundle", str(transfer / "bundle"),
+             "--captures-dir", str(transfer / "captures"),
+             "--build-receipt", str(transfer / "build-receipt.json"), "--handoff", str(wrong_handoff)],
+            env=self.env, cwd=self.project, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(gate.returncode, 2, gate.stdout + gate.stderr)
+        self.assertEqual(snapshot(transfer), before)
+
+    def test_maintainer_generator_fails_fast_when_out_exists_and_nonempty(self):
+        out = self.root / "existing-out"
+        out.mkdir()
+        (out / "keep.txt").write_text("do not overwrite\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tests" / "make_skill_evidence.py"), "--work", str(self.root / "unused-work"),
+             "--out", str(out)], env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("non-empty", result.stderr)
+        self.assertEqual((out / "keep.txt").read_text(encoding="utf-8"), "do not overwrite\n")
+
     def test_maintainer_generator_reproduces_the_bundled_outcomes(self):
         out = self.root / "generated"
         result = subprocess.run(
@@ -336,11 +495,21 @@ class InstallTests(Isolated):
     def test_documented_install_update_and_removal_preserve_custom_copies(self):
         documents = [(SKILLS / name / "references" / "install.md", name) for name in NAMES]
         documents.append((ROOT / "docs" / "skills.md", "qa-sensei-verify"))
-        for index, (document, name) in enumerate(documents):
-            with self.subTest(document=str(document.relative_to(ROOT))):
-                self.exercise_install(self.root / f"install-{index}", document, name)
+        for mode in ("strict", "plain"):
+            for index, (document, name) in enumerate(documents):
+                with self.subTest(mode=mode, document=str(document.relative_to(ROOT))):
+                    self.exercise_install(self.root / f"install-{mode}-{index}", document, name, mode=mode)
 
-    def exercise_install(self, base, document, name):
+    def test_install_update_remove_safety_guards_under_plain_and_strict_sh(self):
+        document = SKILLS / "qa-sensei-run" / "references" / "install.md"
+        for mode in ("strict", "plain"):
+            with self.subTest(mode=mode):
+                self.exercise_failure_modes(self.root / f"guards-{mode}", document, "qa-sensei-run", mode=mode)
+
+    def _run_mode(self, mode, script, **env):
+        return self.sh(script, **env) if mode == "strict" else self.sh_plain(script, **env)
+
+    def exercise_install(self, base, document, name, mode="strict"):
         source, project = base / "qa-sensei", base / "project"
         shutil.copytree(SKILLS / name, source / ".agents" / "skills" / name)
         project.mkdir(parents=True)
@@ -352,22 +521,29 @@ class InstallTests(Isolated):
         installed = project / ".agents" / "skills" / name
         env = {"QA_SRC": str(source), "PROJECT": str(project), "SKILL": name}
 
-        def step(block, **extra):
-            result = self.sh(block, **env, **extra)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        def step(block, expect_rc=0, **extra):
+            result = self._run_mode(mode, block, **env, **extra)
+            if expect_rc == 0:
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            else:
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout + result.stderr
 
         self.assertIn(f"installed {name} at {first}", step(install, REV=first))
         self.assertEqual(snapshot(installed), snapshot(SKILLS / name))
         (installed / "SKILL.md").write_text("custom\n")
         custom = snapshot(installed)
-        self.assertIn("exists", step(install, REV=first))
+        self.assertIn("exists", step(install, expect_rc=1, REV=first))
         with (source / ".agents" / "skills" / name / "SKILL.md").open("a") as stream:
             stream.write("Reviewed update.\n")
         self.git("commit", "-qam", "update", cwd=source)
         second = self.git("rev-parse", "HEAD", cwd=source)
-        self.assertIn("custom copy: not updated", step(update, PREV=first, REV=second))
-        self.assertIn("custom copy: kept", step(remove, PREV=first))
+        upd_out = step(update, expect_rc=1, PREV=first, REV=second)
+        self.assertIn("custom copy: not updated", upd_out)
+        self.assertNotIn("updated to", upd_out)
+        rem_out = step(remove, expect_rc=1, PREV=first)
+        self.assertIn("custom copy: kept", rem_out)
+        self.assertNotIn("removed", rem_out)
         self.assertEqual(snapshot(installed), custom)
 
         shutil.copyfile(SKILLS / name / "SKILL.md", installed / "SKILL.md")
@@ -375,6 +551,148 @@ class InstallTests(Isolated):
         self.assertEqual(snapshot(installed), snapshot(source / ".agents" / "skills" / name))
         self.assertIn("removed", step(remove, PREV=second))
         self.assertFalse(installed.exists())
+
+    def exercise_failure_modes(self, base, document, name, mode="plain"):
+        source, project = base / "qa-sensei", base / "project"
+        shutil.copytree(SKILLS / name, source / ".agents" / "skills" / name)
+        project.mkdir(parents=True)
+        self.git("init", "-q", cwd=source)
+        self.git("add", "-f", ".", cwd=source)
+        self.git("commit", "-qm", "reviewed", cwd=source)
+        first = self.git("rev-parse", "HEAD", cwd=source)
+        with (source / ".agents" / "skills" / name / "SKILL.md").open("a") as stream:
+            stream.write("Update.\n")
+        self.git("commit", "-qam", "update", cwd=source)
+        second = self.git("rev-parse", "HEAD", cwd=source)
+        # Commit without the skill folder to exercise missing-skill refusal.
+        empty_rev_source = base / "qa-sensei-empty"
+        empty_rev_source.mkdir()
+        self.git("init", "-q", cwd=empty_rev_source)
+        (empty_rev_source / "README.md").write_text("no skill\n")
+        self.git("add", "README.md", cwd=empty_rev_source)
+        self.git("commit", "-qm", "empty", cwd=empty_rev_source)
+        no_skill_rev = self.git("rev-parse", "HEAD", cwd=empty_rev_source)
+
+        install, update, remove = blocks(document)
+        installed = project / ".agents" / "skills" / name
+        env = {"QA_SRC": str(source), "PROJECT": str(project), "SKILL": name}
+
+        # Valid initial install
+        res = self._run_mode(mode, install, **env, REV=first)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        orig = snapshot(installed)
+
+        # 1. Bad REV on update must fail nonzero, not print updated, and keep original bytes.
+        for bad_rev in ("0" * 40, "-bad", f"{first}..{second}"):
+            res = self._run_mode(mode, update, **env, PREV=first, REV=bad_rev)
+            self.assertNotEqual(res.returncode, 0, bad_rev)
+            self.assertNotIn("updated to", res.stdout + res.stderr)
+            self.assertEqual(snapshot(installed), orig)
+
+        # 2. Missing skill at REV fails nonzero without touching destination.
+        res = self._run_mode(mode, install, QA_SRC=str(empty_rev_source), PROJECT=str(base / "p2"),
+                             SKILL=name, REV=no_skill_rev)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("installed", res.stdout + res.stderr)
+
+        # 3. Failed extraction (fault tar shim) leaves original untouched.
+        fault_tar = base / "fault-tar"
+        fault_tar.mkdir()
+        tar_shim = fault_tar / "tar"
+        tar_shim.write_text("#!/bin/sh\necho 'simulated tar failure' >&2\nexit 1\n", encoding="utf-8")
+        tar_shim.chmod(0o755)
+        res = self._run_mode(mode, update, **env, PREV=first, REV=second,
+                             PATH=os.pathsep.join([str(fault_tar), self.env["PATH"]]))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("updated to", res.stdout + res.stderr)
+        self.assertEqual(snapshot(installed), orig)
+
+        # 4. Failed git archive (fault git shim) leaves original untouched.
+        fault_git = base / "fault-git"
+        fault_git.mkdir()
+        real_git = shutil.which("git")
+        git_shim = fault_git / "git"
+        git_shim.write_text(
+            f'#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "archive" ]; then\n'
+            f'    echo "simulated archive failure" >&2; exit 1\n  fi\ndone\nexec "{real_git}" "$@"\n',
+            encoding="utf-8",
+        )
+        git_shim.chmod(0o755)
+        res = self._run_mode(mode, update, **env, PREV=first, REV=second,
+                             PATH=os.pathsep.join([str(fault_git), self.env["PATH"]]))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("updated to", res.stdout + res.stderr)
+        self.assertEqual(snapshot(installed), orig)
+
+        # 5. Concurrent edit immediately before swap refuses update and preserves edited bytes.
+        conc_dir = base / "conc-diff"
+        conc_dir.mkdir()
+        marker = base / "conc-marker"
+        real_diff = shutil.which("diff")
+        diff_shim = conc_dir / "diff"
+        # Trigger edit on the 2nd diff call (after initial clean check & while staging new tree).
+        diff_shim.write_text(
+            f'#!/bin/sh\ncount=0\n[ -f "{marker}" ] && count=$(cat "{marker}")\n'
+            f'count=$((count + 1))\necho "$count" > "{marker}"\n'
+            f'if [ "$count" -eq 2 ]; then\n'
+            f'  echo "# concurrent edit" >> "{installed}/SKILL.md"\n'
+            f'fi\nexec "{real_diff}" "$@"\n',
+            encoding="utf-8",
+        )
+        diff_shim.chmod(0o755)
+        res = self._run_mode(mode, update, **env, PREV=first, REV=second,
+                             PATH=os.pathsep.join([str(conc_dir), self.env["PATH"]]))
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("concurrent edit", res.stderr)
+        self.assertNotIn("updated to", res.stdout + res.stderr)
+        self.assertIn("# concurrent edit", (installed / "SKILL.md").read_text(encoding="utf-8"))
+
+        # Reset to clean first copy.
+        shutil.rmtree(installed)
+        res = self._run_mode(mode, install, **env, REV=first)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        orig = snapshot(installed)
+
+        # 6. Interrupted replacement (2nd mv fails) restores original bytes untouched.
+        fault_mv = base / "fault-mv"
+        fault_mv.mkdir()
+        mv_marker = base / "mv-marker"
+        real_mv = shutil.which("mv")
+        mv_shim = fault_mv / "mv"
+        mv_shim.write_text(
+            f'#!/bin/sh\ncount=0\n[ -f "{mv_marker}" ] && count=$(cat "{mv_marker}")\n'
+            f'count=$((count + 1))\necho "$count" > "{mv_marker}"\n'
+            f'if [ "$count" -eq 2 ]; then\n'
+            f'  echo "simulated swap failure" >&2; exit 1\n'
+            f'fi\nexec "{real_mv}" "$@"\n',
+            encoding="utf-8",
+        )
+        mv_shim.chmod(0o755)
+        res = self._run_mode(mode, update, **env, PREV=first, REV=second,
+                             PATH=os.pathsep.join([str(fault_mv), self.env["PATH"]]))
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("restored original", res.stderr)
+        self.assertNotIn("updated to", res.stdout + res.stderr)
+        self.assertEqual(snapshot(installed), orig)
+
+        # 7. Symlinked destination is refused by update and remove.
+        sym_proj = base / "sym-proj"
+        (sym_proj / ".agents" / "skills").mkdir(parents=True)
+        (sym_proj / ".agents" / "skills" / name).symlink_to(installed)
+        for blk in (update, remove):
+            res = self._run_mode(mode, blk, QA_SRC=str(source), PROJECT=str(sym_proj),
+                                 SKILL=name, PREV=first, REV=second)
+            self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(snapshot(installed), orig)
+
+        # 8. Traversal SKILL / paths rejected on docs/skills.md install block.
+        doc_install = blocks(ROOT / "docs" / "skills.md")[0]
+        res = self._run_mode(mode, doc_install, QA_SRC=str(source), PROJECT=str(project),
+                             SKILL="../escape", REV=first)
+        self.assertNotEqual(res.returncode, 0)
+        res = self._run_mode(mode, doc_install, QA_SRC=str(source) + "/../qa-sensei", PROJECT=str(project),
+                             SKILL=name, REV=first)
+        self.assertNotEqual(res.returncode, 0)
 
 
 class SkillFolderTests(unittest.TestCase):

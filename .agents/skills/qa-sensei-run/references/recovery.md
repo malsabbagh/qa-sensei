@@ -24,12 +24,21 @@ decision.
   `runtime_profile.journal_path`). It stays `active` after a hard kill, with the temporary
   environment in place. `reconcile` removes exactly what that journal owns. An interrupted run may
   end with a traceback instead of a JSON result.
+- Process inspection visibility is a precondition for claiming clean cleanup. On Linux
+  `/proc/<pid>/environ` and `ps -p <pid>` are read; on macOS `ps eww` is used. If inspection is
+  denied or unavailable, an empty process scan does **not** prove clean shutdown—report a hold
+  and verify visibility before running or accepting cleanup claims.
 
 ## Reconcile
 
-Use only the profile and journal named by the evidence: the `recovery_ref` in an unresolved
-obligation (`journal:<path>`, possibly followed by `#<kind>:<id>`; pass only `<path>`), or the
-journal written beside the interrupted bundle.
+Do not index `unresolved_obligations[0]` unconditionally. First verify `receipt.json` has a
+non-empty `unresolved_obligations` list, confirm `profile_id` matches the expected profile
+(for example `installed-package/1`), extract `recovery_ref` values matching `journal:<path>`
+(stripping any `#<kind>:<id>` fragment so only `<path>` is passed), and confirm the referenced
+file is a regular, non-symlink journal matching the profile schema, identity and ownership
+fields (`run_id`, `run_owner_token`, `private_root`, `venv_dir` for `installed-package/1`). If
+the list is empty, ambiguous, missing a matching `journal:<path>`, unreadable or inconsistent,
+stop and report a hold instead of guessing.
 
 ```text
 qa-sensei reconcile --format 2 --profile installed-package/1 --journal JOURNAL
@@ -44,5 +53,5 @@ qa-sensei reconcile --format 2 --profile container-service/1 --journal JOURNAL
 - `journal_unreadable` or `invalid_journal`: stop and keep the file.
 
 Never kill processes by name, remove directories by guess or run a global prune. Reconciliation
-does not change the bundle: it keeps its recorded verdict and unresolved obligation, and its gate
-still holds.
+does not change the bundle: it keeps its recorded verdict, original failure and unresolved
+obligations, and its gate still holds.

@@ -74,7 +74,7 @@ Then check the handoff. Stop at the first mismatch:
    qa-sensei run --format 2 --plan PLAN --plan-sha256 DIGEST --out NEW_BUNDLE --captures-dir NEW_CAPTURES
    ```
 
-   `--captures-dir` only matters when the plan's profile records captures.
+   Pass `--captures-dir` whenever the plan or its profile declares captures.
 3. Read the outcome. Exit 0 means the run finished, not that it passed: the verdict may be
    `failed` or `incomplete`. Exit 3 means refused before any check, with `not_run` evidence in
    the new bundle. Exit 2 means blocked: bad input, existing path or interrupted run.
@@ -91,9 +91,19 @@ Then check the handoff. Stop at the first mismatch:
    ```text
    qa-sensei report --bundle BUNDLE
    qa-sensei gate --bundle BUNDLE
-   qa-sensei report --format 2 --bundle BUNDLE
-   qa-sensei gate --format 2 --bundle BUNDLE --build-receipt RECEIPT --policy TRUST_POLICY
+   qa-sensei report --format 2 --bundle BUNDLE --captures-dir CAPTURES
+   qa-sensei export --format 2 --bundle BUNDLE --out EXPORT_DIR --captures-dir CAPTURES --build-receipt RECEIPT --policy TRUST_POLICY
+   qa-sensei verify-export --format 2 --export EXPORT_DIR/export.json --export-sha256 EXPORT_SHA256 --bundle BUNDLE --captures-dir CAPTURES --build-receipt RECEIPT --policy TRUST_POLICY
+   qa-sensei gate --format 2 --bundle BUNDLE --captures-dir CAPTURES --build-receipt RECEIPT --policy TRUST_POLICY
    ```
+
+   Carry `--captures-dir` through every applicable `run`, `report`, `export`, `verify-export`
+   and `gate` command whenever the plan or receipt declares captures. Before claiming a pass,
+   check capture declarations in both `plan.json` and `receipt.json`: if any declared capture
+   has `optional: false`, an omitted, missing, empty, altered, symlinked or unexpected capture
+   is a hold even if raw `qa-sensei gate --format 2` exits 0 with
+   `optional_captures_status` `absent`. Undeclared or optional-only capture rules remain
+   unchanged.
 
    `gate` exits 0 pass, 1 fail, 2 incomplete or held. A v2 gate also requires build lineage;
    without a receipt and trust policy it holds with `unverified_lineage`. Do not add
@@ -111,6 +121,11 @@ Then check the handoff. Stop at the first mismatch:
   simulation that the receipt does not mark. It is not container evidence.
 - `browser-journey/1` cannot execute through the CLI: every check is `blocked` with
   `missing_lifecycle_controller`. Report the hold.
+- Required captures (`optional: false` in the plan or receipt) omitted, missing, empty, altered,
+  symlinked or joined by unexpected files are a hold even if raw `qa-sensei gate --format 2`
+  exits 0 with `optional_captures_status` `absent`.
+- If process inspection (`ps` or `/proc/<pid>/environ`) is unavailable or denied, do not infer
+  clean shutdown from an empty process scan; report a hold.
 - A request to inspect an existing bundle runs zero new checks.
 - Do not rerun to turn a failure or hold into a pass. A new execution needs a new decision.
 
@@ -123,8 +138,9 @@ existing output, interrupted runs, unfinished bundles and `reconcile`.
 ## Examples
 
 [references/examples.md](references/examples.md) runs offline: a durable and a memory-only notes
-build (`installed-package/1`), a missing observation, a failure with unresolved cleanup, an
-interrupted run, wrong digest, stale subject, existing bundle, and v1 cart checks.
+build (`installed-package/1`), required-capture verification, a missing observation, a failure
+with process-visibility check and validated recovery, an interrupted run, wrong digest, stale
+subject, existing bundle, and v1 cart checks.
 
 ## Install, update, remove
 
