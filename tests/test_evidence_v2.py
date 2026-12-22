@@ -240,6 +240,19 @@ class EvidenceV2Tests(unittest.TestCase):
         self.assertEqual(res_py3["lineage_status"], "verified")
         self.assertTrue(res_py3["lineage_verified"])
 
+        # Real installed-package/1 and Code build-receipt/1.0 emit kind "python_wheel".
+        res_python_wheel = evaluate_provenance(
+            _wheel_obs("notes_cli-1.0.0-py3-none-any.whl", kind="python_wheel"),
+            {**_wheel_rc("py3-none-any"), "output_kind": "python_wheel"},
+            pol,
+            _wheel_subj("py3-none-any"),
+            "pre_merge",
+            "op-1",
+        )
+        self.assertTrue(res_python_wheel["artifact_match"])
+        self.assertEqual(res_python_wheel["lineage_status"], "verified")
+        self.assertTrue(res_python_wheel["lineage_verified"])
+
         # py2.py3-none-any exact match.
         res_py23 = evaluate_provenance(
             _wheel_obs("notes_cli-1.0.0-py2.py3-none-any.whl"),

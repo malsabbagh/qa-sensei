@@ -46,6 +46,7 @@ _REQUIRED_DERIVATION_FIELDS = (
 _PURE_PYTHON_WHEEL_PLATFORMS = frozenset(
     {"py3-none-any", "py2.py3-none-any", "none-any", "any"}
 )
+_WHEEL_ARTIFACT_KINDS = frozenset({"wheel", "python_wheel"})
 
 
 def _is_nonempty_str(value):
@@ -62,8 +63,8 @@ def _platform_compatible(obs, rc):
     obs_kind = obs.get("kind")
     rc_kind = rc.get("output_kind") or rc.get("kind")
     if (
-        obs_kind == "wheel"
-        and rc_kind == "wheel"
+        obs_kind in _WHEEL_ARTIFACT_KINDS
+        and rc_kind in _WHEEL_ARTIFACT_KINDS
         and rc_platform in _PURE_PYTHON_WHEEL_PLATFORMS
     ):
         details = obs.get("image_details")
