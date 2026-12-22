@@ -197,6 +197,126 @@ class EvidenceV2Tests(unittest.TestCase):
         self.assertEqual(r4["lineage_status"], "verified")
         self.assertTrue(r4["lineage_verified"])
 
+    def test_pure_python_wheel_platform_compatibility(self):
+        pol = _trusted_policy()
+        sha = "a" * 64
+
+        def _wheel_rc(platform="py3-none-any"):
+            return {
+                **_build_receipt(output_sha=sha),
+                "output_kind": "wheel",
+                "platform": platform,
+                "digest_scope": "wheel_archive",
+            }
+
+        def _wheel_subj(platform="py3-none-any"):
+            return {
+                **_subject_meta(),
+                "platform": platform,
+            }
+
+        def _wheel_obs(wheel_filename=None, os_arch="darwin/arm64", kind="wheel", scope="wheel_archive"):
+            obs = {
+                "kind": kind,
+                "os_arch": os_arch,
+                "algorithm": "sha256",
+                "digest_scope": scope,
+                "observed_artifact_sha256": sha,
+            }
+            if wheel_filename is not None:
+                obs["image_details"] = {"wheel_filename": wheel_filename}
+            return obs
+
+        # Pure-Python py3-none-any wheel observed on darwin/arm64 matches py3-none-any.
+        res_py3 = evaluate_provenance(
+            _wheel_obs("notes_cli-1.0.0-py3-none-any.whl"),
+            _wheel_rc("py3-none-any"),
+            pol,
+            _wheel_subj("py3-none-any"),
+            "pre_merge",
+            "op-1",
+        )
+        self.assertTrue(res_py3["artifact_match"])
+        self.assertEqual(res_py3["lineage_status"], "verified")
+        self.assertTrue(res_py3["lineage_verified"])
+
+        # py2.py3-none-any exact match.
+        res_py23 = evaluate_provenance(
+            _wheel_obs("notes_cli-1.0.0-py2.py3-none-any.whl"),
+            _wheel_rc("py2.py3-none-any"),
+            pol,
+            _wheel_subj("py2.py3-none-any"),
+            "pre_merge",
+            "op-1",
+        )
+        self.assertTrue(res_py23["artifact_match"])
+        self.assertEqual(res_py23["lineage_status"], "verified")
+
+        # none-any and any match any -none-any.whl filename.
+        for plat in ("none-any", "any"):
+            res_any = evaluate_provenance(
+                _wheel_obs("notes_cli-1.0.0-py3-none-any.whl"),
+                _wheel_rc(plat),
+                pol,
+                _wheel_subj(plat),
+                "pre_merge",
+                "op-1",
+            )
+            self.assertTrue(res_any["artifact_match"])
+            self.assertEqual(res_any["lineage_status"], "verified")
+
+        # Mismatched py2.py3 wheel vs py3-none-any receipt fails closed.
+        res_tag_mismatch = evaluate_provenance(
+            _wheel_obs("notes_cli-1.0.0-py2.py3-none-any.whl"),
+            _wheel_rc("py3-none-any"),
+            pol,
+            _wheel_subj("py3-none-any"),
+            "pre_merge",
+            "op-1",
+        )
+        self.assertIsNone(res_tag_mismatch["artifact_match"])
+        self.assertEqual(res_tag_mismatch["lineage_status"], "unverified")
+        self.assertEqual(res_tag_mismatch["lineage_reason"], "incomparable_artifact_representation")
+
+        # Platform-specific wheel vs py3-none-any receipt fails closed.
+        res_plat_wheel = evaluate_provenance(
+            _wheel_obs("notes_cli-1.0.0-cp314-cp314-macosx_15_0_arm64.whl"),
+            _wheel_rc("py3-none-any"),
+            pol,
+            _wheel_subj("py3-none-any"),
+            "pre_merge",
+            "op-1",
+        )
+        self.assertIsNone(res_plat_wheel["artifact_match"])
+        self.assertEqual(res_plat_wheel["lineage_status"], "unverified")
+        self.assertEqual(res_plat_wheel["lineage_reason"], "incomparable_artifact_representation")
+
+        # Missing wheel_filename fails closed.
+        res_no_filename = evaluate_provenance(
+            _wheel_obs(None),
+            _wheel_rc("py3-none-any"),
+            pol,
+            _wheel_subj("py3-none-any"),
+            "pre_merge",
+            "op-1",
+        )
+        self.assertIsNone(res_no_filename["artifact_match"])
+        self.assertEqual(res_no_filename["lineage_status"], "unverified")
+        self.assertEqual(res_no_filename["lineage_reason"], "incomparable_artifact_representation")
+
+        # Non-wheel artifact with mismatched os_arch vs platform fails closed.
+        res_non_wheel = evaluate_provenance(
+            _observed(platform="darwin/arm64", scope="image_config"),
+            {**_build_receipt(output_sha=sha), "platform": "py3-none-any"},
+            pol,
+            {**_subject_meta(), "platform": "py3-none-any"},
+            "pre_merge",
+            "op-1",
+        )
+        self.assertIsNone(res_non_wheel["artifact_match"])
+        self.assertEqual(res_non_wheel["lineage_status"], "unverified")
+        self.assertEqual(res_non_wheel["lineage_reason"], "incomparable_artifact_representation")
+
     def test_captures_precedence_tampered_over_absent_and_limits(self):
         with tempfile.TemporaryDirectory() as td:
             caps = Path(td) / "caps"
