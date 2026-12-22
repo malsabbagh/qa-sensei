@@ -43,8 +43,38 @@ _REQUIRED_DERIVATION_FIELDS = (
 )
 
 
+_PURE_PYTHON_WHEEL_PLATFORMS = frozenset(
+    {"py3-none-any", "py2.py3-none-any", "none-any", "any"}
+)
+_WHEEL_ARTIFACT_KINDS = frozenset({"wheel", "python_wheel"})
+
+
 def _is_nonempty_str(value):
     return isinstance(value, str) and bool(value)
+
+
+def _platform_compatible(obs, rc):
+    obs_os_arch = obs.get("os_arch")
+    rc_platform = rc.get("platform")
+    if not _is_nonempty_str(obs_os_arch) or not _is_nonempty_str(rc_platform):
+        return False
+    if obs_os_arch == rc_platform:
+        return True
+    obs_kind = obs.get("kind")
+    rc_kind = rc.get("output_kind") or rc.get("kind")
+    if (
+        obs_kind in _WHEEL_ARTIFACT_KINDS
+        and rc_kind in _WHEEL_ARTIFACT_KINDS
+        and rc_platform in _PURE_PYTHON_WHEEL_PLATFORMS
+    ):
+        details = obs.get("image_details")
+        wheel_filename = details.get("wheel_filename") if isinstance(details, dict) else None
+        if not isinstance(wheel_filename, str) or not wheel_filename.endswith("-none-any.whl"):
+            return False
+        if rc_platform in {"py3-none-any", "py2.py3-none-any"}:
+            return wheel_filename.endswith(f"-{rc_platform}.whl")
+        return True
+    return False
 
 
 def _add_unique(items, value):
@@ -172,7 +202,7 @@ def evaluate_provenance(
             and _is_nonempty_str(obs_alg)
             and _is_nonempty_str(obs_scope)
             and obs_kind == rc_kind
-            and obs_os_arch == rc_platform
+            and _platform_compatible(obs, rc)
             and obs_alg == rc_alg
             and obs_scope == rc_scope
         )
