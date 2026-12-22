@@ -25,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Test repository merge preflight (source only)
+        run: python -I -m unittest discover -s tools -p test_verify_merge_approvals.py -v
       - name: Bootstrap v1 controls
         run: python -m unittest discover -s . -p test_qasensei.py -v
       - name: Build MIT source and wheel distributions
