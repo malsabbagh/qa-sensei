@@ -23,7 +23,7 @@ qa-sensei oracle-freeze --inventory inventory.json --draft draft.json \
 qa-sensei bind --oracle oracle.json --oracle-sha256 "$ORACLE_SHA" \
   --obligation OBL-INT-B --scope integrated_feature --stage pre_merge \
   --run-key run-1 --subject subject.json --profile container-service/1 \
-  --out plan.json
+  --task-id "$TASK_ID" --suite "$SUITE" --out plan.json
 
 # 4. Execute once into an exclusively created bundle directory
 qa-sensei run --format 2 --plan plan.json --plan-sha256 "$PLAN_SHA" --out bundle/
@@ -32,10 +32,17 @@ qa-sensei run --format 2 --plan plan.json --plan-sha256 "$PLAN_SHA" --out bundle
 qa-sensei report --format 2 --bundle bundle/ --build-receipt build-receipt.json \
   --policy policy.json --stage pre_merge --operation-id op-1 \
   --render-out report.md
-qa-sensei export --format 2 --bundle bundle/ --out export.json \
+qa-sensei export --format 2 --bundle bundle/ --out transfer/ \
+  --task-id "$TASK_ID" --suite "$SUITE" \
   --build-receipt build-receipt.json --policy policy.json
-qa-sensei verify-export --format 2 --export export.json --bundle bundle/ \
-  --policy policy.json
+# On the producer, record the digest of the just-created export file.
+EXPORT_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' transfer/export.json)
+
+# On the verifier, use the expected digest from the producer's trusted handoff.
+qa-sensei verify-export --format 2 --export transfer/export.json \
+  --export-sha256 "$EXPORT_SHA256" --bundle bundle/ \
+  --task-id "$TASK_ID" --suite "$SUITE" \
+  --build-receipt build-receipt.json --policy policy.json
 qa-sensei gate --format 2 --bundle bundle/ --build-receipt build-receipt.json \
   --policy policy.json
 
@@ -43,6 +50,14 @@ qa-sensei gate --format 2 --bundle bundle/ --build-receipt build-receipt.json \
 qa-sensei reconcile --format 2 --profile installed-package/1 --journal journal.json
 qa-sensei reconcile --format 2 --profile container-service/1 --journal journal.json
 ```
+
+Set `TASK_ID` and `SUITE` from the expected handoff. Keep `transfer/`
+outside the completed bundle and carry both `transfer/export.json` and its
+sibling `report.json` to the verifier along with the bundle, build receipt,
+policy and any captures. Use `--captures-dir` on both commands when captures
+are stored separately. Retain other expected pins with `--handoff` or their
+explicit flags when applicable. Do not compute the expected digest from the
+received export.
 
 Exit codes for `gate --format 2`:
 - `0`: `verdict == "passed"`, clean cleanup, valid proof, verified lineage.
