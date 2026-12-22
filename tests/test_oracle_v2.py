@@ -140,6 +140,39 @@ class OracleV2Tests(unittest.TestCase):
         with self.assertRaises(QAError):
             oracle_preview(b" " * (DESIGN_CAP + 1), self.draft, self.pol, self.cat)
 
+    def test_open_questions_unapproved_unauthorized_and_changed_fixture_designs(self):
+        # Open questions stay visible without blocking preview, and belong to the approved design.
+        questioned = {**self.draft, "questions": ["Must deleted notes stay unreadable?"]}
+        preview = oracle_preview(self.inv, questioned, self.pol, self.cat)
+        self.assertEqual(preview["questions"], questioned["questions"])
+        self.assertNotEqual(preview["design_sha256"], self.digests["core"]["design_sha256"])
+        for draft, approval, code in (
+            (questioned, self.app, "approval_digest_mismatch"),
+            (self.draft, {**self.app, "decision": "pending"}, "approval_not_granted"),
+        ):
+            with self.assertRaises(QAError) as ctx:
+                oracle_freeze(self.inv, draft, approval, self.pol, self.cat)
+            self.assertEqual(ctx.exception.code, code)
+
+        # A deferral citing no recorded decision is unauthorized.
+        deferred = _load("draft_with_deferral.json")
+        deferred["deferrals"][0]["authority_ref"] = "DEC-unrecorded"
+        refusals = oracle_preview(_load("inventory_with_deferral.json"), deferred, self.pol, self.cat)["refusals"]
+        self.assertIn("stale_authority_ref", {r["code"] for r in refusals})
+
+        # A declared fixture that changed after review cannot be frozen.
+        with tempfile.TemporaryDirectory() as td:
+            seed = Path(td) / "seed.json"
+            seed.write_bytes(b"{}\n")
+            draft = copy.deepcopy(self.draft)
+            draft["checks"][0]["fixture_hashes"] = {"seed.json": sha256_bytes(b"{}\n")}
+            approval = {**self.app, "design_sha256": oracle_preview(self.inv, draft, self.pol, self.cat)["design_sha256"]}
+            oracle_freeze(self.inv, draft, approval, self.pol, self.cat, fixtures_dir=td)
+            seed.write_bytes(b'{"changed": true}\n')
+            with self.assertRaises(QAError) as ctx:
+                oracle_freeze(self.inv, draft, approval, self.pol, self.cat, fixtures_dir=td)
+            self.assertEqual(ctx.exception.code, "fixture_hash_mismatch")
+
     def test_criteria_obligation_and_check_bounds(self):
         # 64 criteria ok, 65 refused
         big_inv = copy.deepcopy(self.inv)

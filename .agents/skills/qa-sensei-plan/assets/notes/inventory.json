@@ -1,0 +1,50 @@
+{
+  "schema": "sensei.qa.inventory/1.0",
+  "initiative_id": "INIT-notes-restart",
+  "criteria": [
+    {
+      "criterion_id": "C-boot",
+      "feature_or_story": "S-install",
+      "owner": "notes-team",
+      "requirement_digest": "896d0456866d3814bd3291adafc67b58ae286d7810d8bea9775544c0c5e8f8e3",
+      "requirement_ref": "REQ-NOTES-C-boot",
+      "scope": "story",
+      "summary": "The packaged notes CLI installs offline and reports notes-cli 1.0.0.",
+      "text_ref": "requirement.md",
+      "waivable": false
+    },
+    {
+      "criterion_id": "C-save",
+      "feature_or_story": "S-save",
+      "owner": "notes-team",
+      "requirement_digest": "896d0456866d3814bd3291adafc67b58ae286d7810d8bea9775544c0c5e8f8e3",
+      "requirement_ref": "REQ-NOTES-C-save",
+      "scope": "story",
+      "summary": "Saving a note returns its ID and the exact saved text.",
+      "text_ref": "requirement.md",
+      "waivable": false
+    },
+    {
+      "criterion_id": "C-restart",
+      "feature_or_story": "F-persist",
+      "owner": "notes-team",
+      "requirement_digest": "896d0456866d3814bd3291adafc67b58ae286d7810d8bea9775544c0c5e8f8e3",
+      "requirement_ref": "REQ-NOTES-C-restart",
+      "scope": "integrated_feature",
+      "summary": "A saved note is readable with the same ID and text by a later process.",
+      "text_ref": "requirement.md",
+      "waivable": false
+    },
+    {
+      "criterion_id": "C-sync",
+      "feature_or_story": "F-persist",
+      "owner": "notes-team",
+      "requirement_digest": "896d0456866d3814bd3291adafc67b58ae286d7810d8bea9775544c0c5e8f8e3",
+      "requirement_ref": "REQ-NOTES-C-sync",
+      "scope": "integrated_feature",
+      "summary": "Notes sync to a second device.",
+      "text_ref": "requirement.md",
+      "waivable": true
+    }
+  ]
+}

@@ -1,5 +1,8 @@
 include LICENSE README.md CONTRIBUTING.md SECURITY.md PROGRESS.md ROADMAP.md
 recursive-include docs *.md
+graft .agents/skills
+global-exclude *.py[cod]
+include tests/test_skills.py tests/make_skill_evidence.py
 include DESIGN.md g34-acceptance.json test_qasensei.py
 recursive-include qasensei_contracts/v1 *.schema.json
 recursive-include qasensei_contracts/v2 *.schema.json

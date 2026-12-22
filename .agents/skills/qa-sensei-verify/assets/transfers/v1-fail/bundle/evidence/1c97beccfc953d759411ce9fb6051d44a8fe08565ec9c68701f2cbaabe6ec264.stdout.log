@@ -1,0 +1,1 @@
+{"version": 1, "status": "passed", "observed": {"total_cents": 475}, "effects": [{"kind": "dispatch_log_append", "count": 1}]}

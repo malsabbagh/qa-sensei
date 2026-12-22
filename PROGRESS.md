@@ -111,6 +111,16 @@ four-CLI workflow.
   - `test (3.11)` ([job `156262463708`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422/job/156262463708)) and `test (3.14)` ([job `156262463719`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422/job/156262463719)): `success`.
 - See [docs/v2-acceptance-guide.md](docs/v2-acceptance-guide.md) for worked CLI transcripts, schema/fixture digests, and simulated vs real qualification boundaries.
 
+## Agent skills (December 21, 2026)
+
+Added independent [plan](.agents/skills/qa-sensei-plan/SKILL.md), [run](.agents/skills/qa-sensei-run/SKILL.md)
+and [verify](.agents/skills/qa-sensei-verify/SKILL.md) folders ([#39](https://github.com/malsabbagh/qa-sensei/issues/39),
+[#40](https://github.com/malsabbagh/qa-sensei/issues/40), [#41](https://github.com/malsabbagh/qa-sensei/issues/41))
+and [docs/skills.md](docs/skills.md). `tests/test_skills.py` runs each folder's documented commands in an
+isolated project against the installed wheel; CI runs it from the source distribution. Local runs used
+macOS arm64 with CPython 3.11.15, 3.13.12 and 3.14.6. Agent selection of the skills and the opt-in
+container and browser profiles are not exercised.
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

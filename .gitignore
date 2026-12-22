@@ -26,3 +26,7 @@ private/
 !fixtures/manager-m1/v1/baseline/bundle/evidence/*.log
 !fixtures/manager-m1/v1/candidate/bundle/evidence/
 !fixtures/manager-m1/v1/candidate/bundle/evidence/*.log
+
+# The verify skill bundles synthetic native logs for offline verification.
+!.agents/skills/qa-sensei-verify/assets/transfers/*/bundle/evidence/
+!.agents/skills/qa-sensei-verify/assets/transfers/*/bundle/evidence/*.log

@@ -1,8 +1,11 @@
 # QASensei pilot
 Part of the four-CLI Sensei family: CodeSensei implements, ReviewSensei reviews,
 ManagerSensei coordinates, and QASensei independently verifies. CodeSensei is the
-new name for TaskAlong; existing `taskalong` command, import and state identities
-remain compatibility contracts until an explicit migration is qualified.
+new name for TaskAlong. Its
+[pre-release cutover](https://github.com/malsabbagh/code-sensei/issues/76) is
+complete: the `taskalong` command, import and state identities have no
+compatibility alias, shim or migration there. QA-Sensei keeps its own `sensei-qa`
+alias and historical evidence.
 
 
 Independent local QA process runner for the four-pillar Sensei pilot. Standalone bootstrap
@@ -131,6 +134,15 @@ effect order before implementation is justified.
 
 Run bootstrap controls with `python -m unittest discover -s . -p test_qasensei.py -v`.
 See [DESIGN.md](DESIGN.md) for trust, restart and scope boundaries.
+
+## Agent skills
+
+Three independent skill folders guide an agent through
+[planning checks](.agents/skills/qa-sensei-plan/SKILL.md),
+[running an approved plan](.agents/skills/qa-sensei-run/SKILL.md) and
+[verifying evidence offline](.agents/skills/qa-sensei-verify/SKILL.md). See
+[docs/skills.md](docs/skills.md) for prompts, prerequisites, installing one folder
+from a reviewed revision, updates and removal.
 
 ## Development status
 

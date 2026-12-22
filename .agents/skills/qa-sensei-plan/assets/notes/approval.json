@@ -1,0 +1,7 @@
+{
+  "schema": "sensei.qa.oracle-approval/1.0",
+  "decision": "approved",
+  "approver": "synthetic-example-reviewer",
+  "approval_ref": "EXAMPLE-notes-restart-1",
+  "design_sha256": "d3281f1bc1e3a50f59c249b88d89f9fa3e308a34ef00a350ba02c55a137d029b"
+}
