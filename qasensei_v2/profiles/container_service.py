@@ -75,7 +75,17 @@ DEFAULT_BUDGETS = {
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _DIGEST_REF_RE = re.compile(r"^(?:.+@)?sha256:([0-9a-f]{64})$")
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Let the default HTTP error handler return the original response.
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 PROFILE_SCHEMA_DEF = {
     "type": "object",
@@ -153,23 +163,72 @@ def detect_host_platform():
     return f"{sys_name}/{arch_map.get(machine, machine)}"
 
 
-def build_profile_descriptor():
-    """Non-destructively probe Docker CLI and host platform for `container-service/1`."""
+def _is_local_docker_host(host):
+    return (
+        isinstance(host, str)
+        and host.startswith("unix:///")
+        and len(host) > len("unix:///")
+        and host == host.strip()
+        and "\x00" not in host
+    )
+
+
+def _inspect_docker_context(docker_bin, *, env, timeout):
+    docker_host = env.get("DOCKER_HOST")
+    if docker_host and not _is_local_docker_host(docker_host):
+        raise LifecycleError("Docker requires a local Unix socket", code="remote_daemon_refused")
+    try:
+        # With no context name, Docker inspects its effective local CLI configuration.
+        proc = subprocess.run(
+            [docker_bin, "context", "inspect", "--format", '[{{json .Name}},{{json .Endpoints.docker.Host}}]'],
+            env=env, capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except FileNotFoundError as exc:
+        raise LifecycleError("docker CLI not found", code="missing_engine") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LifecycleError("docker context inspection timed out", code="docker_timeout") from exc
+    except (OSError, UnicodeError) as exc:
+        raise LifecycleError("could not inspect the Docker context", code="docker_context_unavailable") from exc
+    if proc.returncode != 0:
+        raise LifecycleError("could not inspect the Docker context", code="docker_context_unavailable")
+    try:
+        binding = loads_strict(proc.stdout)
+    except QAError as exc:
+        raise LifecycleError("invalid Docker context response", code="docker_context_unavailable") from exc
+    if not isinstance(binding, list) or len(binding) != 2 or not isinstance(binding[0], str) or not binding[0]:
+        raise LifecycleError("invalid Docker context response", code="docker_context_unavailable")
+    name, host = binding
+    if not _is_local_docker_host(host):
+        raise LifecycleError("Docker requires a local Unix socket", code="remote_daemon_refused")
+    return name, host
+
+
+def _build_profile_descriptor(*, inspect_context):
     missing = []
-    if shutil.which("docker") is None:
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
         missing.append("docker_cli_missing")
+    docker_host = os.environ.get("DOCKER_HOST")
+    if docker_host and not _is_local_docker_host(docker_host):
+        missing.append("remote_docker_host_disallowed")
+    elif docker_bin is not None and inspect_context:
+        try:
+            _inspect_docker_context(docker_bin, env=os.environ.copy(), timeout=2.0)
+        except LifecycleError as exc:
+            if exc.code == "remote_daemon_refused":
+                missing.append("remote_docker_host_disallowed")
+            else:
+                missing.append("docker_context_unavailable")
+    available = not missing
     host_plat = detect_host_platform()
     if host_plat != FIRST_QUALIFICATION_PLATFORM:
         missing.append(f"unqualified_platform:{host_plat}")
-    docker_host = os.environ.get("DOCKER_HOST", "")
-    if docker_host and not docker_host.startswith("unix://"):
-        missing.append("remote_docker_host_disallowed")
     descriptor = {
         "id": PROFILE_ID,
         "version": "1.0.0",
         "installed": True,
-        "qualified": not missing and host_plat == FIRST_QUALIFICATION_PLATFORM,
-        "available": "docker_cli_missing" not in missing and "remote_docker_host_disallowed" not in missing,
+        "qualified": not missing,
+        "available": available,
         "supported_operations": ["plan", "run", "replay", "export", "verify"],
         "missing_prerequisites": missing,
         "effects": [
@@ -193,7 +252,12 @@ def build_profile_descriptor():
     return validate_v2("profile-descriptor", descriptor)
 
 
-PROFILE_DESCRIPTOR = build_profile_descriptor()
+def build_profile_descriptor():
+    """Probe the effective Docker context without contacting its daemon."""
+    return _build_profile_descriptor(inspect_context=True)
+
+
+PROFILE_DESCRIPTOR = _build_profile_descriptor(inspect_context=False)
 
 
 class AmbiguousCreateError(LifecycleError):
@@ -415,16 +479,16 @@ class DockerEngine:
 
     def __init__(self, *, docker_bin="docker"):
         self.docker_bin = docker_bin
+        self._daemon_binding = None
+        self._daemon_binding_lock = threading.Lock()
         self._app_ports = {}
         self._loopback_proxies = {}
 
-    def _assert_local_daemon(self):
-        docker_host = os.environ.get("DOCKER_HOST", "")
-        if docker_host and not docker_host.startswith("unix://"):
-            raise LifecycleError(
-                f"remote Docker daemon refused: {docker_host!r}",
-                code="remote_daemon_refused",
-            )
+    def _bind_daemon(self, binding):
+        with self._daemon_binding_lock:
+            if self._daemon_binding is not None and self._daemon_binding != binding:
+                raise LifecycleError("Docker context or endpoint changed", code="docker_context_changed")
+            self._daemon_binding = binding
 
     def _run(self, args, *, timeout=30.0, allow_fail=False, allow_ambiguous=False):
         """Run a local Docker CLI command.
@@ -433,14 +497,26 @@ class DockerEngine:
         create_container) MUST pass allow_ambiguous=True so timeouts preserve
         durable-journal discovery recovery via AmbiguousCreateError.
         """
-        self._assert_local_daemon()
-        cmd = [self.docker_bin, *args]
+        timeout = max(1.0, float(timeout))
+        deadline = time.monotonic() + timeout
+        env = os.environ.copy()
+        name, host = _inspect_docker_context(self.docker_bin, env=env, timeout=timeout)
+        self._bind_daemon(normalized_sha([name, host]))
+        # An explicit socket and a single environment snapshot keep context changes
+        # between inspection and invocation from changing the daemon for a command.
+        env.pop("DOCKER_CONTEXT", None)
+        env.pop("DOCKER_HOST", None)
+        cmd = [self.docker_bin, "--host", host, *args]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LifecycleError("docker context inspection exhausted the command budget", code="docker_timeout")
         try:
             proc = subprocess.run(
                 cmd,
+                env=env,
                 capture_output=True,
                 text=True,
-                timeout=max(1.0, float(timeout)),
+                timeout=remaining,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
@@ -459,10 +535,12 @@ class DockerEngine:
         return proc
 
     def preflight(self, *, platform, budget_seconds):
-        self._assert_local_daemon()
-        if shutil.which(self.docker_bin) is None:
+        try:
+            proc = self._run(["info", "--format", "{{json .}}"], timeout=budget_seconds, allow_fail=True)
+        except LifecycleError as exc:
+            if exc.code != "missing_engine":
+                raise
             return {"available": False, "engine": "docker", "platform": platform, "isolation_supported": False, "reason": "docker_cli_missing"}
-        proc = self._run(["info", "--format", "{{json .}}"], timeout=budget_seconds, allow_fail=True)
         if proc.returncode != 0:
             return {"available": False, "engine": "docker", "platform": platform, "isolation_supported": False, "reason": proc.stderr.strip()[:200] or "docker_daemon_unreachable"}
         info = loads_strict(proc.stdout)
@@ -1593,6 +1671,9 @@ class ContainerLifecycleController:
             raise LifecycleError(f"container isolation unsupported: {pref.get('reason')}", code="unsupported_isolation")
 
         # 2. Load/verify image
+        if isinstance(self.engine, DockerEngine) and self.engine._daemon_binding is not None:
+            self._journal["docker_context_sha256"] = self.engine._daemon_binding
+            self._save_journal()
         img = self.engine.load_image(
             archive_path,
             image_digest,
@@ -2163,6 +2244,11 @@ class ContainerLifecycleController:
         data = loads_strict(read_regular(str(journal_path)))
         if data.get("schema") != JOURNAL_SCHEMA:
             raise LifecycleError("invalid container journal schema", code="invalid_journal")
+        if isinstance(self.engine, DockerEngine) and "docker_context_sha256" in data:
+            binding = data["docker_context_sha256"]
+            if not isinstance(binding, str) or not _HEX64_RE.fullmatch(binding):
+                raise LifecycleError("invalid Docker context binding in journal", code="invalid_journal")
+            self.engine._bind_daemon(binding)
         run_id = data["run_id"]
         owner_nonce = data["owner_nonce"]
         deadline_monotonic = float(self._clock()) + float(self.budgets["teardown_seconds"])

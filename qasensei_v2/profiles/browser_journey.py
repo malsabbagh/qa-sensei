@@ -11,8 +11,10 @@ from pathlib import Path
 import platform as _platform
 import re
 import shutil
+import socketserver
 import struct
 import tempfile
+import threading
 import time
 from typing import Protocol, runtime_checkable
 import urllib.error
@@ -338,12 +340,30 @@ class BrowserDriver(Protocol):
     def close(self): ...
 
 
+class _RefusingWebSocketProxy(socketserver.TCPServer):
+    """Close every accepted proxy connection immediately."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), socketserver.BaseRequestHandler)
+        thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            self.server_close()
+            raise
+
+    def close(self):
+        self.shutdown()
+        self.server_close()
+
+
 class PlaywrightChromiumDriver:
     """Real headless Chromium driver with lazy Playwright import and strict containment."""
 
     def __init__(self, *, trace=False):
         self._trace = bool(trace)
         self._pw = self._browser = None
+        self._websocket_blocker = None
         self._profile_dirs, self._contexts = [], []
         self._save_requests = 0
 
@@ -353,11 +373,26 @@ class PlaywrightChromiumDriver:
         if not probe_playwright():
             raise DriverError("playwright is not installed", code="playwright_not_installed")
         try:
-            from playwright.sync_api import sync_playwright
+            from playwright.sync_api import BrowserContext, sync_playwright
         except Exception as exc:
             raise DriverError("playwright failed to import", code="playwright_not_installed") from exc
-        self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(headless=True, chromium_sandbox=True)
+        if not callable(getattr(BrowserContext, "route_web_socket", None)):
+            raise DriverError("Playwright 1.48 or later is required for WebSocket routing", code="playwright_websocket_routing_unavailable")
+        try:
+            # Chromium uses its "other" proxy list for WebSockets, including
+            # loopback destinations when the implicit bypass is disabled.
+            self._websocket_blocker = _RefusingWebSocketProxy()
+            port = self._websocket_blocker.server_address[1]
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.launch(
+                headless=True, chromium_sandbox=True,
+                args=[
+                    f"--proxy-server=http=direct://;https=direct://;socks=socks5://127.0.0.1:{port}",
+                    "--proxy-bypass-list=<-loopback>",
+                ],
+            )
+        except Exception as exc:
+            raise DriverError("Chromium could not start with WebSocket blocking", code="browser_start_failed") from exc
 
     def open_clean_context(self, origin, origin_guard, *, action_timeout_ms=ACTION_TIMEOUT_MS, nav_timeout_ms=NAV_TIMEOUT_MS):
         self._ensure_started()
@@ -366,6 +401,8 @@ class PlaywrightChromiumDriver:
         context = self._browser.new_context(
             service_workers="block", accept_downloads=False, bypass_csp=False, ignore_https_errors=False,
         )
+        handle = {"context": context, "origin_guard": origin_guard, "profile_dir": profile_dir}
+        self._contexts.append(handle)
         context.set_default_timeout(action_timeout_ms)
         context.set_default_navigation_timeout(nav_timeout_ms)
 
@@ -380,11 +417,20 @@ class PlaywrightChromiumDriver:
                 return
             route.fulfill(response=resp)
 
-        context.route("**/*", _route_handler)
+        def _websocket_route_handler(route):
+            if origin_guard.check_request(route.url, "GET", "websocket")[0]:
+                route.connect_to_server()
+            else:
+                route.close(code=1008, reason="blocked by origin policy")
+
+        try:
+            context.route("**/*", _route_handler)
+            context.route_web_socket("**/*", _websocket_route_handler)
+        except Exception as exc:
+            raise DriverError("browser origin routing could not be installed", code="browser_routing_unavailable") from exc
         page = context.new_page()
         page.on("popup", lambda popup: popup.close())
-        handle = {"context": context, "page": page, "origin_guard": origin_guard, "profile_dir": profile_dir}
-        self._contexts.append(handle)
+        handle["page"] = page
         return handle
 
     def close_context(self, context):
@@ -450,13 +496,14 @@ class PlaywrightChromiumDriver:
         for pdir in list(self._profile_dirs):
             shutil.rmtree(pdir, ignore_errors=True)
         self._profile_dirs.clear()
-        for obj, meth in ((self._browser, "close"), (self._pw, "stop")):
+        for obj, meth in ((self._browser, "close"), (self._pw, "stop"), (self._websocket_blocker, "close")):
             if obj is not None:
                 try:
                     getattr(obj, meth)()
                 except Exception as exc:
                     error = error or _sanitize_text(exc)
         self._browser = self._pw = None
+        self._websocket_blocker = None
         return {"closed": error is None, "profile_removed": error is None, "error": error}
 
 
