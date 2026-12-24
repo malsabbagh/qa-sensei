@@ -2266,10 +2266,8 @@ class ContainerLifecycleController:
 
         removed = []
         unresolved = []
-        owned = {"containers": [], "volumes": [], "networks": []}
-        try:
-            owned = discover_owned("reconcile_discover")
-        except Exception as exc:
+
+        def record_discovery_failure(exc):
             obligation = {
                 "kind": "discovery",
                 "count": 1,
@@ -2278,7 +2276,16 @@ class ContainerLifecycleController:
             }
             validate_v2("unresolved-obligation", obligation)
             unresolved.append(obligation)
-            data.setdefault("unresolved_effects", []).append({"kind": "discovery", "id": run_id, "error": str(exc)})
+            effect = {"kind": "discovery", "id": run_id, "error": str(exc)}
+            if isinstance(exc, LifecycleError):
+                effect["code"] = exc.code
+            data.setdefault("unresolved_effects", []).append(effect)
+
+        owned = {"containers": [], "volumes": [], "networks": []}
+        try:
+            owned = discover_owned("reconcile_discover")
+        except Exception as exc:
+            record_discovery_failure(exc)
 
         # Reverse order: containers -> volumes -> networks
         for kind, bucket in (("container", "containers"), ("volume", "volumes"), ("network", "networks")):
@@ -2309,15 +2316,7 @@ class ContainerLifecycleController:
         try:
             remaining = discover_owned("reconcile_verify")
         except Exception as exc:
-            obligation = {
-                "kind": "discovery",
-                "count": 1,
-                "status": "unresolved",
-                "recovery_ref": f"journal:{journal_path}#reconcile",
-            }
-            validate_v2("unresolved-obligation", obligation)
-            unresolved.append(obligation)
-            data.setdefault("unresolved_effects", []).append({"kind": "discovery", "id": run_id, "error": str(exc)})
+            record_discovery_failure(exc)
 
         leftover_count = (
             len(remaining["containers"]) + len(remaining["volumes"]) + len(remaining["networks"])

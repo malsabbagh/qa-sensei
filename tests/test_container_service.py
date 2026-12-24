@@ -262,37 +262,58 @@ class TestDockerDaemonBinding(unittest.TestCase):
                     run.assert_called_once()
                     self.assertEqual(run.call_args.args[0][1:3], ["context", "inspect"])
 
-    def test_reconcile_reports_changed_local_context_as_unresolved(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            journal = Path(tmp) / "journal.json"
-            journal.write_text(json.dumps({
-                "schema": JOURNAL_SCHEMA,
-                "run_id": "test-run",
-                "owner_nonce": "test-nonce",
-                "docker_context_sha256": normalized_sha(["default", "unix:///var/run/docker.sock"]),
-            }), encoding="utf-8")
-            with (
-                mock.patch.dict(os.environ, {}, clear=True),
-                mock.patch(
-                    "qasensei_v2.profiles.container_service.subprocess.run",
-                    return_value=subprocess.CompletedProcess(
-                        [], 0, stdout='["default","unix:///tmp/other.sock"]', stderr="",
-                    ),
-                ) as run,
-            ):
-                result = ContainerLifecycleController(DockerEngine()).reconcile(journal)
-                self.assertEqual(result["cleanup_status"], "unresolved")
-                self.assertTrue(run.called)
-                self.assertTrue(all(call.args[0][1:3] == ["context", "inspect"] for call in run.call_args_list))
+    def _write_journal(self, host=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "journal.json"
+        data = {"schema": JOURNAL_SCHEMA, "run_id": "test-run", "owner_nonce": "test-nonce"}
+        if host is not None:
+            data["docker_context_sha256"] = normalized_sha(["default", host])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
 
-            engine = DockerEngine()
-            engine._bind_daemon(normalized_sha(["default", "unix:///tmp/other.sock"]))
-            with mock.patch("qasensei_v2.profiles.container_service.subprocess.run") as run:
-                result = ContainerLifecycleController(engine).reconcile(journal)
-                run.assert_not_called()
-            self.assertEqual(result["cleanup_status"], "unresolved")
-            self.assertEqual(result["removed"], [])
-            self.assertEqual(json.loads(journal.read_text(encoding="utf-8"))["state"], "reconcile_unresolved")
+    def test_reconcile_compares_live_context_with_journal_binding(self):
+        default_host = "unix:///var/run/docker.sock"
+        other_host = "unix:///tmp/other.sock"
+        for saved_host, live_host, status in (
+            (default_host, default_host, "clean"),
+            (default_host, other_host, "unresolved"),
+            (None, other_host, "clean"),
+        ):
+            def run_docker(cmd, **kwargs):
+                output = json.dumps(["default", live_host]) if cmd[1:3] == ["context", "inspect"] else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+
+            with (
+                self.subTest(saved_host=saved_host, live_host=live_host),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("qasensei_v2.profiles.container_service.subprocess.run", side_effect=run_docker) as run,
+            ):
+                journal = self._write_journal(saved_host)
+                result = ContainerLifecycleController(DockerEngine()).reconcile(journal)
+                self.assertEqual(result["cleanup_status"], status)
+                calls = [call.args[0][1:3] for call in run.call_args_list]
+                if status == "clean":
+                    self.assertIn(["context", "inspect"], calls)
+                    self.assertIn(["--host", live_host], calls)
+                    self.assertTrue(all(call in (["context", "inspect"], ["--host", live_host]) for call in calls))
+                else:
+                    self.assertEqual(calls, [["context", "inspect"], ["context", "inspect"]])
+                    effects = json.loads(journal.read_text(encoding="utf-8"))["unresolved_effects"]
+                    self.assertEqual({effect["code"] for effect in effects}, {"docker_context_changed"})
+
+    def test_reconcile_refuses_engine_already_bound_to_other_context(self):
+        journal = self._write_journal("unix:///var/run/docker.sock")
+        engine = DockerEngine()
+        engine._bind_daemon(normalized_sha(["default", "unix:///tmp/other.sock"]))
+        with mock.patch("qasensei_v2.profiles.container_service.subprocess.run") as run:
+            result = ContainerLifecycleController(engine).reconcile(journal)
+            run.assert_not_called()
+        self.assertEqual(result["cleanup_status"], "unresolved")
+        self.assertEqual(result["removed"], [])
+        data = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["state"], "reconcile_unresolved")
+        self.assertEqual({effect["code"] for effect in data["unresolved_effects"]}, {"docker_context_changed"})
 
 
 class TestFakeEngineLifecycleAndModes(unittest.TestCase):
