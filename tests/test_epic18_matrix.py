@@ -501,7 +501,16 @@ class Epic18MatrixTests(unittest.TestCase):
             "read_only": True,
             "tmpfs": "/tmp:rw,noexec,nosuid,size=16m",
         }
-        with mock.patch("qasensei_v2.profiles.container_service.subprocess.run", side_effect=subprocess.TimeoutExpired(["docker"], 1)):
+        def time_out_daemon_command(cmd, *, timeout, **kwargs):
+            if cmd[1:3] == ["context", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, '["default","unix:///var/run/docker.sock"]', "")
+            self.assertEqual(cmd[1:3], ["--host", "unix:///var/run/docker.sock"])
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("qasensei_v2.profiles.container_service.subprocess.run", side_effect=time_out_daemon_command),
+        ):
             with self.assertRaises(AmbiguousCreateError):
                 eng.create_network("n1", {"a": "b"}, budget_seconds=1)
             with self.assertRaises(AmbiguousCreateError):
@@ -521,6 +530,18 @@ class Epic18MatrixTests(unittest.TestCase):
                 )
             with self.assertRaises(LifecycleError) as ctx:
                 eng.inspect_container("cid", budget_seconds=1)
+            self.assertNotIsInstance(ctx.exception, AmbiguousCreateError)
+            self.assertEqual(ctx.exception.code, "docker_timeout")
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch(
+                "qasensei_v2.profiles.container_service.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(["docker", "context", "inspect"], 1),
+            ),
+        ):
+            with self.assertRaises(LifecycleError) as ctx:
+                eng.create_network("n1", {"a": "b"}, budget_seconds=1)
             self.assertNotIsInstance(ctx.exception, AmbiguousCreateError)
             self.assertEqual(ctx.exception.code, "docker_timeout")
 

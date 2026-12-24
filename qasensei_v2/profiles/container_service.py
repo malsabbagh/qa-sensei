@@ -1671,8 +1671,9 @@ class ContainerLifecycleController:
             raise LifecycleError(f"container isolation unsupported: {pref.get('reason')}", code="unsupported_isolation")
 
         # 2. Load/verify image
-        if isinstance(self.engine, DockerEngine) and self.engine._daemon_binding is not None:
-            self._journal["docker_context_sha256"] = self.engine._daemon_binding
+        binding = getattr(self.engine, "_daemon_binding", None)
+        if binding is not None:
+            self._journal["docker_context_sha256"] = binding
             self._save_journal()
         img = self.engine.load_image(
             archive_path,
@@ -2244,10 +2245,12 @@ class ContainerLifecycleController:
         data = loads_strict(read_regular(str(journal_path)))
         if data.get("schema") != JOURNAL_SCHEMA:
             raise LifecycleError("invalid container journal schema", code="invalid_journal")
-        if isinstance(self.engine, DockerEngine) and "docker_context_sha256" in data:
+        if "docker_context_sha256" in data:
             binding = data["docker_context_sha256"]
             if not isinstance(binding, str) or not _HEX64_RE.fullmatch(binding):
                 raise LifecycleError("invalid Docker context binding in journal", code="invalid_journal")
+            if not isinstance(self.engine, DockerEngine):
+                raise LifecycleError("Docker engine required to reconcile a Docker context binding", code="invalid_engine")
             self.engine._bind_daemon(binding)
         run_id = data["run_id"]
         owner_nonce = data["owner_nonce"]
