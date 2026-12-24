@@ -555,6 +555,7 @@ class DockerEngine:
             "platform": actual_platform,
             "isolation_supported": isolation_ok,
             "reason": None if isolation_ok else "unsupported_isolation",
+            "docker_context_sha256": self._daemon_binding,
         }
 
     def load_image(self, archive_path, expected_sha256, *, platform, budget_seconds):
@@ -1671,7 +1672,7 @@ class ContainerLifecycleController:
             raise LifecycleError(f"container isolation unsupported: {pref.get('reason')}", code="unsupported_isolation")
 
         # 2. Load/verify image
-        binding = getattr(self.engine, "_daemon_binding", None)
+        binding = pref.get("docker_context_sha256")
         if binding is not None:
             self._journal["docker_context_sha256"] = binding
             self._save_journal()
@@ -2245,25 +2246,29 @@ class ContainerLifecycleController:
         data = loads_strict(read_regular(str(journal_path)))
         if data.get("schema") != JOURNAL_SCHEMA:
             raise LifecycleError("invalid container journal schema", code="invalid_journal")
+        binding = data.get("docker_context_sha256")
         if "docker_context_sha256" in data:
-            binding = data["docker_context_sha256"]
             if not isinstance(binding, str) or not _HEX64_RE.fullmatch(binding):
                 raise LifecycleError("invalid Docker context binding in journal", code="invalid_journal")
             if not isinstance(self.engine, DockerEngine):
                 raise LifecycleError("Docker engine required to reconcile a Docker context binding", code="invalid_engine")
-            self.engine._bind_daemon(binding)
         run_id = data["run_id"]
         owner_nonce = data["owner_nonce"]
         deadline_monotonic = float(self._clock()) + float(self.budgets["teardown_seconds"])
+
+        def discover_owned(phase):
+            if binding is not None:
+                self.engine._bind_daemon(binding)
+            budget = _remaining(
+                deadline_monotonic, self.budgets["teardown_seconds"], phase=phase, clock=self._clock,
+            )
+            return self._discover_exact_owned(run_id, owner_nonce, budget_seconds=budget)
+
         removed = []
         unresolved = []
         owned = {"containers": [], "volumes": [], "networks": []}
         try:
-            owned = self._discover_exact_owned(
-                run_id,
-                owner_nonce,
-                budget_seconds=_remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase="reconcile_discover", clock=self._clock),
-            )
+            owned = discover_owned("reconcile_discover")
         except Exception as exc:
             obligation = {
                 "kind": "discovery",
@@ -2302,11 +2307,7 @@ class ContainerLifecycleController:
 
         remaining = {"containers": [], "volumes": [], "networks": []}
         try:
-            remaining = self._discover_exact_owned(
-                run_id,
-                owner_nonce,
-                budget_seconds=_remaining(deadline_monotonic, self.budgets["teardown_seconds"], phase="reconcile_verify", clock=self._clock),
-            )
+            remaining = discover_owned("reconcile_verify")
         except Exception as exc:
             obligation = {
                 "kind": "discovery",

@@ -242,6 +242,7 @@ class TestDockerDaemonBinding(unittest.TestCase):
             preflight = engine.preflight(platform=FIRST_QUALIFICATION_PLATFORM, budget_seconds=5)
             self.assertTrue(preflight["available"])
             self.assertEqual(preflight["platform"], FIRST_QUALIFICATION_PLATFORM)
+            self.assertEqual(preflight["docker_context_sha256"], normalized_sha(binding))
             engine.start_container("test-container", budget_seconds=5)
             engine.remove_network("test-network", budget_seconds=5)
             self.assertEqual(
@@ -283,6 +284,15 @@ class TestDockerDaemonBinding(unittest.TestCase):
                 self.assertEqual(result["cleanup_status"], "unresolved")
                 self.assertTrue(run.called)
                 self.assertTrue(all(call.args[0][1:3] == ["context", "inspect"] for call in run.call_args_list))
+
+            engine = DockerEngine()
+            engine._bind_daemon(normalized_sha(["default", "unix:///tmp/other.sock"]))
+            with mock.patch("qasensei_v2.profiles.container_service.subprocess.run") as run:
+                result = ContainerLifecycleController(engine).reconcile(journal)
+                run.assert_not_called()
+            self.assertEqual(result["cleanup_status"], "unresolved")
+            self.assertEqual(result["removed"], [])
+            self.assertEqual(json.loads(journal.read_text(encoding="utf-8"))["state"], "reconcile_unresolved")
 
 
 class TestFakeEngineLifecycleAndModes(unittest.TestCase):

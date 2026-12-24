@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -436,6 +437,34 @@ class BrowserJourneyProfileTests(unittest.TestCase):
         self.assertEqual(driver.close(), {"closed": True, "profile_removed": True, "error": None})
         context.close.assert_called_once()
         self.assertFalse(profile_dir.exists())
+
+    def test_startup_failure_releases_websocket_proxy_and_preserves_cleanup_error(self):
+        for phase in ("playwright", "chromium"):
+            with self.subTest(phase=phase):
+                driver = PlaywrightChromiumDriver()
+                proxy = mock.Mock(server_address=("127.0.0.1", 18082))
+                api = SimpleNamespace(BrowserContext=mock.Mock(), sync_playwright=mock.Mock())
+                start = api.sync_playwright.return_value.start
+                pw = start.return_value
+                if phase == "playwright":
+                    start.side_effect = RuntimeError("Playwright start failed")
+                else:
+                    pw.chromium.launch.side_effect = RuntimeError("Chromium launch failed")
+                    pw.stop.side_effect = RuntimeError("Playwright cleanup failed")
+                with (
+                    mock.patch.dict("sys.modules", {"playwright.sync_api": api}),
+                    mock.patch("qasensei_v2.profiles.browser_journey.probe_playwright", return_value=True),
+                    mock.patch("qasensei_v2.profiles.browser_journey._RefusingWebSocketProxy", return_value=proxy),
+                ):
+                    origin = "http://127.0.0.1:18081"
+                    with self.assertRaises(DriverError) as failed:
+                        driver.open_clean_context(origin, OriginGuard(origin))
+                self.assertEqual(failed.exception.code, "browser_start_failed")
+                self.assertIsNone(driver._websocket_blocker)
+                self.assertEqual(driver.close()["closed"], phase == "playwright")
+                proxy.close.assert_called_once()
+                if phase == "chromium":
+                    pw.stop.assert_called_once()
 
     def test_journey_matrix_O_A_B_faulty_memory(self):
         # B: full 6-step save + reload + replace (changed port allowed!) + reopen
@@ -906,8 +935,7 @@ class BrowserJourneyProfileTests(unittest.TestCase):
                     try:
                         page = transport_context.new_page()
                         self.assertEqual(page.goto(f"{origin}/health").status, 200)
-                        outcome = page.evaluate(
-                            """url => new Promise((resolve, reject) => {
+                        worker_probe = """url => new Promise((resolve, reject) => {
                                 const script = `self.onmessage = ({data}) => {
                                     const socket = new WebSocket(data);
                                     socket.onopen = () => self.postMessage("open");
@@ -933,9 +961,11 @@ class BrowserJourneyProfileTests(unittest.TestCase):
                                     reject(new Error(event.message || "Worker did not start"));
                                 };
                                 worker.postMessage(url);
-                            })""",
-                            f"ws://127.0.0.1:{sentinel.server_port}/health",
-                        )
+                            })"""
+                        proxy = drv_guard._websocket_blocker
+                        with mock.patch.object(proxy, "process_request", wraps=proxy.process_request) as proxy_request:
+                            outcome = page.evaluate(worker_probe, f"ws://127.0.0.1:{sentinel.server_port}/health")
+                        proxy_request.assert_called()
                         self.assertEqual(outcome, "refused")
                     finally:
                         transport_context.close()

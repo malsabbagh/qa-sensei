@@ -353,8 +353,10 @@ class _RefusingWebSocketProxy(socketserver.TCPServer):
             raise
 
     def close(self):
-        self.shutdown()
-        self.server_close()
+        try:
+            self.shutdown()
+        finally:
+            self.server_close()
 
 
 class PlaywrightChromiumDriver:
@@ -364,6 +366,7 @@ class PlaywrightChromiumDriver:
         self._trace = bool(trace)
         self._pw = self._browser = None
         self._websocket_blocker = None
+        self._startup_cleanup_error = None
         self._profile_dirs, self._contexts = [], []
         self._save_requests = 0
 
@@ -392,6 +395,7 @@ class PlaywrightChromiumDriver:
                 ],
             )
         except Exception as exc:
+            self._startup_cleanup_error = self.close()["error"]
             raise DriverError("Chromium could not start with WebSocket blocking", code="browser_start_failed") from exc
 
     def open_clean_context(self, origin, origin_guard, *, action_timeout_ms=ACTION_TIMEOUT_MS, nav_timeout_ms=NAV_TIMEOUT_MS):
@@ -486,7 +490,8 @@ class PlaywrightChromiumDriver:
         return self._save_requests
 
     def close(self):
-        error = None
+        error = self._startup_cleanup_error
+        self._startup_cleanup_error = None
         for ctx in list(self._contexts):
             try:
                 self.close_context(ctx)
