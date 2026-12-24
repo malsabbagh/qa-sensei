@@ -305,12 +305,14 @@ class TestDockerDaemonBinding(unittest.TestCase):
     def test_reconcile_refuses_engine_already_bound_to_other_context(self):
         journal = self._write_journal("unix:///var/run/docker.sock")
         engine = DockerEngine()
-        engine._bind_daemon(normalized_sha(["default", "unix:///tmp/other.sock"]))
+        original_binding = normalized_sha(["default", "unix:///tmp/other.sock"])
+        engine._bind_daemon(original_binding)
         with mock.patch("qasensei_v2.profiles.container_service.subprocess.run") as run:
             result = ContainerLifecycleController(engine).reconcile(journal)
             run.assert_not_called()
         self.assertEqual(result["cleanup_status"], "unresolved")
         self.assertEqual(result["removed"], [])
+        self.assertEqual(engine._daemon_binding, original_binding)
         data = json.loads(journal.read_text(encoding="utf-8"))
         self.assertEqual(data["state"], "reconcile_unresolved")
         self.assertEqual({effect["code"] for effect in data["unresolved_effects"]}, {"docker_context_changed"})

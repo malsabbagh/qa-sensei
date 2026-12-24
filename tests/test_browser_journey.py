@@ -36,6 +36,7 @@ from qasensei_v2.profiles.browser_journey import (
     PROFILE_ID,
     PROFILE_SCHEMA_DEF,
     PlaywrightChromiumDriver,
+    _RefusingWebSocketProxy,
     build_profile_descriptor,
     make_minimal_png,
     run_browser_journey_plan,
@@ -465,6 +466,24 @@ class BrowserJourneyProfileTests(unittest.TestCase):
                 proxy.close.assert_called_once()
                 if phase == "chromium":
                     pw.stop.assert_called_once()
+
+    def test_refusal_proxy_cleans_up_partial_thread_startup(self):
+        with (
+            mock.patch("qasensei_v2.profiles.browser_journey.socketserver.TCPServer.__init__", return_value=None) as bind,
+            mock.patch("qasensei_v2.profiles.browser_journey.socketserver.TCPServer.server_close") as close,
+            mock.patch("qasensei_v2.profiles.browser_journey.threading.Thread") as thread,
+        ):
+            thread.side_effect = RuntimeError("thread allocation failed")
+            with self.assertRaises(RuntimeError):
+                _RefusingWebSocketProxy()
+            bind.assert_not_called()
+
+            thread.side_effect = None
+            thread.return_value.start.side_effect = OSError("thread start failed")
+            with self.assertRaises(OSError):
+                _RefusingWebSocketProxy()
+            bind.assert_called_once()
+            close.assert_called_once()
 
     def test_journey_matrix_O_A_B_faulty_memory(self):
         # B: full 6-step save + reload + replace (changed port allowed!) + reopen

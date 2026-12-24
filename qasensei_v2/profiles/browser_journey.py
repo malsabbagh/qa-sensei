@@ -344,11 +344,11 @@ class _RefusingWebSocketProxy(socketserver.TCPServer):
     """Close every accepted proxy connection immediately."""
 
     def __init__(self):
-        super().__init__(("127.0.0.1", 0), socketserver.BaseRequestHandler)
         thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        super().__init__(("127.0.0.1", 0), socketserver.BaseRequestHandler)
         try:
             thread.start()
-        except RuntimeError:
+        except Exception:
             self.server_close()
             raise
 
