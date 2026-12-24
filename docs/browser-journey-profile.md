@@ -13,11 +13,11 @@ browsers automatically. When Playwright is absent, `PROFILE_DESCRIPTOR` reports
 `installed: false`, `available: false`, and
 `missing_prerequisites: ["playwright_not_installed"]`.
 
-To opt in to real browser execution on the first qualification target
-(`linux/amd64`):
+Real browser execution requires Playwright 1.48 or later for context-wide
+WebSocket routing. To opt in on the first qualification target (`linux/amd64`):
 
 ```bash
-python3 -m pip install playwright
+python3 -m pip install 'playwright>=1.48'
 python3 -m playwright install chromium
 ```
 
@@ -59,6 +59,9 @@ Containment rules enforced on every request:
 - Declared relative routes and HTTP methods only (`GET`, `HEAD`, `POST`).
 - Subresources (images, scripts, stylesheets, iframes), WebSockets, popups,
   and service workers are blocked in `PlaywrightChromiumDriver`.
+- Chromium installs WebSocket routing before page creation and applies the
+  origin guard to every routed handshake. Chromium's proxy configuration also
+  refuses WebSocket connections from browser workers.
 - Redirects (`3xx`) are inspected with `max_redirects=0` before fulfillment so
   off-origin hops are aborted before leaving loopback.
 - Violation counts and coarse reason codes are recorded without logging raw

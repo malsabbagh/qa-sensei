@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -27,6 +28,7 @@ from qasensei_v2.evidence import (
 from qasensei_v2.lifecycle import HANDLE_SCHEMA
 from qasensei_v2.profiles.browser_journey import (
     ALLOWLISTED_ACTIONS,
+    DriverError,
     FakeBrowserDriver,
     HttpJourneyDriver,
     OriginGuard,
@@ -34,6 +36,7 @@ from qasensei_v2.profiles.browser_journey import (
     PROFILE_ID,
     PROFILE_SCHEMA_DEF,
     PlaywrightChromiumDriver,
+    _RefusingWebSocketProxy,
     build_profile_descriptor,
     make_minimal_png,
     run_browser_journey_plan,
@@ -419,6 +422,68 @@ class BrowserJourneyProfileTests(unittest.TestCase):
         ):
             with self.assertRaises(QAError):
                 validate_journey_actions(bad)
+
+    def test_websocket_route_is_required_before_page_creation(self):
+        driver = PlaywrightChromiumDriver()
+        driver._browser = mock.Mock()
+        self.addCleanup(driver.close)
+        context = driver._browser.new_context.return_value
+        context.route_web_socket.side_effect = RuntimeError("route unavailable")
+        origin = "http://127.0.0.1:18081"
+        with self.assertRaises(DriverError) as refused:
+            driver.open_clean_context(origin, OriginGuard(origin))
+        self.assertEqual(refused.exception.code, "browser_routing_unavailable")
+        context.new_page.assert_not_called()
+        profile_dir = Path(driver._profile_dirs[0])
+        self.assertEqual(driver.close(), {"closed": True, "profile_removed": True, "error": None})
+        context.close.assert_called_once()
+        self.assertFalse(profile_dir.exists())
+
+    def test_startup_failure_releases_websocket_proxy_and_preserves_cleanup_error(self):
+        for phase in ("playwright", "chromium"):
+            with self.subTest(phase=phase):
+                driver = PlaywrightChromiumDriver()
+                proxy = mock.Mock(server_address=("127.0.0.1", 18082))
+                api = SimpleNamespace(BrowserContext=mock.Mock(), sync_playwright=mock.Mock())
+                start = api.sync_playwright.return_value.start
+                pw = start.return_value
+                if phase == "playwright":
+                    start.side_effect = RuntimeError("Playwright start failed")
+                else:
+                    pw.chromium.launch.side_effect = RuntimeError("Chromium launch failed")
+                    pw.stop.side_effect = RuntimeError("Playwright cleanup failed")
+                with (
+                    mock.patch.dict("sys.modules", {"playwright.sync_api": api}),
+                    mock.patch("qasensei_v2.profiles.browser_journey.probe_playwright", return_value=True),
+                    mock.patch("qasensei_v2.profiles.browser_journey._RefusingWebSocketProxy", return_value=proxy),
+                ):
+                    origin = "http://127.0.0.1:18081"
+                    with self.assertRaises(DriverError) as failed:
+                        driver.open_clean_context(origin, OriginGuard(origin))
+                self.assertEqual(failed.exception.code, "browser_start_failed")
+                self.assertIsNone(driver._websocket_blocker)
+                self.assertEqual(driver.close()["closed"], phase == "playwright")
+                proxy.close.assert_called_once()
+                if phase == "chromium":
+                    pw.stop.assert_called_once()
+
+    def test_refusal_proxy_cleans_up_partial_thread_startup(self):
+        with (
+            mock.patch("qasensei_v2.profiles.browser_journey.socketserver.TCPServer.__init__", return_value=None) as bind,
+            mock.patch("qasensei_v2.profiles.browser_journey.socketserver.TCPServer.server_close") as close,
+            mock.patch("qasensei_v2.profiles.browser_journey.threading.Thread") as thread,
+        ):
+            thread.side_effect = RuntimeError("thread allocation failed")
+            with self.assertRaises(RuntimeError):
+                _RefusingWebSocketProxy()
+            bind.assert_not_called()
+
+            thread.side_effect = None
+            thread.return_value.start.side_effect = OSError("thread start failed")
+            with self.assertRaises(OSError):
+                _RefusingWebSocketProxy()
+            bind.assert_called_once()
+            close.assert_called_once()
 
     def test_journey_matrix_O_A_B_faulty_memory(self):
         # B: full 6-step save + reload + replace (changed port allowed!) + reopen
@@ -854,16 +919,79 @@ class BrowserJourneyProfileTests(unittest.TestCase):
                         self.assertEqual(res["verdict"], expected_verdict, res["checks"])
                         self.assertEqual(res["cleanup_status"], "clean")
 
-                # 2. Verify off-origin requests never hit sentinel server
+                # 2. Verify Chromium admits the documented HTTP traffic and refuses WebSockets.
+                notes = _start_notes_server({}, redirect_to="/health")
                 drv_guard = PlaywrightChromiumDriver()
                 try:
-                    guard = OriginGuard("http://127.0.0.1:18081")
-                    ctx = drv_guard.open_clean_context("http://127.0.0.1:18081", guard)
+                    origin = f"http://127.0.0.1:{notes.server_port}"
+                    guard = OriginGuard(origin)
+                    ctx = drv_guard.open_clean_context(origin, guard)
+                    self.assertTrue(drv_guard.check_absent_state(ctx, "/health")["healthy"])
+                    drv_guard.navigate(ctx, "/notes")
+                    self.assertEqual(ctx["page"].url, f"{origin}/health")
+                    for port in (notes.server_port, sentinel.server_port):
+                        with self.subTest(websocket_port=port):
+                            close_code = ctx["page"].evaluate(
+                                """url => new Promise((resolve, reject) => {
+                                    const timer = setTimeout(() => reject(new Error("WebSocket did not close")), 3000);
+                                    const socket = new WebSocket(url);
+                                    socket.addEventListener("close", event => {
+                                        clearTimeout(timer);
+                                        resolve(event.code);
+                                    });
+                                })""",
+                                f"ws://127.0.0.1:{port}/health",
+                            )
+                            self.assertEqual(close_code, 1008)
+                    self.assertEqual(guard.violation_summary()["by_reason"], {"websocket_blocked": 2})
                     with self.assertRaises(Exception):
                         ctx["page"].goto(f"http://127.0.0.1:{sentinel.server_port}/leak", timeout=3000)
                     drv_guard.close_context(ctx)
+                    self.assertFalse(Path(ctx["profile_dir"]).exists())
+
+                    # Exercise the native transport separately from the frame route.
+                    transport_context = drv_guard._browser.new_context()
+                    try:
+                        page = transport_context.new_page()
+                        self.assertEqual(page.goto(f"{origin}/health").status, 200)
+                        worker_probe = """url => new Promise((resolve, reject) => {
+                                const script = `self.onmessage = ({data}) => {
+                                    const socket = new WebSocket(data);
+                                    socket.onopen = () => self.postMessage("open");
+                                    socket.onerror = () => self.postMessage("refused");
+                                };`;
+                                const scriptUrl = URL.createObjectURL(new Blob([script], {type: "text/javascript"}));
+                                const worker = new Worker(scriptUrl);
+                                const cleanup = () => {
+                                    clearTimeout(timer);
+                                    worker.terminate();
+                                    URL.revokeObjectURL(scriptUrl);
+                                };
+                                const timer = setTimeout(() => {
+                                    cleanup();
+                                    reject(new Error("Worker WebSocket did not settle"));
+                                }, 5000);
+                                worker.onmessage = event => {
+                                    cleanup();
+                                    resolve(event.data);
+                                };
+                                worker.onerror = event => {
+                                    cleanup();
+                                    reject(new Error(event.message || "Worker did not start"));
+                                };
+                                worker.postMessage(url);
+                            })"""
+                        proxy = drv_guard._websocket_blocker
+                        with mock.patch.object(proxy, "process_request", wraps=proxy.process_request) as proxy_request:
+                            outcome = page.evaluate(worker_probe, f"ws://127.0.0.1:{sentinel.server_port}/health")
+                        proxy_request.assert_called()
+                        self.assertEqual(outcome, "refused")
+                    finally:
+                        transport_context.close()
                 finally:
                     drv_guard.close()
+                    notes.shutdown()
+                    notes.server_close()
                 self.assertEqual(hits, [], f"Sentinel received off-origin hits: {hits}")
                 print(f"REAL_BROWSER_MATRIX_OK: playwright={pw_ver}")
             finally:

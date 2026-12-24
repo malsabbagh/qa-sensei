@@ -7,13 +7,14 @@ service integration, datastore reconnect (`C-store`), app-only replacement
 ## Qualification Policy
 
 - **First qualification target:** `linux/amd64` local Docker Engine.
-- **Host reporting:** `build_profile_descriptor()` non-destructively checks
-  for the `docker` CLI, host platform, and disallowed remote `DOCKER_HOST`
-  values. When Docker or `linux/amd64` isolation is unavailable, the
-  descriptor reports `missing_prerequisites` honestly and keeps
-  `qualified: false`.
-- **No silent remote daemons:** `DockerEngine` refuses non-local `DOCKER_HOST`
-  values (anything other than empty or `unix://...`).
+- **Host reporting:** `build_profile_descriptor()` checks the `docker` CLI,
+  host platform, and effective Docker context without contacting the daemon.
+- **Local daemon binding:** `DockerEngine` verifies a Unix-socket endpoint
+  and passes it explicitly to every daemon command. Changing the selected
+  context or its endpoint stops the run. New journals retain a hash of the
+  binding so reconciliation requires the same context and endpoint. A
+  changed binding records `docker_context_changed` in the journal and leaves
+  cleanup unresolved.
 - **Digest-pinned images only:** Tag-only references (`name:tag`, `latest`) are
   rejected. Image archives are SHA-256 verified before `docker load -i`, and
   independent `docker inspect` records archive, index, manifest, config, and
@@ -35,6 +36,10 @@ Every container launched by `DockerEngine` uses:
 | Root filesystem | `--read-only` with bounded `--tmpfs /tmp:rw,noexec,nosuid,size=64m` |
 | CPU / Memory / PIDs | `--cpus 1`, `--memory 512m`, `--pids-limit 128` |
 | Ownership labels | `sensei.qa.run_id`, `sensei.qa.owner_nonce`, `sensei.qa.role` |
+
+Host HTTP probes use direct loopback requests. They return the initial
+response status and bounded body for every redirect, including same-origin
+redirects.
 
 ### Default Monotonic Budgets (300 s total)
 
@@ -70,7 +75,9 @@ and teardown transition.
   discover and remove **only** resources proven owned by the exact `run_id` and
   `owner_nonce` recorded in the journal. Unrelated sentinel containers, volumes,
   and networks are never touched. A linked reconciliation entry is appended to
-  `journal.json`.
+  `journal.json`. For a legacy journal, select the run's original Docker
+  context before reconciliation. The CLI verifies and pins the selected local
+  context for that recovery.
 
 ## Local Fixtures & Real-HTTP Verification Without Docker
 

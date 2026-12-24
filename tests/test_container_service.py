@@ -1,14 +1,16 @@
 """Tests for #20 `container-service/1` lifecycle, fault matrix, reconcile, and real-HTTP fixtures."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
 
-from qasensei_v2.common import is_witnessed_mismatch, loads_strict, read_regular
+from qasensei_v2.common import is_witnessed_mismatch, loads_strict, normalized_sha, read_regular
 from qasensei_v2.contracts import validate_v2
 from qasensei_v2.lifecycle import (
     LifecycleController,
@@ -21,12 +23,14 @@ from qasensei_v2.profiles.container_service import (
     DockerEngine,
     FIRST_QUALIFICATION_PLATFORM,
     FakeContainerEngine,
+    JOURNAL_SCHEMA,
     LocalSocketEngine,
     OWNER_LABEL_NONCE,
     OWNER_LABEL_RUN_ID,
     PROFILE_DESCRIPTOR,
     PROFILE_ID,
     PROFILE_SCHEMA_DEF,
+    _http_call,
     build_profile_descriptor,
     detect_host_platform,
     run_container_service_plan,
@@ -107,10 +111,14 @@ class TestContainerServiceContract(unittest.TestCase):
         self.assertFalse(PROFILE_SCHEMA_DEF["additionalProperties"])
         self.assertIn("container_hardening", PROFILE_SCHEMA_DEF["required"])
 
+        local_context = subprocess.CompletedProcess(
+            [], 0, stdout='["default","unix:///var/run/docker.sock"]', stderr="",
+        )
         with (
-            mock.patch.dict(os.environ, {"DOCKER_HOST": ""}, clear=False),
+            mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("qasensei_v2.profiles.container_service.shutil.which", return_value="/usr/bin/docker"),
             mock.patch("qasensei_v2.profiles.container_service.detect_host_platform", return_value="linux/amd64"),
+            mock.patch("qasensei_v2.profiles.container_service.subprocess.run", return_value=local_context),
         ):
             desc = build_profile_descriptor()
             self.assertTrue(desc["qualified"])
@@ -118,9 +126,10 @@ class TestContainerServiceContract(unittest.TestCase):
             self.assertEqual(desc["missing_prerequisites"], [])
 
         with (
-            mock.patch.dict(os.environ, {"DOCKER_HOST": ""}, clear=False),
+            mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("qasensei_v2.profiles.container_service.shutil.which", return_value="/usr/bin/docker"),
             mock.patch("qasensei_v2.profiles.container_service.detect_host_platform", return_value="darwin/arm64"),
+            mock.patch("qasensei_v2.profiles.container_service.subprocess.run", return_value=local_context),
         ):
             desc = build_profile_descriptor()
             self.assertFalse(desc["qualified"])
@@ -189,6 +198,124 @@ class TestContainerServiceContract(unittest.TestCase):
                 budget_seconds=5,
             )
         self.assertEqual(ctx.exception.code, "tag_only_rejected")
+
+
+class TestDockerDaemonBinding(unittest.TestCase):
+    def test_remote_default_and_override_contexts_refused_before_image_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "fixture.tar"
+            archive.write_bytes(b"test fixture")
+            for env in ({}, {"DOCKER_CONTEXT": "selected"}):
+                with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                    context = json.dumps([env.get("DOCKER_CONTEXT", "default"), "tcp://docker.example.invalid:2375"])
+                    with mock.patch(
+                        "qasensei_v2.profiles.container_service.subprocess.run",
+                        return_value=subprocess.CompletedProcess([], 0, stdout=context, stderr=""),
+                    ) as run:
+                        with self.assertRaises(LifecycleError) as refused:
+                            DockerEngine().load_image(
+                                archive, None, platform=FIRST_QUALIFICATION_PLATFORM, budget_seconds=5,
+                            )
+                        self.assertEqual(refused.exception.code, "remote_daemon_refused")
+                        run.assert_called_once()
+                        self.assertEqual(run.call_args.args[0][:3], ["docker", "context", "inspect"])
+                        self.assertEqual(run.call_args.kwargs["env"], env)
+
+    def test_local_socket_pinned_and_context_changes_refused(self):
+        host = "unix:///var/run/docker.sock"
+        binding = ["selected", host]
+        info = json.dumps({"OSType": "linux", "Architecture": "x86_64"})
+
+        def run_docker(cmd, **kwargs):
+            if cmd[1:3] == ["context", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(binding), "")
+            self.assertEqual(cmd[1:3], ["--host", host])
+            self.assertNotIn("DOCKER_CONTEXT", kwargs["env"])
+            self.assertNotIn("DOCKER_HOST", kwargs["env"])
+            return subprocess.CompletedProcess(cmd, 0, info if cmd[3] == "info" else "", "")
+
+        with (
+            mock.patch.dict(os.environ, {"DOCKER_CONTEXT": "selected", "DOCKER_HOST": host}, clear=True),
+            mock.patch("qasensei_v2.profiles.container_service.subprocess.run", side_effect=run_docker) as run,
+        ):
+            engine = DockerEngine()
+            preflight = engine.preflight(platform=FIRST_QUALIFICATION_PLATFORM, budget_seconds=5)
+            self.assertTrue(preflight["available"])
+            self.assertEqual(preflight["platform"], FIRST_QUALIFICATION_PLATFORM)
+            self.assertEqual(preflight["docker_context_sha256"], normalized_sha(binding))
+            engine.start_container("test-container", budget_seconds=5)
+            engine.remove_network("test-network", budget_seconds=5)
+            self.assertEqual(
+                [call.args[0][3:] for call in run.call_args_list if call.args[0][1] == "--host"],
+                [["info", "--format", "{{json .}}"], ["start", "test-container"], ["network", "rm", "test-network"]],
+            )
+            for new_binding in (
+                ["selected", "unix:///tmp/other.sock"],
+                ["other-context", host],
+            ):
+                with self.subTest(binding=new_binding):
+                    binding[:] = new_binding
+                    run.reset_mock()
+                    with self.assertRaises(LifecycleError) as refused:
+                        engine.remove_network("test-network", budget_seconds=5)
+                    self.assertEqual(refused.exception.code, "docker_context_changed")
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0][1:3], ["context", "inspect"])
+
+    def _write_journal(self, host=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "journal.json"
+        data = {"schema": JOURNAL_SCHEMA, "run_id": "test-run", "owner_nonce": "test-nonce"}
+        if host is not None:
+            data["docker_context_sha256"] = normalized_sha(["default", host])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_reconcile_compares_live_context_with_journal_binding(self):
+        default_host = "unix:///var/run/docker.sock"
+        other_host = "unix:///tmp/other.sock"
+        for saved_host, live_host, status in (
+            (default_host, default_host, "clean"),
+            (default_host, other_host, "unresolved"),
+            (None, other_host, "clean"),
+        ):
+            def run_docker(cmd, **kwargs):
+                output = json.dumps(["default", live_host]) if cmd[1:3] == ["context", "inspect"] else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+
+            with (
+                self.subTest(saved_host=saved_host, live_host=live_host),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("qasensei_v2.profiles.container_service.subprocess.run", side_effect=run_docker) as run,
+            ):
+                journal = self._write_journal(saved_host)
+                result = ContainerLifecycleController(DockerEngine()).reconcile(journal)
+                self.assertEqual(result["cleanup_status"], status)
+                calls = [call.args[0][1:3] for call in run.call_args_list]
+                if status == "clean":
+                    self.assertIn(["context", "inspect"], calls)
+                    self.assertIn(["--host", live_host], calls)
+                    self.assertTrue(all(call in (["context", "inspect"], ["--host", live_host]) for call in calls))
+                else:
+                    self.assertEqual(calls, [["context", "inspect"], ["context", "inspect"]])
+                    effects = json.loads(journal.read_text(encoding="utf-8"))["unresolved_effects"]
+                    self.assertEqual({effect["code"] for effect in effects}, {"docker_context_changed"})
+
+    def test_reconcile_refuses_engine_already_bound_to_other_context(self):
+        journal = self._write_journal("unix:///var/run/docker.sock")
+        engine = DockerEngine()
+        original_binding = normalized_sha(["default", "unix:///tmp/other.sock"])
+        engine._bind_daemon(original_binding)
+        with mock.patch("qasensei_v2.profiles.container_service.subprocess.run") as run:
+            result = ContainerLifecycleController(engine).reconcile(journal)
+            run.assert_not_called()
+        self.assertEqual(result["cleanup_status"], "unresolved")
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(engine._daemon_binding, original_binding)
+        data = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual(data["state"], "reconcile_unresolved")
+        self.assertEqual({effect["code"] for effect in data["unresolved_effects"]}, {"docker_context_changed"})
 
 
 class TestFakeEngineLifecycleAndModes(unittest.TestCase):
@@ -666,12 +793,57 @@ class TestReviewRegressionGuards(unittest.TestCase):
 
     def test_http_call_handles_remote_disconnected_as_503(self):
         import http.client
-        from qasensei_v2.profiles.container_service import _http_call
 
         with mock.patch("qasensei_v2.profiles.container_service._NO_PROXY_OPENER.open", side_effect=http.client.RemoteDisconnected("booting")):
             resp = _http_call("http://127.0.0.1:18080/health", timeout=1.0)
         self.assertEqual(resp["status"], 503)
         self.assertIs(resp["json"]["ok"], False)
+
+    def test_http_probe_returns_first_redirect_without_following(self):
+        hits = []
+        reply = {"status": 302, "location": "/next"}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append((self.server.server_port, self.path))
+                if self.path == "/redirect":
+                    self.send_response(reply["status"])
+                    self.send_header("Location", reply["location"])
+                    body = b"redirect"
+                else:
+                    self.send_response(200)
+                    body = b'{"ok":true}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        servers = [ThreadingHTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+        for server in servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        origin_port, other_port = [server.server_port for server in servers]
+        origin = f"http://127.0.0.1:{origin_port}"
+        with mock.patch.dict(os.environ, {"http_proxy": f"http://127.0.0.1:{other_port}", "no_proxy": ""}):
+            self.assertEqual(_http_call(f"{origin}/health")["json"], {"ok": True})
+            for status, location in (
+                (301, f"http://localhost:{origin_port}/next"),
+                (302, f"http://127.0.0.1:{other_port}/next"),
+                (303, f"//127.0.0.1:{other_port}/next"),
+                (307, "/next"),
+                (308, "/next"),
+            ):
+                with self.subTest(status=status, location=location):
+                    hits.clear()
+                    reply.update(status=status, location=location)
+                    self.assertEqual(
+                        _http_call(f"{origin}/redirect"),
+                        {"status": status, "body": b"redirect", "json": None},
+                    )
+                    self.assertEqual(hits, [(origin_port, "/redirect")])
 
 
 @unittest.skipUnless(
