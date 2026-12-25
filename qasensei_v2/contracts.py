@@ -948,6 +948,38 @@ DEFS_V2 = {
         payload=NULLABLE_OBJECT,
         artifact_digest=SHA,
     ),
+    # Acceptance Analyst (#55):
+    "acceptance-criterion": _record(
+        criterion_id=TEXT,
+        requirement_ids=_array(TEXT),
+        origin=_choice("owner_requirement", "inferred_addition"),
+        mandatory=BOOL,
+        summary=TEXT,
+        pass_condition=TEXT,
+        fail_condition=TEXT,
+        waivable=BOOL,
+    ),
+    "acceptance-question": _record(
+        question_id=TEXT,
+        requirement_id=NULLABLE_TEXT,
+        question=TEXT,
+        blocking=BOOL,
+        owner=TEXT,
+    ),
+    "acceptance-plan": _record(
+        schema=_fixed("sensei.qa.acceptance-plan/1.0"),
+        story_id=TEXT,
+        revision=POS_INT,
+        prior_revision_digest=NULLABLE_SHA,
+        ambiguity_status=_choice("clear", "clarification_required"),
+        independence_statement=_record(
+            isolated_from_candidate=BOOL,
+            limitations=_array(TEXT),
+        ),
+        criteria=_array(_ref("acceptance-criterion"), 1, MAX_CRITERIA),
+        scope_exclusions=_array(TEXT),
+        unresolved_questions=_array(_ref("acceptance-question")),
+    ),
 }
 
 PUBLIC_V2 = (
@@ -978,6 +1010,7 @@ PUBLIC_V2 = (
     "planner-config",
     "stage-input",
     "stage-output",
+    "acceptance-plan",
 )
 
 

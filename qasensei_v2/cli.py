@@ -61,7 +61,14 @@ def is_v2_invocation(argv):
         return "--profiles" in rest
     if cmd == "schema":
         return "2" in _extract_format_values(rest)
-    if cmd in ("oracle-preview", "oracle-freeze", "bind", "planner-validate-config", "planner-replay"):
+    if cmd in (
+        "oracle-preview",
+        "oracle-freeze",
+        "bind",
+        "planner-validate-config",
+        "planner-replay",
+        "plan-acceptance",
+    ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
         return _has_format_flag(rest)
@@ -537,6 +544,43 @@ def _cmd_planner_replay(rest):
     return 0
 
 
+def _cmd_plan_acceptance(rest):
+    parser = _V2Parser(prog="qa-sensei plan-acceptance")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--story", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--request-id", default="req-acceptance-1")
+    parser.add_argument("--operation-id", default="op-acceptance-1")
+    parser.add_argument("--attempt-id", default="att-acceptance-1")
+    parser.add_argument("--prior", default=None)
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(rest)
+
+    from .common import canon, write_exclusive
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.acceptance import run_acceptance_stage
+
+    config = load_planner_config(args.config)
+    route = resolve_stage_route(config, "acceptance")
+    story = loads_strict(read_regular(args.story, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    prior = loads_strict(read_regular(args.prior, limit=CAP)) if args.prior else None
+    result = run_acceptance_stage(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        story_input=story,
+        route=route,
+        prior_acceptance_output=prior,
+        mode="live",
+    )
+    if args.out:
+        write_exclusive(args.out, canon(result))
+    emit(result)
+    return 0 if result["status"] == "completed" else 2
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -554,6 +598,8 @@ def dispatch_v2(argv):
             return _cmd_planner_validate_config(rest)
         if cmd == "planner-replay":
             return _cmd_planner_replay(rest)
+        if cmd == "plan-acceptance":
+            return _cmd_plan_acceptance(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":

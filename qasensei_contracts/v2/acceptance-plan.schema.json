@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:acceptance-plan",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.acceptance-plan/1.0"
+    },
+    "story_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "prior_revision_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ambiguity_status": {
+      "enum": [
+        "clear",
+        "clarification_required"
+      ]
+    },
+    "independence_statement": {
+      "type": "object",
+      "properties": {
+        "isolated_from_candidate": {
+          "type": "boolean"
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "isolated_from_candidate",
+        "limitations"
+      ],
+      "additionalProperties": false
+    },
+    "criteria": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/acceptance-criterion"
+      },
+      "minItems": 1,
+      "maxItems": 64
+    },
+    "scope_exclusions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "unresolved_questions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/acceptance-question"
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "story_id",
+    "revision",
+    "prior_revision_digest",
+    "ambiguity_status",
+    "independence_statement",
+    "criteria",
+    "scope_exclusions",
+    "unresolved_questions"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "acceptance-criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requirement_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "origin": {
+          "enum": [
+            "owner_requirement",
+            "inferred_addition"
+          ]
+        },
+        "mandatory": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pass_condition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fail_condition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "waivable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "requirement_ids",
+        "origin",
+        "mandatory",
+        "summary",
+        "pass_condition",
+        "fail_condition",
+        "waivable"
+      ],
+      "additionalProperties": false
+    },
+    "acceptance-question": {
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requirement_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blocking": {
+          "type": "boolean"
+        },
+        "owner": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "question_id",
+        "requirement_id",
+        "question",
+        "blocking",
+        "owner"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
