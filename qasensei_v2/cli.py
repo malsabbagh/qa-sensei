@@ -72,6 +72,7 @@ def is_v2_invocation(argv):
         "plan-prioritize",
         "plan-integration",
         "compile-oracle",
+        "formal-check",
     ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
@@ -746,6 +747,21 @@ def _cmd_compile_oracle(rest):
     return 0
 
 
+def _cmd_formal_check(rest):
+    parser = _V2Parser(prog="qa-sensei formal-check")
+    parser.add_argument("--plan", required=True)
+    parser.add_argument("--max-states", type=int, default=10000)
+    parser.add_argument("--timeout-seconds", type=float, default=5.0)
+    args = parser.parse_args(rest)
+
+    from .planner.formal import verify_formal_plan
+
+    plan = loads_strict(read_regular(args.plan, limit=CAP))
+    res = verify_formal_plan(plan, max_states=args.max_states, timeout_seconds=args.timeout_seconds)
+    emit(res)
+    return 2 if res["gate_hold"] else 0
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -773,6 +789,8 @@ def dispatch_v2(argv):
             return _cmd_plan_integration(rest)
         if cmd == "compile-oracle":
             return _cmd_compile_oracle(rest)
+        if cmd == "formal-check":
+            return _cmd_formal_check(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":

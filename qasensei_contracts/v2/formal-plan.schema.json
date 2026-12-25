@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:formal-plan",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.formal-plan/1.0"
+    },
+    "plan_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "criterion_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requested": {
+      "type": "boolean"
+    },
+    "required": {
+      "type": "boolean"
+    },
+    "representation": {
+      "enum": [
+        "abstract_model",
+        "implementation"
+      ]
+    },
+    "correspondence_verified": {
+      "type": "boolean"
+    },
+    "variables": {
+      "type": "object"
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "transition": {
+      "type": "object"
+    },
+    "claim": {
+      "type": "string",
+      "minLength": 1
+    },
+    "independent_review": {
+      "type": "object",
+      "properties": {
+        "reviewed": {
+          "type": "boolean"
+        },
+        "translation_checked": {
+          "type": "boolean"
+        },
+        "non_vacuity_checked": {
+          "type": "boolean"
+        },
+        "reviewer": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "reviewed",
+        "translation_checked",
+        "non_vacuity_checked",
+        "reviewer"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schema",
+    "plan_id",
+    "criterion_id",
+    "requested",
+    "required",
+    "representation",
+    "correspondence_verified",
+    "variables",
+    "assumptions",
+    "transition",
+    "claim",
+    "independent_review"
+  ],
+  "additionalProperties": false
+}

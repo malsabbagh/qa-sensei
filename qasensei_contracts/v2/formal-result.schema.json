@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:formal-result",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.formal-result/1.0"
+    },
+    "plan_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "criterion_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plan_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "checker_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "checker_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "proved_under_assumptions",
+        "no_counterexample_within_bounds",
+        "counterexample",
+        "unknown_timeout",
+        "unsupported",
+        "not_requested"
+      ]
+    },
+    "required": {
+      "type": "boolean"
+    },
+    "gate_hold": {
+      "type": "boolean"
+    },
+    "representation": {
+      "enum": [
+        "abstract_model",
+        "implementation"
+      ]
+    },
+    "correspondence_verified": {
+      "type": "boolean"
+    },
+    "implementation_proof_claimed": {
+      "type": "boolean"
+    },
+    "states_checked": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "counterexample": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "replaces_behavioral_qa": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schema",
+    "plan_id",
+    "criterion_id",
+    "plan_digest",
+    "checker_id",
+    "checker_version",
+    "status",
+    "required",
+    "gate_hold",
+    "representation",
+    "correspondence_verified",
+    "implementation_proof_claimed",
+    "states_checked",
+    "counterexample",
+    "reason",
+    "replaces_behavioral_qa"
+  ],
+  "additionalProperties": false
+}
