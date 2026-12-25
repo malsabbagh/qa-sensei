@@ -68,6 +68,7 @@ def is_v2_invocation(argv):
         "planner-validate-config",
         "planner-replay",
         "plan-acceptance",
+        "plan-verification",
     ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
@@ -581,6 +582,43 @@ def _cmd_plan_acceptance(rest):
     return 0 if result["status"] == "completed" else 2
 
 
+def _cmd_plan_verification(rest):
+    parser = _V2Parser(prog="qa-sensei plan-verification")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--acceptance", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--profiles", required=True, help="Comma-separated qualified profile IDs")
+    parser.add_argument("--request-id", default="req-verification-1")
+    parser.add_argument("--operation-id", default="op-verification-1")
+    parser.add_argument("--attempt-id", default="att-verification-1")
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(rest)
+
+    from .common import canon, write_exclusive
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.verification import run_verification_stage
+
+    config = load_planner_config(args.config)
+    route = resolve_stage_route(config, "verification")
+    acceptance_out = loads_strict(read_regular(args.acceptance, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
+    result = run_verification_stage(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        acceptance_output=acceptance_out,
+        qualified_profiles=profiles,
+        route=route,
+        mode="live",
+    )
+    if args.out:
+        write_exclusive(args.out, canon(result))
+    emit(result)
+    return 0 if result["status"] == "completed" else 2
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -600,6 +638,8 @@ def dispatch_v2(argv):
             return _cmd_planner_replay(rest)
         if cmd == "plan-acceptance":
             return _cmd_plan_acceptance(rest)
+        if cmd == "plan-verification":
+            return _cmd_plan_verification(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":

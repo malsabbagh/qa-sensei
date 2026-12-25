@@ -980,6 +980,41 @@ DEFS_V2 = {
         scope_exclusions=_array(TEXT),
         unresolved_questions=_array(_ref("acceptance-question")),
     ),
+    # Verification Designer (#56):
+    "verification-negative-control": _record(
+        description=TEXT,
+        discriminating_observable=OBJECT,
+    ),
+    "verification-check": _record(
+        check_id=TEXT,
+        criterion_ids=_array(TEXT, 1, MAX_CRITERIA),
+        level=_choice("unit", "contract", "component", "integration", "end_to_end"),
+        profile=TEXT,
+        proof_tier=_choice("required", "optional"),
+        fixture_ref=TEXT,
+        independent_observable=TEXT,
+        expected_observable=OBJECT,
+        negative_control=_ref("verification-negative-control"),
+        evidence_type=_choice(
+            "structured_observation",
+            "persisted_state",
+            "http_response",
+            "browser_assertion",
+            "cli_json_stdout",
+            "capture_artifact",
+        ),
+        inconclusive_disposition=_choice("hold", "incomplete_fail_closed"),
+        clarification_owner=TEXT,
+    ),
+    "verification-plan": _record(
+        schema=_fixed("sensei.qa.verification-plan/1.0"),
+        story_id=TEXT,
+        acceptance_revision=POS_INT,
+        parent_artifact_digest=SHA,
+        checks=_array(_ref("verification-check"), 1, MAX_CHECKS),
+        boundary_obligations=_array(TEXT),
+        risk_selection=NULLABLE_OBJECT,
+    ),
 }
 
 PUBLIC_V2 = (
@@ -1011,6 +1046,7 @@ PUBLIC_V2 = (
     "stage-input",
     "stage-output",
     "acceptance-plan",
+    "verification-plan",
 )
 
 
