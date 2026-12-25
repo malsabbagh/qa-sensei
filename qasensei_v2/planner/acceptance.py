@@ -453,6 +453,8 @@ def run_acceptance_stage(
                 approved_methods=out["approved_methods"],
                 sanitization=out["sanitization"],
                 hold_reasons=["blocking_clarification_required"],
-                limitations=out["limitations"] + updated_payload["independence_statement"]["limitations"],
+                limitations=sorted(
+                    set(out["limitations"] + updated_payload["independence_statement"]["limitations"])
+                ),
             )
     return out
