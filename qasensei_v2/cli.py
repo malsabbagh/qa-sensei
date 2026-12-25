@@ -23,6 +23,7 @@ from .common import (
     write_all,
 )
 from . import evidence
+from .local_sanitizer import privacy_task
 
 
 class _V2Parser(argparse.ArgumentParser):
@@ -505,6 +506,11 @@ def _cmd_reconcile(rest):
 
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
+    with privacy_task():
+        return _dispatch_v2(argv)
+
+
+def _dispatch_v2(argv):
     try:
         if not argv:
             raise QAError("missing command", code="invalid_arguments")
