@@ -172,6 +172,48 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
         )
         for s in sentinels:
             self.assertNotIn(s, json.dumps(projected))
+        self.assertEqual(
+            projected,
+            {
+                "story_id": "S-1",
+                "criteria": [
+                    {"criterion_id": "C-1", "summary": "total is 725 cents"},
+                    {"criterion_id": "C-2", "summary": "reject negative"},
+                ],
+            },
+        )
+        checks_source = {
+            "story_id": "S-2",
+            "checks": [
+                {
+                    "check_id": "CHK-1",
+                    "criterion_ids": ["C-1", "C-2"],
+                    "profile": "installed-package/1",
+                    "internal_secret": "DROP_ME",
+                },
+                {
+                    "check_id": "CHK-2",
+                    "criterion_ids": ["C-2"],
+                    "profile": "installed-package/1",
+                    "extra_field": "ALSO_DROP",
+                },
+            ],
+            "unlisted_top": "NEVER_KEEP",
+        }
+        checks_projected = project_fields(
+            checks_source,
+            ["story_id", "checks.*.check_id", "checks.*.criterion_ids", "checks.*.profile"],
+        )
+        self.assertEqual(
+            checks_projected,
+            {
+                "story_id": "S-2",
+                "checks": [
+                    {"check_id": "CHK-1", "criterion_ids": ["C-1", "C-2"], "profile": "installed-package/1"},
+                    {"check_id": "CHK-2", "criterion_ids": ["C-2"], "profile": "installed-package/1"},
+                ],
+            },
+        )
 
         captured_messages = []
         responses = [

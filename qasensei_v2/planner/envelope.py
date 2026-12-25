@@ -331,7 +331,6 @@ def project_fields(source_obj: dict, allowlist: Iterable[str]) -> dict:
                 existing = _project_nested(projected, parts[:star_idx])
                 if existing is _MISSING:
                     existing = [{} for _ in raw_list]
-                    _assign_nested(projected, parts[:star_idx], existing)
                 elif not isinstance(existing, list):
                     raise QAError(
                         f"conflicting projection path for wildcard list: {field}",
@@ -357,6 +356,7 @@ def project_fields(source_obj: dict, allowlist: Iterable[str]) -> dict:
                             code="invalid_projection",
                         )
                     existing[idx][item_key] = deepcopy(item[item_key])
+                _assign_nested(projected, parts[:star_idx], existing)
             continue
         val = _project_nested(source_obj, parts)
         if val is not _MISSING:

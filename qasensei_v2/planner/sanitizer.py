@@ -322,3 +322,125 @@ def resolve_sanitizer(
         return backend.sanitize_packet(packet, vault=vault)
 
     return _run
+
+
+# Authorized external outbound evaluator registry (e.g. Daybreak exact-request
+# evaluation seam, #63). Never sends traffic anywhere by itself; callers or
+# hosts register an authorized local evaluator callable and opt in via
+# `evaluator_id` or environment/policy. Fails closed when a requested evaluator
+# is unavailable or rejects an outgoing request.
+_EVALUATORS: dict[str, Callable[[dict], dict]] = {}
+
+
+def register_outbound_evaluator(
+    evaluator_id: str,
+    evaluator_fn: Callable[[dict], dict],
+) -> None:
+    """Register an authorized outbound request evaluator (e.g. Daybreak)."""
+    if not isinstance(evaluator_id, str) or not evaluator_id:
+        raise QAError("evaluator_id must be a nonempty string", code="invalid_input")
+    if not callable(evaluator_fn):
+        raise QAError("evaluator_fn must be callable", code="invalid_input")
+    _EVALUATORS[evaluator_id] = evaluator_fn
+
+
+def unregister_outbound_evaluator(evaluator_id: str) -> None:
+    """Remove a previously registered outbound request evaluator."""
+    _EVALUATORS.pop(evaluator_id, None)
+
+
+def list_outbound_evaluators() -> list[str]:
+    """Return sorted IDs of registered outbound request evaluators."""
+    return sorted(_EVALUATORS.keys())
+
+
+def evaluate_outbound_request(
+    request_context: dict,
+    *,
+    evaluator_id: str | None = None,
+    required: bool = False,
+) -> dict:
+    """Evaluate an exact serialized outgoing request via an authorized evaluator.
+
+    `request_context` includes `context_kind` (`"initial"`, `"repair"`, or
+    `"retained_evidence"`), `stage`, `route`, `messages` (or sanitized bytes),
+    and `sanitization` metadata. Returns `{"status": "not_configured"}` when no
+    evaluator is registered and `required=False`; fails closed otherwise.
+    """
+    if not isinstance(request_context, dict):
+        raise QAError("request_context must be an object", code="outbound_evaluation_failed")
+    target_id = evaluator_id
+    if target_id is None:
+        if not _EVALUATORS:
+            if required:
+                raise QAError(
+                    "required outbound evaluator is not configured",
+                    code="outbound_evaluator_unavailable",
+                )
+            return {"status": "not_configured", "evaluator_id": None, "allowed": True}
+        if len(_EVALUATORS) > 1:
+            raise QAError(
+                "multiple outbound evaluators registered; specify evaluator_id explicitly",
+                code="outbound_evaluator_ambiguous",
+                details={"registered": sorted(_EVALUATORS.keys())},
+            )
+        target_id = next(iter(_EVALUATORS))
+    fn = _EVALUATORS.get(target_id)
+    if fn is None:
+        raise QAError(
+            f"requested outbound evaluator is unavailable: {target_id!r}",
+            code="outbound_evaluator_unavailable",
+            details={"evaluator_id": target_id},
+        )
+    try:
+        decision = fn(deepcopy(request_context))
+    except QAError:
+        raise
+    except Exception as exc:
+        raise QAError(
+            f"outbound evaluator {target_id!r} failed: {exc}",
+            code="outbound_evaluation_failed",
+            details={"evaluator_id": target_id},
+        ) from exc
+    if not isinstance(decision, dict) or type(decision.get("allowed")) is not bool:
+        raise QAError(
+            f"outbound evaluator {target_id!r} returned invalid decision object",
+            code="outbound_evaluation_failed",
+            details={"evaluator_id": target_id},
+        )
+    if not decision["allowed"]:
+        raise QAError(
+            f"outbound request rejected by evaluator {target_id!r}: {decision.get('reason', 'blocked')}",
+            code="outbound_request_rejected",
+            details={"evaluator_id": target_id, "reason": decision.get("reason")},
+        )
+    return {
+        "status": "approved",
+        "evaluator_id": target_id,
+        "allowed": True,
+        "findings": list(decision.get("findings") or []),
+    }
+
+
+def evaluate_retained_evidence_bytes(
+    raw_bytes: bytes,
+    *,
+    evaluator_id: str | None = None,
+    required: bool = False,
+) -> tuple[bytes, dict]:
+    """Sanitize retained evidence bytes locally and route through the outbound evaluator seam."""
+    from ..common import sanitize_bytes
+
+    sanitized = sanitize_bytes(raw_bytes)
+    text = sanitized.decode("utf-8", errors="replace")
+    result = evaluate_outbound_request(
+        {
+            "context_kind": "retained_evidence",
+            "stage": "evidence_retention",
+            "payload_text": text,
+            "byte_length": len(sanitized),
+        },
+        evaluator_id=evaluator_id,
+        required=required,
+    )
+    return sanitized, result

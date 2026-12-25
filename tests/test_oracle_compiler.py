@@ -281,6 +281,167 @@ class OracleCompilerTests(unittest.TestCase):
         with self.assertRaises(QAError):
             oracle_freeze(compiled2["inventory"], compiled2["draft"], approval, policy=policy, catalog=catalog)
 
+    def test_integration_plan_assertion_change_invalidates_freeze_and_refuses_unrepresentable(self):
+        from qasensei_v2.common import normalized_sha
+        from qasensei_v2.planner.envelope import build_stage_output
+
+        policy = _load(NOTES_V2 / "policy.json")
+        catalog = _load(NOTES_V2 / "catalog.json")
+        subj, acc, ver_base, _ = _build_stage_chain(rev=1, total_expected=875)
+
+        # Build a verification output that explicitly declares a boundary obligation.
+        ver_payload = dict(ver_base["payload"])
+        ver_payload["boundary_obligations"] = ["persist_across_restart"]
+        ver = build_stage_output(
+            stage="verification",
+            request_id="req-v-int",
+            operation_id="op-int",
+            attempt_id="att-v-int",
+            subject=subj,
+            projected_input={"story_id": ver_payload["story_id"]},
+            sanitized_input_digest=normalized_sha({"v": 1}),
+            prompt_version="verification-designer/1.0",
+            route=ver_base["route"],
+            status="completed",
+            payload_schema=VERIFICATION_PLAN_SCHEMA,
+            payload=ver_payload,
+            parent_artifact_digest=acc["artifact_digest"],
+        )
+
+        def make_integ(assertion_text, *, profile="fixture-double/1", sc_stage="pre_merge", action="assert_persisted"):
+            payload = {
+                "schema": "sensei.qa.integration-plan/1.0",
+                "story_id": ver_payload["story_id"],
+                "applicability": "applicable",
+                "not_applicable_reason": None,
+                "parent_artifact_digest": ver["artifact_digest"],
+                "stage_scope": "both" if sc_stage == "landed" else "pre_merge",
+                "components": ["cli", "datastore"],
+                "setup_steps": ["prepare isolated datastore"],
+                "scenarios": [{
+                    "scenario_id": "SC-persist",
+                    "criterion_ids": ["C-ledger-persist"],
+                    "profile": profile,
+                    "stage": sc_stage,
+                    "steps": [
+                        {"step_id": "S1", "action": "write_note", "target": "cli", "criterion_ids": ["C-ledger-persist"], "expected_effect": "entry stored"},
+                        {"step_id": "S2", "action": "restart_service", "target": "cli", "criterion_ids": ["C-ledger-persist"], "expected_effect": "process restarted"},
+                        {"step_id": "S3", "action": action, "target": "datastore", "criterion_ids": ["C-ledger-persist"], "expected_effect": "entry survived"},
+                    ],
+                    "boundary_assertions": [assertion_text],
+                    "failure_restart_control": {
+                        "control_type": "restart_persistence",
+                        "description": "relaunch after write",
+                        "fails_when": "volatile memory loses entry",
+                    },
+                    "preserves_unrelated_data": True,
+                    "evidence_types": ["cli_json_stdout"],
+                }],
+                "cleanup_steps": ["remove temp datastore"],
+            }
+            return build_stage_output(
+                stage="integration",
+                request_id=f"req-i-{normalized_sha(payload)[:6]}",
+                operation_id="op-int",
+                attempt_id="att-i-1",
+                subject=subj,
+                projected_input={"story_id": ver_payload["story_id"]},
+                sanitized_input_digest=normalized_sha(payload),
+                prompt_version="integration-designer/1.0",
+                route=ver_base["route"],
+                status="completed",
+                payload_schema=payload["schema"],
+                payload=payload,
+                parent_artifact_digest=ver["artifact_digest"],
+            )
+
+        c1 = compile_plans_to_native(
+            subject=subj, acceptance_output=acc, verification_output=ver,
+            integration_output=make_integ("stored_total_cents == 875 after restart"),
+            catalog=catalog,
+        )
+        c2 = compile_plans_to_native(
+            subject=subj, acceptance_output=acc, verification_output=ver,
+            integration_output=make_integ("stored_total_cents == 875 AND unrelated_entry == preserved"),
+            catalog=catalog,
+        )
+        validate_v2("compile-manifest", c1["compile_manifest"])
+        Draft202012Validator(standalone_v2("compile-manifest")).validate(c1["compile_manifest"])
+        self.assertIn("INT-SC-persist", c1["compile_manifest"]["compiled_integration_check_ids"])
+        self.assertNotEqual(c1["compile_manifest"]["draft_sha256"], c2["compile_manifest"]["draft_sha256"])
+        self.assertNotEqual(c1["compile_manifest"]["design_sha256"], c2["compile_manifest"]["design_sha256"])
+
+        p1 = oracle_preview(c1["inventory"], c1["draft"], policy=policy, catalog=catalog)
+        self.assertTrue(p1["valid_for_freeze"], p1["refusals"])
+        app1 = {
+            "schema": "sensei.qa.oracle-approval/1.0",
+            "approval_ref": "APP-int-1",
+            "approver": "qa-lead",
+            "decision": "approved",
+            "design_sha256": p1["design_sha256"],
+        }
+        oracle_freeze(c1["inventory"], c1["draft"], app1, policy=policy, catalog=catalog)
+        with self.assertRaises(QAError) as ctx:
+            oracle_freeze(c2["inventory"], c2["draft"], app1, policy=policy, catalog=catalog)
+        self.assertEqual(ctx.exception.code, "approval_digest_mismatch")
+
+        # Landed scenario produces separate landed obligation
+        c_landed = compile_plans_to_native(
+            subject=subj, acceptance_output=acc, verification_output=ver,
+            integration_output=make_integ("landed persistence verified", sc_stage="landed"),
+            catalog=catalog,
+        )
+        obl_stages = {o["obligation_id"]: o["stage"] for o in c_landed["draft"]["obligations"]}
+        self.assertIn("landed", obl_stages.values())
+        self.assertIn("pre_merge", obl_stages.values())
+
+        # Unrepresentable profile fails closed
+        with self.assertRaises(QAError) as ctx_unrep:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=make_integ("bad profile", profile="python-json-check/1"),
+                catalog=catalog,
+            )
+        self.assertEqual(ctx_unrep.exception.code, "unresolved_integration_scenario")
+
+        # Injected shell command fails closed
+        bad_cmd = make_integ("bash -c 'rm -rf /'")
+        with self.assertRaises(QAError) as ctx_cmd:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=bad_cmd,
+                catalog=catalog,
+            )
+        self.assertEqual(ctx_cmd.exception.code, "forbidden_executable_command")
+
+        # not_applicable refused when boundary_obligations exist
+        na_payload = {
+            "schema": "sensei.qa.integration-plan/1.0",
+            "story_id": ver_payload["story_id"],
+            "applicability": "not_applicable",
+            "not_applicable_reason": "incorrect claim",
+            "parent_artifact_digest": ver["artifact_digest"],
+            "stage_scope": "pre_merge",
+            "components": [],
+            "setup_steps": [],
+            "scenarios": [],
+            "cleanup_steps": [],
+        }
+        na_out = build_stage_output(
+            stage="integration", request_id="req-i-na", operation_id="op-int", attempt_id="att-i-na",
+            subject=subj, projected_input={"story_id": ver_payload["story_id"]},
+            sanitized_input_digest=normalized_sha(na_payload), prompt_version="integration-designer/1.0",
+            route=ver_base["route"], status="not_applicable", payload_schema=na_payload["schema"],
+            payload=na_payload, parent_artifact_digest=ver["artifact_digest"],
+        )
+        with self.assertRaises(QAError) as ctx_na:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=na_out,
+                catalog=catalog,
+            )
+        self.assertEqual(ctx_na.exception.code, "unresolved_integration_obligations")
+
 
 if __name__ == "__main__":
     unittest.main()

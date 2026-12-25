@@ -22,7 +22,7 @@ from .envelope import (
     default_sanitization_summary,
     verify_stage_output,
 )
-from .sanitizer import LocalPseudonymVault, resolve_sanitizer
+from .sanitizer import LocalPseudonymVault, evaluate_outbound_request, resolve_sanitizer
 
 MAX_RESPONSE_BYTES = CAP
 
@@ -362,6 +362,27 @@ def call_stage_model(
             {"role": "system", "content": str(sanitized_packet["system_prompt"])},
             {"role": "user", "content": json.dumps(user_obj, sort_keys=True, ensure_ascii=False)},
         ]
+
+        # Route the exact serialized outbound request through any registered
+        # authorized evaluator (e.g. Daybreak) on BOTH initial and repair calls.
+        evaluate_outbound_request(
+            {
+                "context_kind": "repair" if attempt > 0 else "initial",
+                "attempt": attempt,
+                "stage": stage,
+                "request_id": request_id,
+                "route": {
+                    "provider": route.get("provider"),
+                    "model": route.get("model"),
+                    "base_url_host": route.get("base_url_host", ""),
+                },
+                "messages": messages,
+                "sanitization": san_summary,
+                "packet_digest": packet_digest,
+            },
+            evaluator_id=route.get("outbound_evaluator_id"),
+            required=bool(route.get("require_outbound_evaluator", False)),
+        )
 
         if attempt > 0:
             repairs += 1

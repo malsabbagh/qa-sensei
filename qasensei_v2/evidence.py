@@ -1723,7 +1723,13 @@ def verify_export_v2(
     return raw_export, export_obj, report_obj
 
 
-def gate_v2(report_or_export, *, require_lineage=True, allow_unverified_lineage=False):
+def gate_v2(
+    report_or_export,
+    *,
+    require_lineage=True,
+    allow_unverified_lineage=False,
+    formal_results=None,
+):
     """Evaluate gate decision in exact #19 precedence order and emit ALL reasons."""
     if not isinstance(report_or_export, dict):
         return {
@@ -1806,6 +1812,55 @@ def gate_v2(report_or_export, *, require_lineage=True, allow_unverified_lineage=
     elif verdict != "passed":
         hold_reasons.append("invalid_verdict")
 
+    # 6. Optional/required formal-verification results (#78).
+    # Formal proofs NEVER override failed or incomplete behavioral QA.
+    formal_summary = None
+    if formal_results is not None:
+        if not isinstance(formal_results, list):
+            hold_reasons.append("invalid_formal_results")
+        else:
+            formal_summary = []
+            valid_formal_statuses = (
+                "proved_under_assumptions",
+                "no_counterexample_within_bounds",
+                "counterexample",
+                "unknown_timeout",
+                "unsupported",
+                "not_requested",
+            )
+            for idx, fres in enumerate(formal_results):
+                if not isinstance(fres, dict) or fres.get("schema") != "sensei.qa.formal-result/1.0":
+                    hold_reasons.append(f"invalid_formal_result:{idx}")
+                    continue
+                if fres.get("replaces_behavioral_qa") is not False:
+                    hold_reasons.append(f"formal_replaces_behavioral_refused:{fres.get('plan_id', idx)}")
+                    continue
+                p_digest = fres.get("plan_digest")
+                checker_id = fres.get("checker_id")
+                if not isinstance(p_digest, str) or not S64.fullmatch(p_digest) or not isinstance(checker_id, str) or not checker_id:
+                    hold_reasons.append(f"invalid_formal_provenance:{fres.get('plan_id', idx)}")
+                    continue
+                f_status = fres.get("status")
+                f_req = bool(fres.get("required", False))
+                if f_status not in valid_formal_statuses:
+                    hold_reasons.append(f"invalid_formal_status:{fres.get('plan_id', idx)}")
+                    continue
+                formal_summary.append({
+                    "plan_id": fres.get("plan_id"),
+                    "criterion_id": fres.get("criterion_id"),
+                    "plan_digest": p_digest,
+                    "checker_id": checker_id,
+                    "status": f_status,
+                    "required": f_req,
+                    "implementation_proof_claimed": bool(fres.get("implementation_proof_claimed", False)),
+                    "replaces_behavioral_qa": False,
+                })
+                if f_req:
+                    if f_status == "counterexample":
+                        fail_reasons.append("formal_counterexample")
+                    elif f_status in ("unknown_timeout", "unsupported", "no_counterexample_within_bounds", "not_requested"):
+                        hold_reasons.append(f"formal_required_{f_status}")
+
     # Precedence: holds (2) > verified failure (1) > incomplete (2) > pass (0).
     if hold_reasons:
         exit_code = 2
@@ -1817,7 +1872,7 @@ def gate_v2(report_or_export, *, require_lineage=True, allow_unverified_lineage=
         exit_code = 0
 
     reasons = hold_reasons + fail_reasons + incomplete_reasons
-    return {
+    out = {
         "schema": "sensei.qa.gate/2.0",
         "exit_code": exit_code,
         "verdict": verdict,
@@ -1827,3 +1882,6 @@ def gate_v2(report_or_export, *, require_lineage=True, allow_unverified_lineage=
         "source_qualified": effective_source_qualified,
         "reasons": reasons,
     }
+    if formal_summary is not None:
+        out["formal_summary"] = formal_summary
+    return out
