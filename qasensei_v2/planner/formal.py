@@ -173,15 +173,25 @@ def _try_affine_equality_proof(
                 continue
             if av in subst:
                 for bv, bcoeff in subst[av].items():
+                    if bcoeff == 0:
+                        continue
                     if bv == "__const__":
                         out["__const__"] += coeff * bcoeff
                     elif bv in out:
                         out[bv] += coeff * bcoeff
+                    else:
+                        return None
             elif av in out:
                 out[av] += coeff
+            else:
+                return None
         return out
 
-    return eval_affine(lhs) == eval_affine(rhs)
+    lhs_eval = eval_affine(lhs)
+    rhs_eval = eval_affine(rhs)
+    if lhs_eval is None or rhs_eval is None:
+        return False
+    return lhs_eval == rhs_eval
 
 
 def verify_formal_plan(
@@ -200,7 +210,12 @@ def verify_formal_plan(
     plan_digest = normalized_sha(plan)
 
     def _result(status: str, *, states: int = 0, cex: dict | None = None, reason: str | None = None, impl_proof: bool = False) -> dict:
-        hold = required and status in ("counterexample", "unknown_timeout", "unsupported")
+        hold = required and status in (
+            "counterexample",
+            "unknown_timeout",
+            "unsupported",
+            "no_counterexample_within_bounds",
+        )
         return {
             "schema": FORMAL_RESULT_SCHEMA,
             "plan_id": plan["plan_id"],
@@ -222,6 +237,9 @@ def verify_formal_plan(
 
     if not requested:
         return _result("not_requested", reason="Formal verification was not requested for this property.")
+
+    if not is_int(max_states) or max_states <= 0 or not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
+        raise QAError("max_states and timeout_seconds must be positive", code="invalid_arguments")
 
     review = plan.get("independent_review") or {}
     if not (
@@ -279,7 +297,7 @@ def verify_formal_plan(
                     "proved_under_assumptions",
                     states=checked,
                     reason="Algebraically proved affine conservation under stated assumptions with non-vacuity witness.",
-                    impl_proof=(representation == "implementation" and correspondence),
+                    impl_proof=False,
                 )
             return _result("unknown_timeout", states=checked, reason=f"Reached max_states={max_states} effort bound.")
         if (time.monotonic() - start) > timeout_seconds:
@@ -310,7 +328,7 @@ def verify_formal_plan(
             "proved_under_assumptions",
             states=checked,
             reason="Algebraically proved under stated assumptions and confirmed non-vacuous.",
-            impl_proof=(representation == "implementation" and correspondence),
+            impl_proof=False,
         )
 
     return _result(
