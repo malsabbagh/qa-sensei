@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:risk-selection",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.risk-selection/1.0"
+    },
+    "story_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "selected",
+        "hold"
+      ]
+    },
+    "hold_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "tie_break_rule": {
+      "type": "string",
+      "minLength": 1
+    },
+    "budget_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "estimated_mandatory_cost_seconds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "estimated_optional_cost_seconds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "selected_mandatory_check_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "selected_optional_check_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "deprioritized_optional": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/risk-deprioritized"
+      }
+    },
+    "ignored_mandatory_waive_attempts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "unknowns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "selection_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "story_id",
+    "status",
+    "hold_reasons",
+    "tie_break_rule",
+    "budget_seconds",
+    "estimated_mandatory_cost_seconds",
+    "estimated_optional_cost_seconds",
+    "selected_mandatory_check_ids",
+    "selected_optional_check_ids",
+    "deprioritized_optional",
+    "ignored_mandatory_waive_attempts",
+    "unknowns",
+    "selection_digest"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "risk-deprioritized": {
+      "type": "object",
+      "properties": {
+        "check_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "risk_score": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimated_cost_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "check_id",
+        "risk_score",
+        "estimated_cost_seconds",
+        "reason"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
