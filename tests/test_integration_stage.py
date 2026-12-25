@@ -1,0 +1,223 @@
+"""Tests for Integration Designer stage (`IntegrationPlan/v1`, #57)."""
+import json
+import unittest
+
+from jsonschema import Draft202012Validator
+
+from qasensei_v2.common import QAError
+from qasensei_v2.contracts import standalone_v2, validate_v2
+from qasensei_v2.planner import resolve_stage_route
+from qasensei_v2.planner.acceptance import ACCEPTANCE_PLAN_SCHEMA, run_acceptance_stage
+from qasensei_v2.planner.integration import (
+    INTEGRATION_PLAN_SCHEMA,
+    run_integration_stage,
+    validate_integration_plan,
+)
+from qasensei_v2.planner.routing import PLANNER_CONFIG_SCHEMA
+from qasensei_v2.planner.verification import VERIFICATION_PLAN_SCHEMA, run_verification_stage
+
+
+def _subject(story_id):
+    return {
+        "repo": "malsabbagh/notes",
+        "base": "1" * 40,
+        "head": None,
+        "source_id": story_id,
+        "content_sha256": "d" * 64,
+    }
+
+
+def _route(stage):
+    return resolve_stage_route(
+        {
+            "schema": PLANNER_CONFIG_SCHEMA,
+            "default_route": {"provider": "local-ollama", "model": "gemma4:latest", "max_repair_attempts": 0},
+        },
+        stage,
+        env={},
+    )
+
+
+def _upstream_ver(story_id, boundary_obligations):
+    subj = _subject(story_id)
+    story = {
+        "story_id": story_id,
+        "title": "Persist notes across restart",
+        "requirements": [
+            {"id": "R-persist", "text": "Saved note persists across service restart.", "mandatory": True},
+        ],
+        "user_outcomes": ["Note survives restart."],
+        "scope": "integrated_feature",
+        "policy_constraints": [],
+        "clarifications": [],
+    }
+    acc_plan = {
+        "schema": ACCEPTANCE_PLAN_SCHEMA,
+        "story_id": story_id,
+        "revision": 1,
+        "prior_revision_digest": None,
+        "ambiguity_status": "clear",
+        "independence_statement": {"isolated_from_candidate": True, "limitations": []},
+        "criteria": [{
+            "criterion_id": "C-persist",
+            "requirement_ids": ["R-persist"],
+            "origin": "owner_requirement",
+            "mandatory": True,
+            "summary": "Saved note persists across service restart.",
+            "pass_condition": "Note is readable after service restart.",
+            "fail_condition": "Note missing after service restart despite HTTP 200.",
+            "waivable": False,
+        }],
+        "scope_exclusions": [],
+        "unresolved_questions": [],
+    }
+    acc_out = run_acceptance_stage(
+        request_id="req-a", operation_id="op-a", attempt_id="att-a",
+        subject=subj, story_input=story, route=_route("acceptance"),
+        transport_fn=lambda r, m: (json.dumps(acc_plan), "gemma4:latest", {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": None, "known": True}),
+        mode="mock",
+    )
+    vp = {
+        "schema": VERIFICATION_PLAN_SCHEMA,
+        "story_id": story_id,
+        "acceptance_revision": 1,
+        "parent_artifact_digest": acc_out["artifact_digest"],
+        "checks": [{
+            "check_id": "CHK-restart",
+            "criterion_ids": ["C-persist"],
+            "level": "integration" if boundary_obligations else "unit",
+            "profile": "container-service/1" if boundary_obligations else "python-json-check/1",
+            "proof_tier": "required",
+            "fixture_ref": "fixtures/notes-v2/inventory.json",
+            "independent_observable": "note body read after container replace",
+            "expected_observable": {"found_after_replace": True},
+            "negative_control": {
+                "description": "Memory-only wiring returns HTTP 200 on write but loses note after restart",
+                "discriminating_observable": {"found_after_replace": False},
+            },
+            "evidence_type": "persisted_state",
+            "inconclusive_disposition": "hold",
+            "clarification_owner": "qa-lead",
+        }],
+        "boundary_obligations": boundary_obligations,
+        "risk_selection": None,
+    }
+    return subj, run_verification_stage(
+        request_id="req-v", operation_id="op-v", attempt_id="att-v",
+        subject=subj, acceptance_output=acc_out,
+        qualified_profiles=["container-service/1", "python-json-check/1"],
+        route=_route("verification"),
+        transport_fn=lambda r, m: (json.dumps(vp), "gemma4:latest", {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": None, "known": True}),
+        mode="mock",
+    )
+
+
+def _valid_int_plan(story_id, parent_digest, *, profile="container-service/1"):
+    return {
+        "schema": INTEGRATION_PLAN_SCHEMA,
+        "story_id": story_id,
+        "applicability": "applicable",
+        "not_applicable_reason": None,
+        "parent_artifact_digest": parent_digest,
+        "stage_scope": "both",
+        "components": ["app-service", "datastore"],
+        "setup_steps": ["Seed unrelated existing note N-0"],
+        "scenarios": [{
+            "scenario_id": "SC-restart-durability",
+            "criterion_ids": ["C-persist"],
+            "profile": profile,
+            "stage": "pre_merge",
+            "steps": [
+                {"step_id": "ST-1", "action": "c_store_write", "target": "app-service", "criterion_ids": ["C-persist"], "expected_effect": "Note stored"},
+                {"step_id": "ST-2", "action": "replace_service", "target": "app-service", "criterion_ids": ["C-persist"], "expected_effect": "App container replaced"},
+                {"step_id": "ST-3", "action": "c_store_reconnect_read", "target": "datastore", "criterion_ids": ["C-persist"], "expected_effect": "Note survives restart"},
+                {"step_id": "ST-4", "action": "assert_unrelated_preserved", "target": "datastore", "criterion_ids": ["C-persist"], "expected_effect": "Unrelated note N-0 preserved"},
+            ],
+            "boundary_assertions": ["HTTP 200 alone does not prove durability; post-restart read must match"],
+            "failure_restart_control": {
+                "control_type": "memory_only_loss",
+                "description": "In-memory app returns HTTP 200 on write but loses data after replace_service",
+                "fails_when": "found_after_replace is false",
+            },
+            "preserves_unrelated_data": True,
+            "evidence_types": ["persisted_state", "http_response"],
+        }],
+        "cleanup_steps": ["teardown owned containers and volumes"],
+    }
+
+
+class IntegrationStageTests(unittest.TestCase):
+    def test_single_component_story_records_not_applicable_with_zero_model_calls(self):
+        subj, ver = _upstream_ver("single-comp-1", [])
+        called = False
+
+        def never_call(route, messages):
+            nonlocal called
+            called = True
+            raise AssertionError("must not call model")
+
+        out = run_integration_stage(
+            request_id="req-i", operation_id="op-i", attempt_id="att-i",
+            subject=subj, verification_output=ver,
+            interface_contracts=None, qualified_environments=[],
+            route=_route("integration"), transport_fn=never_call, mode="mock",
+        )
+        self.assertFalse(called)
+        self.assertEqual(out["status"], "not_applicable")
+        self.assertEqual(out["route"]["calls"], 0)
+        self.assertEqual(out["payload"]["applicability"], "not_applicable")
+        validate_v2("integration-plan", out["payload"])
+        Draft202012Validator(standalone_v2("integration-plan")).validate(out["payload"])
+
+    def test_durable_restart_flow_and_unmet_env_or_contract_holds(self):
+        subj, ver = _upstream_ver("notes-int-1", ["durable write -> restart -> read across app/datastore"])
+        plan = _valid_int_plan("notes-int-1", ver["artifact_digest"])
+
+        out = run_integration_stage(
+            request_id="req-i2", operation_id="op-i2", attempt_id="att-i2",
+            subject=subj, verification_output=ver,
+            interface_contracts=[{"name": "notes-http-v1", "endpoints": ["POST /notes", "GET /notes/{id}"]}],
+            qualified_environments=["container-service/1"],
+            route=_route("integration"),
+            transport_fn=lambda r, m: (json.dumps(plan), "gemma4:latest", {"input_tokens": 25, "output_tokens": 25, "total_tokens": 50, "cost_usd": None, "known": True}),
+            mode="mock",
+        )
+        self.assertEqual(out["status"], "completed")
+        validate_v2("integration-plan", out["payload"])
+        Draft202012Validator(standalone_v2("integration-plan")).validate(out["payload"])
+
+        # Missing interface contract holds
+        with self.assertRaises(QAError) as ctx:
+            run_integration_stage(
+                request_id="req-i3", operation_id="op-i3", attempt_id="att-i3",
+                subject=subj, verification_output=ver,
+                interface_contracts=None, qualified_environments=["container-service/1"],
+                route=_route("integration"), mode="mock",
+            )
+        self.assertEqual(ctx.exception.code, "missing_interface_contract")
+
+        # Unavailable required environment holds (never silently simulates)
+        with self.assertRaises(QAError) as ctx:
+            validate_integration_plan(
+                plan, ver["payload"],
+                expected_parent_digest=ver["artifact_digest"],
+                qualified_environments={"fixture-double/1"},
+                require_persistence_restart=True,
+            )
+        self.assertEqual(ctx.exception.code, "unavailable_integration_environment")
+
+        # Missing restart step on durability obligation holds
+        no_restart = _valid_int_plan("notes-int-1", ver["artifact_digest"])
+        no_restart["scenarios"][0]["steps"] = [no_restart["scenarios"][0]["steps"][0]]
+        with self.assertRaises(QAError) as ctx:
+            validate_integration_plan(
+                no_restart, ver["payload"],
+                expected_parent_digest=ver["artifact_digest"],
+                qualified_environments={"container-service/1"},
+                require_persistence_restart=True,
+            )
+        self.assertEqual(ctx.exception.code, "missing_restart_control")
+
+
+if __name__ == "__main__":
+    unittest.main()

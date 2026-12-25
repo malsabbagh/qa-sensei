@@ -1038,6 +1038,42 @@ DEFS_V2 = {
         unknowns=_array(TEXT),
         selection_digest=SHA,
     ),
+    # Integration Designer (#57):
+    "integration-step": _record(
+        step_id=TEXT,
+        action=TEXT,
+        target=TEXT,
+        criterion_ids=_array(TEXT, 1, MAX_CRITERIA),
+        expected_effect=TEXT,
+    ),
+    "integration-failure-control": _record(
+        control_type=TEXT,
+        description=TEXT,
+        fails_when=TEXT,
+    ),
+    "integration-scenario": _record(
+        scenario_id=TEXT,
+        criterion_ids=_array(TEXT, 1, MAX_CRITERIA),
+        profile=TEXT,
+        stage=_choice("pre_merge", "landed"),
+        steps=_array(_ref("integration-step"), 1),
+        boundary_assertions=_array(TEXT),
+        failure_restart_control=_ref("integration-failure-control"),
+        preserves_unrelated_data=BOOL,
+        evidence_types=_array(TEXT),
+    ),
+    "integration-plan": _record(
+        schema=_fixed("sensei.qa.integration-plan/1.0"),
+        story_id=TEXT,
+        applicability=_choice("applicable", "not_applicable"),
+        not_applicable_reason=NULLABLE_TEXT,
+        parent_artifact_digest=SHA,
+        stage_scope=_choice("pre_merge", "landed", "both"),
+        components=_array(TEXT),
+        setup_steps=_array(TEXT),
+        scenarios=_array(_ref("integration-scenario")),
+        cleanup_steps=_array(TEXT),
+    ),
 }
 
 PUBLIC_V2 = (
@@ -1071,6 +1107,7 @@ PUBLIC_V2 = (
     "acceptance-plan",
     "verification-plan",
     "risk-selection",
+    "integration-plan",
 )
 
 

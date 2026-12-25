@@ -70,6 +70,7 @@ def is_v2_invocation(argv):
         "plan-acceptance",
         "plan-verification",
         "plan-prioritize",
+        "plan-integration",
     ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
@@ -648,6 +649,47 @@ def _cmd_plan_prioritize(rest):
     return 0 if result["status"] == "selected" else 2
 
 
+def _cmd_plan_integration(rest):
+    parser = _V2Parser(prog="qa-sensei plan-integration")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--verification", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--contracts", default=None)
+    parser.add_argument("--environments", default="", help="Comma-separated qualified environment/profile IDs")
+    parser.add_argument("--request-id", default="req-integration-1")
+    parser.add_argument("--operation-id", default="op-integration-1")
+    parser.add_argument("--attempt-id", default="att-integration-1")
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(rest)
+
+    from .common import canon, write_exclusive
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.integration import run_integration_stage
+
+    ver_out = loads_strict(read_regular(args.verification, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    contracts = loads_strict(read_regular(args.contracts, limit=CAP)) if args.contracts else None
+    envs = [e.strip() for e in args.environments.split(",") if e.strip()]
+    config = load_planner_config(args.config)
+    obligations = (ver_out.get("payload") or {}).get("boundary_obligations") or []
+    route = resolve_stage_route(config, "integration", require_credentials=bool(obligations))
+    result = run_integration_stage(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        verification_output=ver_out,
+        interface_contracts=contracts,
+        qualified_environments=envs,
+        route=route,
+        mode="live",
+    )
+    if args.out:
+        write_exclusive(args.out, canon(result))
+    emit(result)
+    return 0 if result["status"] in ("completed", "not_applicable") else 2
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -671,6 +713,8 @@ def dispatch_v2(argv):
             return _cmd_plan_verification(rest)
         if cmd == "plan-prioritize":
             return _cmd_plan_prioritize(rest)
+        if cmd == "plan-integration":
+            return _cmd_plan_integration(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":
