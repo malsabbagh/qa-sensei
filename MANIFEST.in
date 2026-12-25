@@ -30,3 +30,4 @@ include tests/test_local_sanitization.py
 include tests/test_acceptance_stage.py
 include tests/test_verification_stage.py
 include tests/test_risk_selection.py
+include tests/test_integration_stage.py
