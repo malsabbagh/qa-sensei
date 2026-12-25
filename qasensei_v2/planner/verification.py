@@ -84,12 +84,14 @@ _NEG_CTRL_KEYS = frozenset({
 SYSTEM_PROMPT = (
     "You are the independent QA Verification Designer. "
     "From selected AcceptancePlan criteria, qualified profiles, and policy, "
-    "return ONLY a single JSON object with EXACTLY these top-level keys:\n"
+    "return ONLY a single JSON object with EXACTLY these 7 top-level keys (do not omit boundary_obligations or risk_selection):\n"
     "{\n"
     '  "schema": "sensei.qa.verification-plan/1.0",\n'
     '  "story_id": "<exact story_id from input>",\n'
     '  "acceptance_revision": <exact revision integer from input>,\n'
     '  "parent_artifact_digest": "<exact parent_artifact_digest from input>",\n'
+    '  "boundary_obligations": ["<obligation_id_if_cross_boundary_or_persistence>"],\n'
+    '  "risk_selection": null,\n'
     '  "checks": [\n'
     '    {"check_id": "CHK-...", "criterion_ids": ["<criterion_id>"], "level": "component", '
     '"profile": "<one of qualified_profiles>", "proof_tier": "required", '
@@ -98,14 +100,15 @@ SYSTEM_PROMPT = (
     '"negative_control": {"description": "<faulty case>", "discriminating_observable": {"<key>": "<different value>"}}, '
     '"evidence_type": "cli_json_stdout", "inconclusive_disposition": "incomplete_fail_closed", '
     '"clarification_owner": "qa-lead"}\n'
-    "  ],\n"
-    '  "boundary_obligations": [],\n'
-    '  "risk_selection": null\n'
+    "  ]\n"
     "}\n"
     "Rules: Cover every mandatory criterion with at least one proof_tier='required' check. "
     "level must be one of unit/contract/component/integration/end_to_end. "
     "evidence_type must be one of structured_observation/persisted_state/http_response/browser_assertion/cli_json_stdout/capture_artifact. "
     "negative_control.discriminating_observable MUST strictly differ from expected_observable. "
+    "ALWAYS include both top-level keys 'boundary_obligations' (list of snake_case strings, e.g. 'persist_across_subprocess_restart', "
+    "whenever any criterion involves persistence, durability, restart, subprocess exit/relaunch, datastore, or cross-component boundaries; "
+    "use [] ONLY for purely in-memory single-component calculations) and 'risk_selection' (null unless provided). "
     "Use ONLY profiles listed in qualified_profiles. NEVER emit shell commands or extra keys."
 )
 
@@ -181,6 +184,7 @@ def validate_verification_plan(
     *,
     qualified_profiles: set[str] | frozenset[str],
     expected_parent_digest: str,
+    require_boundary_obligations: bool = False,
 ) -> dict:
     """Deterministically validate `VerificationPlan/v1` against parent acceptance & profiles."""
     if not isinstance(plan, dict):
@@ -189,7 +193,7 @@ def validate_verification_plan(
     extra = sorted(set(plan.keys()) - _PLAN_KEYS)
     if missing or extra:
         raise QAError(
-            f"verification plan keys mismatch (missing={missing}, extra={extra})",
+            f"verification plan keys mismatch (missing={missing}, extra={extra}; required_keys={sorted(_PLAN_KEYS)})",
             code="invalid_verification_plan",
         )
     if plan["schema"] != VERIFICATION_PLAN_SCHEMA:
@@ -327,6 +331,11 @@ def validate_verification_plan(
         isinstance(b, str) and b.strip() for b in boundary_obs
     ):
         raise QAError("boundary_obligations must be a list of nonempty strings", code="invalid_verification_plan")
+    if require_boundary_obligations and not boundary_obs:
+        raise QAError(
+            "boundary_obligations must be nonempty when require_boundary_obligations=True",
+            code="missing_boundary_obligations",
+        )
 
     if plan["risk_selection"] is not None and not isinstance(plan["risk_selection"], dict):
         raise QAError("risk_selection must be an object or null", code="invalid_verification_plan")
@@ -346,6 +355,7 @@ def run_verification_stage(
     requested_methods: list[dict] | None = None,
     qualified_skill_texts: list[str] | None = None,
     policy_constraints: list[str] | None = None,
+    require_boundary_obligations: bool = False,
     transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
     sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
     require_sanitizer: bool = True,
@@ -409,6 +419,7 @@ def run_verification_stage(
             acc_payload,
             qualified_profiles=set(profile_list),
             expected_parent_digest=parent["artifact_digest"],
+            require_boundary_obligations=require_boundary_obligations,
         )
 
     return call_stage_model(

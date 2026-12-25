@@ -1,0 +1,34 @@
+{
+  "schema": "sensei.qa.story-input/1.0",
+  "story_id": "ledger-cli-v2",
+  "title": "Installable cross-process durable expense ledger CLI",
+  "summary": "Installable CLI package `ledger-cli` persists expense entries across separate subprocess invocations in NOTES_DATA_DIR/ledger.json, preserves prior entries on append, and rejects negative amounts without mutating persisted state.",
+  "requirements": [
+    {
+      "id": "R-ledger-cli-persist",
+      "text": "An entry added via `ledger-cli add --text <label> --json` MUST persist across a fresh subprocess invocation of `ledger-cli show <id> --json`, returning `found: true` and the exact same `id` and `text`."
+    },
+    {
+      "id": "R-ledger-cli-preserve",
+      "text": "Appending entries MUST NOT overwrite or lose prior persisted entries across CLI restarts."
+    },
+    {
+      "id": "R-ledger-cli-conservation",
+      "text": "Transferring value `amt` between two ledger buckets `a` and `b` (`0 <= amt <= a`) MUST conserve `a_next + b_next == a + b`."
+    }
+  ],
+  "scope_exclusions": [
+    "Multi-currency conversion is excluded.",
+    "Remote cloud sync is excluded."
+  ],
+  "boundary_obligations": [
+    "persist_across_subprocess_restart"
+  ],
+  "interface_contracts": [
+    {
+      "name": "ledger-cli-subprocess",
+      "boundaries": ["cli", "filesystem_datastore"],
+      "operations": ["version", "add --text <text> --json", "show <id> --json"]
+    }
+  ]
+}

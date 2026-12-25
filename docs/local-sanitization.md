@@ -51,7 +51,7 @@ external security service.
 ## Daybreak seam, PR #66 composition, and external candidate evaluation
 
 - When the complementary cross-repo `qasensei_v2.local_sanitizer` module
-  (`sensei-local-sanitizer/1`, tracked in draft PR #66 for QA v2 retained text
+  (`sensei-local-sanitizer/1`, merged via PR #66 for QA v2 retained text
   evidence) is installed, `BuiltinLocalSanitizer.sanitize_packet()` composes
   `active_sanitizer().project()` on top of its own pass and aggregates the
   counts without bypassing any restriction.
@@ -59,6 +59,20 @@ external security service.
   external local security module (such as Daybreak) without duplicating or
   bypassing independent security restrictions and without adding mandatory
   runtime dependencies (`pyproject.toml` stays `dependencies = []`).
+- Outbound evaluator seam (Daybreak integration surface):
+  `register_outbound_evaluator()`, `unregister_outbound_evaluator()`,
+  `list_outbound_evaluators()`, `evaluate_outbound_request()`, and
+  `evaluate_retained_evidence_bytes()` route exact serialized outbound
+  `messages` for both `initial` and `repair` attempts inside
+  `call_stage_model()` — plus `retained_evidence` bytes — through an
+  authorized evaluator. When configured or required, missing/unavailable
+  evaluators or rejected verdicts fail closed before transmission or export.
+- **Open qualification boundary (`#63`):** no authorized Daybreak binary or
+  service is present on the macOS arm64 qualification host. Synthetic tests
+  verify the seam and fail-closed behavior across `initial`, `repair`, and
+  `retained_evidence`, but `#63` intentionally remains **open** for live
+  authorized Daybreak execution and external hosted provider boundary
+  qualification.
 
 External candidates under separate evaluation (not preapproved or bundled):
 Presidio, detect-secrets, and Gitleaks.

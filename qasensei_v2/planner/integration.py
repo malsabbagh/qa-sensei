@@ -97,7 +97,8 @@ SYSTEM_PROMPT = (
     "parent_artifact_digest (exact 64-hex parent_artifact_digest from input), "
     "stage_scope ('pre_merge', 'landed', or 'both'), components (nonempty string list), "
     "setup_steps (string list), scenarios (nonempty list), cleanup_steps (nonempty string list). "
-    "Each scenario object has EXACT keys: scenario_id (string), criterion_ids (nonempty list from input), "
+    "Each scenario object has EXACT keys: scenario_id (string), "
+    "criterion_ids (nonempty list copied ONLY from input checks.*.criterion_ids — NEVER check_id values like CHK-...), "
     "profile (exact string from qualified_environments), stage ('pre_merge' or 'landed'), "
     "steps (nonempty list), boundary_assertions (nonempty string list), "
     "failure_restart_control ({control_type, description, fails_when}), "
@@ -105,7 +106,9 @@ SYSTEM_PROMPT = (
     "Each step object has EXACT keys: step_id (string), action (one of: arrange, seed_data, "
     "write_note, c_store_write, c_store_reconnect_read, ui_save, ui_reload, ui_reopen, "
     "replace_service, restart_service, assert_persisted, assert_json, assert_unrelated_preserved, "
-    "teardown), target (string), criterion_ids (nonempty list from input), expected_effect (string). "
+    "teardown), target (string), "
+    "criterion_ids (nonempty list copied ONLY from input checks.*.criterion_ids — NEVER check_id values), "
+    "expected_effect (string). "
     "For persistence/restart obligations include write_note/c_store_write/ui_save BEFORE "
     "restart_service/replace_service BEFORE c_store_reconnect_read/ui_reopen/assert_persisted. "
     "NEVER emit shell commands or extra keys."
@@ -200,7 +203,10 @@ def validate_integration_plan(
             raise QAError(f"scenario '{sc['scenario_id']}' must map criterion_ids", code="invalid_integration_plan")
         for cid in sc["criterion_ids"]:
             if cid not in known_criteria:
-                raise QAError(f"scenario '{sc['scenario_id']}' references unknown criterion '{cid}'", code="unknown_criterion_id")
+                raise QAError(
+                    f"scenario '{sc['scenario_id']}' references unknown criterion '{cid}' (valid criterion_ids: {sorted(known_criteria)})",
+                    code="unknown_criterion_id",
+                )
 
         ctrl = sc["failure_restart_control"]
         if not isinstance(ctrl, dict) or set(ctrl.keys()) != _CTRL_KEYS:
@@ -222,7 +228,10 @@ def validate_integration_plan(
                 raise QAError(f"step '{step['step_id']}' must map to at least one criterion_id", code="invalid_integration_plan")
             for cid in step["criterion_ids"]:
                 if cid not in known_criteria:
-                    raise QAError(f"step '{step['step_id']}' references unknown criterion '{cid}'", code="unknown_criterion_id")
+                    raise QAError(
+                        f"step '{step['step_id']}' references unknown criterion '{cid}' (valid criterion_ids: {sorted(known_criteria)})",
+                        code="unknown_criterion_id",
+                    )
             actions_in_sc.append(step["action"])
 
         # Check write -> restart/replace -> read ordering for durability verification

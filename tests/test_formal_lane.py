@@ -102,7 +102,10 @@ class FormalLaneTests(unittest.TestCase):
         from qasensei_v2.evidence import gate_v2
         from qasensei_v2.planner.compiler import compile_plans_to_native
         from qasensei_v2.planner.formal import freeze_formal_plan, run_formal_stage
-        from tests.test_oracle_compiler import _build_stage_chain, _load, _route, NOTES_V2
+        try:
+            from test_oracle_compiler import _build_stage_chain, _load, _route, NOTES_V2
+        except ImportError:
+            from tests.test_oracle_compiler import _build_stage_chain, _load, _route, NOTES_V2
 
         subj, acc, ver, integ = _build_stage_chain(rev=1, total_expected=875)
         route = _route("formal")
