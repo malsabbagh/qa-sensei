@@ -218,6 +218,45 @@ class IntegrationStageTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "missing_restart_control")
 
+    def test_require_landed_scenario_rejects_pre_merge_only_and_accepts_both(self):
+        subj, ver = _upstream_ver("notes-landed-1", ["durable write -> restart -> read across app/datastore"])
+        pre_only = _valid_int_plan("notes-landed-1", ver["artifact_digest"])
+        with self.assertRaises(QAError) as ctx:
+            validate_integration_plan(
+                pre_only, ver["payload"],
+                expected_parent_digest=ver["artifact_digest"],
+                qualified_environments={"container-service/1"},
+                require_persistence_restart=True,
+                require_landed_scenario=True,
+            )
+        self.assertEqual(ctx.exception.code, "missing_landed_scenario")
+
+        both_plan = _valid_int_plan("notes-landed-1", ver["artifact_digest"])
+        both_plan["stage_scope"] = "both"
+        landed_sc = json.loads(json.dumps(both_plan["scenarios"][0]))
+        landed_sc["scenario_id"] = "SC-restart-durability-landed"
+        landed_sc["stage"] = "landed"
+        both_plan["scenarios"].append(landed_sc)
+        captured = []
+
+        def transport(route, messages):
+            captured.append(messages)
+            return json.dumps(both_plan), "gemma4:latest", {"input_tokens": 25, "output_tokens": 25, "total_tokens": 50, "cost_usd": None, "known": True}
+
+        out = run_integration_stage(
+            request_id="req-i-landed", operation_id="op-i-landed", attempt_id="att-i-landed",
+            subject=subj, verification_output=ver,
+            interface_contracts=[{"name": "notes-http-v1", "endpoints": ["POST /notes", "GET /notes/{id}"]}],
+            qualified_environments=["container-service/1"],
+            route=_route("integration"),
+            require_landed_scenario=True,
+            transport_fn=transport,
+            mode="mock",
+        )
+        self.assertEqual(out["status"], "completed")
+        self.assertIn("required_stages", captured[0][1]["content"])
+        self.assertTrue(any(sc["stage"] == "landed" for sc in out["payload"]["scenarios"]))
+
 
 if __name__ == "__main__":
     unittest.main()
