@@ -3,7 +3,7 @@
 import unittest
 
 from qasensei_v2.common import sanitize_bytes
-from qasensei_v2.local_sanitizer import privacy_task
+from qasensei_v2.local_sanitizer import LocalSanitizer, privacy_task
 
 
 class LocalPrivacyTests(unittest.TestCase):
@@ -20,6 +20,31 @@ class LocalPrivacyTests(unittest.TestCase):
 
     def test_unreadable_log_is_removed(self):
         self.assertEqual(sanitize_bytes(b"private\xff\n"), b"[SENSEI_FIELD_REMOVED]\n")
+
+    def test_preserves_prior_redacted_sentinel_and_sanitizes_remainder(self):
+        with privacy_task():
+            json_line = sanitize_bytes(b'{"id":"note-1","text":"token=SUPER_SECRET_TOKEN_XYZ"}\n')
+        self.assertNotIn(b"SUPER_SECRET_TOKEN_XYZ", json_line)
+        self.assertIn(b"token=[REDACTED]", json_line)
+
+        with privacy_task():
+            mixed = sanitize_bytes(b"token=SUPER_SECRET_TOKEN_XYZ contact avery.person@example.invalid\n")
+        self.assertNotIn(b"SUPER_SECRET_TOKEN_XYZ", mixed)
+        self.assertNotIn(b"avery.person@example.invalid", mixed)
+        self.assertIn(b"token=[REDACTED]", mixed)
+        self.assertIn(b"[SENSEI_PRIVATE_", mixed)
+
+    def test_rejects_sentinel_prefix_spoofing_and_is_idempotent(self):
+        sanitizer = LocalSanitizer()
+        spoofed = sanitizer.text("token=[REDACTED]extra")
+        self.assertNotIn("[REDACTED]extra", spoofed.text)
+        self.assertIn("[SENSEI_PRIVATE_", spoofed.text)
+
+        first = sanitizer.text("token=my_secret_value")
+        second = sanitizer.text(first.text)
+        self.assertEqual(second.text, first.text)
+        self.assertEqual(second.replacements, 0)
+        self.assertEqual(second.removed_fields, 0)
 
 
 if __name__ == "__main__":

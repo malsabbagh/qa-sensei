@@ -19,6 +19,12 @@ from typing import Any, Iterator
 
 VERSION = "sensei-local-sanitizer/1"
 _REMOVED = "[SENSEI_FIELD_REMOVED]"
+_ALREADY_REDACTED = re.compile(
+    r"^\[(?:REDACTED|SENSEI_PRIVATE_[0-9a-f]{16}|SENSEI_FIELD_REMOVED)\]$"
+)
+_SENTINEL_PREFIX = re.compile(
+    r"^\[(?:REDACTED|SENSEI_PRIVATE_[0-9a-f]{16}|SENSEI_FIELD_REMOVED)\](?=$|[\s,'\";}\)\]])"
+)
 _EMAIL = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
 _PHONE = re.compile(r"(?<!\w)(?:\+\d{1,3}[ .-]?)?\(?\d{3}\)?[ .-]?\d{3}[ .-]?\d{4}\b")
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -45,6 +51,14 @@ _AMBIGUOUS = re.compile(
 _SENSITIVE_KEYS = re.compile(
     r"(?i)(?:^|[_ -])(?:password|passwd|token|secret|credential|ssn|birth|address|customer[_ -]?id|private[_ -]?key)(?:$|[_ -])"
 )
+
+
+def _has_unredacted_ambiguous(value: str) -> bool:
+    for match in _AMBIGUOUS.finditer(value):
+        after = value[match.end() :].lstrip(" \t'\"")
+        if not _SENTINEL_PREFIX.match(after):
+            return True
+    return False
 
 
 def _luhn(value: str) -> bool:
@@ -98,7 +112,10 @@ class LocalSanitizer:
             spans.append(match.span())
         spans.extend(m.span() for m in _CARD.finditer(value) if _luhn(m.group()))
         for pattern in (_ASSIGNMENT, _BEARER):
-            spans.extend(m.span("value") for m in pattern.finditer(value))
+            for match in pattern.finditer(value):
+                if _ALREADY_REDACTED.fullmatch(match.group("value")):
+                    continue
+                spans.append(match.span("value"))
         # Prefer the longest containing span so a full address or key replaces
         # nested name-like words. Keep adjacent independent values separate.
         accepted: list[tuple[int, int]] = []
@@ -121,13 +138,15 @@ class LocalSanitizer:
         if _SENSITIVE_KEYS.search(field_name):
             return Projection(_REMOVED + "\n" * value.count("\n"), 0, 1)
         for match in _ASSIGNMENT.finditer(value):
+            if _ALREADY_REDACTED.fullmatch(match.group("value")):
+                continue
             # An unquoted value followed by another bare word cannot be
             # isolated reliably. Remove its containing field.
             tail = value[match.end("value") :].split("\n", 1)[0]
             if tail.startswith(" ") and re.match(r"\s+[A-Za-z0-9_]+", tail):
                 return Projection(_REMOVED + "\n" * value.count("\n"), 0, 1)
         spans = self._spans(value)
-        if _AMBIGUOUS.search(value) and not spans:
+        if _has_unredacted_ambiguous(value) and not spans:
             return Projection(_REMOVED + "\n" * value.count("\n"), 0, 1)
         result: list[str] = []
         cursor = 0
