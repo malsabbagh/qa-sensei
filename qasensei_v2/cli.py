@@ -71,6 +71,7 @@ def is_v2_invocation(argv):
         "plan-verification",
         "plan-prioritize",
         "plan-integration",
+        "compile-oracle",
     ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
@@ -690,6 +691,47 @@ def _cmd_plan_integration(rest):
     return 0 if result["status"] in ("completed", "not_applicable") else 2
 
 
+def _cmd_compile_oracle(rest):
+    parser = _V2Parser(prog="qa-sensei compile-oracle")
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--acceptance", required=True)
+    parser.add_argument("--verification", required=True)
+    parser.add_argument("--integration", default=None)
+    parser.add_argument("--catalog", required=True)
+    parser.add_argument("--owner", default="qa-lead")
+    parser.add_argument("--scope", default="story")
+    parser.add_argument("--stage", default="pre_merge")
+    parser.add_argument("--out-dir", required=True)
+    args = parser.parse_args(rest)
+
+    from pathlib import Path
+    from .common import canon, ensure_dir_0700, write_exclusive
+    from .planner.compiler import compile_plans_to_native
+
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    acc = loads_strict(read_regular(args.acceptance, limit=CAP))
+    ver = loads_strict(read_regular(args.verification, limit=CAP))
+    integ = loads_strict(read_regular(args.integration, limit=CAP)) if args.integration else None
+    catalog = loads_strict(read_regular(args.catalog, limit=CAP))
+    compiled = compile_plans_to_native(
+        subject=subject,
+        acceptance_output=acc,
+        verification_output=ver,
+        integration_output=integ,
+        catalog=catalog,
+        owner=args.owner,
+        scope=args.scope,
+        stage=args.stage,
+    )
+    ensure_dir_0700(args.out_dir)
+    out = Path(args.out_dir)
+    write_exclusive(str(out / "inventory.json"), canon(compiled["inventory"]))
+    write_exclusive(str(out / "draft.json"), canon(compiled["draft"]))
+    write_exclusive(str(out / "compile-manifest.json"), canon(compiled["compile_manifest"]))
+    emit(compiled["compile_manifest"])
+    return 0
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -715,6 +757,8 @@ def dispatch_v2(argv):
             return _cmd_plan_prioritize(rest)
         if cmd == "plan-integration":
             return _cmd_plan_integration(rest)
+        if cmd == "compile-oracle":
+            return _cmd_compile_oracle(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":

@@ -1074,6 +1074,21 @@ DEFS_V2 = {
         scenarios=_array(_ref("integration-scenario")),
         cleanup_steps=_array(TEXT),
     ),
+    # Compiler manifest (#58):
+    "compile-manifest": _record(
+        schema=_fixed("sensei.qa.compile-manifest/1.0"),
+        story_id=TEXT,
+        acceptance_artifact_digest=SHA,
+        acceptance_revision=POS_INT,
+        verification_artifact_digest=SHA,
+        integration_artifact_digest=NULLABLE_SHA,
+        integration_status=TEXT,
+        inventory_sha256=SHA,
+        draft_sha256=SHA,
+        design_sha256=SHA,
+        operator_approval_required=BOOL,
+        auto_approved=BOOL,
+    ),
 }
 
 PUBLIC_V2 = (
@@ -1108,6 +1123,7 @@ PUBLIC_V2 = (
     "verification-plan",
     "risk-selection",
     "integration-plan",
+    "compile-manifest",
 )
 
 

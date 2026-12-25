@@ -31,3 +31,6 @@ include tests/test_acceptance_stage.py
 include tests/test_verification_stage.py
 include tests/test_risk_selection.py
 include tests/test_integration_stage.py
+include tests/test_oracle_compiler.py
+include tests/qualify_live_pipeline.py
+include fixtures/ledger-v2/requirement.json fixtures/ledger-v2/*.py

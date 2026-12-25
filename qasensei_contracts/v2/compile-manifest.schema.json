@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:compile-manifest",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.compile-manifest/1.0"
+    },
+    "story_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "acceptance_artifact_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "acceptance_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "verification_artifact_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "integration_artifact_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "integration_status": {
+      "type": "string",
+      "minLength": 1
+    },
+    "inventory_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "draft_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "design_sha256": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "operator_approval_required": {
+      "type": "boolean"
+    },
+    "auto_approved": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schema",
+    "story_id",
+    "acceptance_artifact_digest",
+    "acceptance_revision",
+    "verification_artifact_digest",
+    "integration_artifact_digest",
+    "integration_status",
+    "inventory_sha256",
+    "draft_sha256",
+    "design_sha256",
+    "operator_approval_required",
+    "auto_approved"
+  ],
+  "additionalProperties": false
+}
