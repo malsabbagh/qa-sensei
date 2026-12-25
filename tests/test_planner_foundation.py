@@ -316,6 +316,48 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
             verify_stage_output(bad_host_out)
         self.assertEqual(ctx.exception.code, "invalid_envelope")
 
+        # Wildcard projection missing required key rejected (RS-B7ECA0)
+        with self.assertRaises(QAError) as ctx:
+            project_fields({"items": [{"id": "1"}, {"other": "2"}]}, ["items.*.id"])
+        self.assertEqual(ctx.exception.code, "invalid_projection")
+
+        # Non-loopback openai-compatible with null credential_env rejected (RS-8C2431)
+        with self.assertRaises(QAError) as ctx:
+            validate_planner_config({
+                "schema": PLANNER_CONFIG_SCHEMA,
+                "default_route": {
+                    "provider": "openai-compatible",
+                    "model": "gpt-test",
+                    "base_url": "https://api.example.com/v1",
+                    "credential_env": None,
+                },
+            })
+        self.assertEqual(ctx.exception.code, "invalid_routing_config")
+
+        # Sanitizer dropping required packet fields fails closed (RS-ED587F)
+        with self.assertRaises(QAError) as ctx:
+            call_stage_model(
+                stage="acceptance",
+                request_id="req-san-drop",
+                operation_id="op-san-drop",
+                attempt_id="att-san-drop",
+                subject=subj,
+                route=resolve_stage_route(_route_cfg(), "acceptance", env={}),
+                system_prompt="sys",
+                projected_input={"story_id": "S-1"},
+                payload_schema="sensei.qa.test/1.0",
+                prompt_version="test/1.0",
+                validator=lambda x: x,
+                sanitizer=lambda pkt: ({"projected_input": {}}, {
+                    "policy_id": "p", "sanitizer_id": "s", "sanitizer_version": "1",
+                    "categories_checked": [], "replacements_count": 0, "fields_replaced_count": 0, "status": "clean",
+                }),
+                require_sanitizer=True,
+                transport_fn=lambda r, m: ('{"ok":true}', "m", {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": None, "known": True}),
+                mode="mock",
+            )
+        self.assertEqual(ctx.exception.code, "sanitization_failed")
+
     def test_bounded_repair_exhaustion_holds(self):
         calls = 0
 

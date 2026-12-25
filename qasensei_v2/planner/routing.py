@@ -206,6 +206,11 @@ def _normalize_route(route: object, path: str) -> dict:
             f"{path}.credential_env is required for cloud-ollama",
             code="invalid_routing_config",
         )
+    if provider == "openai-compatible" and not cred_env and not _is_loopback_host(urlsplit(base_url).hostname):
+        raise QAError(
+            f"{path}.credential_env is required for non-loopback openai-compatible endpoints",
+            code="invalid_routing_config",
+        )
 
     timeout = route.get("timeout_seconds", 60)
     if not is_int(timeout) or timeout < 1 or timeout > _MAX_TIMEOUT_SECONDS:

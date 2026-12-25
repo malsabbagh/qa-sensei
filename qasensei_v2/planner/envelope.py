@@ -346,13 +346,17 @@ def project_fields(source_obj: dict, allowlist: Iterable[str]) -> dict:
                             code="invalid_projection",
                         )
                 for idx, item in enumerate(raw_list):
-                    if isinstance(item, dict) and item_key in item:
-                        if not isinstance(existing[idx], dict):
-                            raise QAError(
-                                f"wildcard projection item at {field}[{idx}] conflicts with non-object",
-                                code="invalid_projection",
-                            )
-                        existing[idx][item_key] = deepcopy(item[item_key])
+                    if not isinstance(item, dict) or item_key not in item:
+                        raise QAError(
+                            f"wildcard projection item at {field}[{idx}] missing required key '{item_key}'",
+                            code="invalid_projection",
+                        )
+                    if not isinstance(existing[idx], dict):
+                        raise QAError(
+                            f"wildcard projection item at {field}[{idx}] conflicts with non-object",
+                            code="invalid_projection",
+                        )
+                    existing[idx][item_key] = deepcopy(item[item_key])
             continue
         val = _project_nested(source_obj, parts)
         if val is not _MISSING:

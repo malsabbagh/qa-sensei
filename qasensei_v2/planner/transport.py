@@ -255,6 +255,18 @@ def _apply_sanitizer(
             "local sanitizer returned invalid structure; refusing outbound transmission",
             code="sanitization_failed",
         )
+    if (
+        "system_prompt" not in sanitized
+        or not isinstance(sanitized["system_prompt"], str)
+        or "projected_input" not in sanitized
+        or not isinstance(sanitized["projected_input"], dict)
+        or "qualified_skills" not in sanitized
+        or not isinstance(sanitized["qualified_skills"], list)
+    ):
+        raise QAError(
+            "local sanitizer dropped required outbound packet fields; refusing transmission",
+            code="sanitization_failed",
+        )
     return sanitized, summary
 
 
