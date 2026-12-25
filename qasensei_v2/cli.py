@@ -773,7 +773,7 @@ def _cmd_explain_failure(rest):
     parser.add_argument("--attempt-id", default="att-failure-1")
     args = parser.parse_args(rest)
 
-    from .planner import load_planner_config, resolve_stage_route
+    from .planner import BuiltinLocalSanitizer, load_planner_config, resolve_stage_route
     from .planner.failure_analyst import run_failure_analyst
 
     config = load_planner_config(args.config)
@@ -787,6 +787,7 @@ def _cmd_explain_failure(rest):
         subject=subject,
         export_obj=export_obj,
         route=route,
+        sanitizer=BuiltinLocalSanitizer().sanitize,
         mode="live",
     )
     emit(result)

@@ -31,6 +31,8 @@ FAILURE_CATEGORIES = (
 )
 
 _MAX_EXCERPT_CHARS = 512
+_MAX_EXCERPT_DEPTH = 4
+_MAX_KEY_CHARS = 128
 
 SYSTEM_PROMPT = (
     "You are the read-only QA Failure Analyst. "
@@ -42,14 +44,22 @@ SYSTEM_PROMPT = (
 )
 
 
-def _bound_excerpt(value: object) -> object:
-    if isinstance(value, str) and len(value) > _MAX_EXCERPT_CHARS:
-        return value[:_MAX_EXCERPT_CHARS] + "...[truncated]"
+def _bound_excerpt(value: object, *, _depth: int = 0) -> object:
+    if _depth >= _MAX_EXCERPT_DEPTH:
+        return "...[depth-truncated]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:_MAX_EXCERPT_CHARS] + "...[truncated]" if len(value) > _MAX_EXCERPT_CHARS else value
     if isinstance(value, dict):
-        return {str(k): _bound_excerpt(v) for k, v in list(value.items())[:16]}
+        return {
+            str(k)[:_MAX_KEY_CHARS]: _bound_excerpt(v, _depth=_depth + 1)
+            for k, v in list(value.items())[:16]
+        }
     if isinstance(value, list):
-        return [_bound_excerpt(x) for x in value[:16]]
-    return value
+        return [_bound_excerpt(x, _depth=_depth + 1) for x in value[:16]]
+    s = str(value)
+    return s[:_MAX_EXCERPT_CHARS] + "...[truncated]" if len(s) > _MAX_EXCERPT_CHARS else s
 
 
 def extract_failure_projection(export_obj: dict, *, environment_state: dict | None = None) -> tuple[dict, set[str]]:
@@ -64,9 +74,9 @@ def extract_failure_projection(export_obj: dict, *, environment_state: dict | No
             continue
         cid = str(chk.get("id") or chk.get("check_id") or "")
         status = chk.get("status")
-        if cid:
-            valid_refs.add(f"check:{cid}")
         if status != "passed":
+            if cid:
+                valid_refs.add(f"check:{cid}")
             failed_checks.append({
                 "check_id": cid,
                 "status": status,
@@ -126,6 +136,8 @@ def validate_failure_explanation(
     refs = explanation.get("evidence_refs")
     if not isinstance(refs, list):
         raise QAError("evidence_refs must be a list", code="invalid_failure_explanation")
+    if any(not isinstance(r, str) or not r.strip() for r in refs):
+        raise QAError("evidence_refs must contain only non-empty strings", code="invalid_failure_explanation")
     unresolvable = [r for r in refs if r not in valid_evidence_refs]
     if unresolvable:
         raise QAError(
@@ -210,6 +222,18 @@ def run_failure_analyst(
             "verdict_mutated": False,
             "native_verdict": native_verdict,
             "hold_reasons": [f"{exc.code}: {exc}"],
+            "payload": None,
+            "export_digest": normalized_sha(native_snapshot),
+        }
+    except Exception as exc:
+        # Any unexpected exception in the optional advisory stage also degrades to hold.
+        return {
+            "stage": "failure-analysis",
+            "status": "hold",
+            "advisory_only": True,
+            "verdict_mutated": False,
+            "native_verdict": native_verdict,
+            "hold_reasons": [f"unexpected_{type(exc).__name__}: {exc}"],
             "payload": None,
             "export_digest": normalized_sha(native_snapshot),
         }
