@@ -556,7 +556,15 @@ class TargetArchE2ETests(unittest.TestCase):
                     0,
                 )
 
-                # Negative controls: wrong pinned export SHA, altered evidence log, skipped mandatory check.
+                # Negative controls: wrong pinned export SHA, stale oracle pin, altered evidence log, skipped mandatory check.
+                with self.assertRaises(QAError) as ctx_oracle:
+                    evidence.verify_export_v2(
+                        str(reloc / "export.json"),
+                        good_exp_sha,
+                        str(reloc / "bundle"),
+                        expected_pins={"oracle_sha256": "e" * 64},
+                    )
+                self.assertEqual(ctx_oracle.exception.code, "pin_mismatch")
                 with self.assertRaises(QAError):
                     evidence.verify_export_v2(str(reloc / "export.json"), "0" * 64, str(reloc / "bundle"))
 

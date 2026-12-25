@@ -67,12 +67,21 @@ external security service.
   `call_stage_model()` — plus `retained_evidence` bytes — through an
   authorized evaluator. When configured or required, missing/unavailable
   evaluators or rejected verdicts fail closed before transmission or export.
+- **Live synthetic-secret wire-capture proof (`#63`, `local-ollama` / `gemma4:latest`):**
+  an installed-wheel Acceptance call carrying repeated synthetic email,
+  synthetic GitHub token, and a whole-field `api_key` continued without hold
+  (`status: "completed"`, `builtin-local/1` v`1.0.0`, `status: "applied"`,
+  `replacements_count: 3`, `fields_replaced_count: 1`, `replay_dispatched_calls: 0`).
+  Exact serialized wire capture via the outbound evaluator seam confirmed
+  `raw_secrets_absent_on_wire: true`, `raw_secrets_absent_in_receipt: true`,
+  and `repeated_token_consistent: true` (`artifact_digest`:
+  `5195df21ceb58471014c67c43e108fea38a894dd2804a1c495796b35c69521b4`).
 - **Open qualification boundary (`#63`):** no authorized Daybreak binary or
   service is present on the macOS arm64 qualification host. Synthetic tests
   verify the seam and fail-closed behavior across `initial`, `repair`, and
-  `retained_evidence`, but `#63` intentionally remains **open** for live
-  authorized Daybreak execution and external hosted provider boundary
-  qualification.
+  `retained_evidence`, and the probe above verified live `local-ollama`
+  redaction, but `#63` intentionally remains **open** for live authorized
+  Daybreak execution and external hosted provider boundary qualification.
 
 External candidates under separate evaluation (not preapproved or bundled):
 Presidio, detect-secrets, and Gitleaks.

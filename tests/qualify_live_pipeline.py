@@ -13,10 +13,13 @@ from __future__ import annotations
 __test__ = False
 
 import argparse
+from collections import Counter
+from copy import deepcopy
 from importlib import metadata, util
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -27,9 +30,11 @@ from qasensei_v2.oracle import bind_plan, oracle_freeze, oracle_preview
 from qasensei_v2.planner import (
     freeze_formal_plan,
     load_planner_config,
+    register_outbound_evaluator,
     replay_stage_artifact,
     resolve_stage_route,
     run_formal_stage,
+    unregister_outbound_evaluator,
     verify_formal_plan,
 )
 from qasensei_v2.planner.acceptance import run_acceptance_stage
@@ -160,23 +165,38 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
     if not ver_out["payload"].get("boundary_obligations"):
         raise SystemExit("Verification stage omitted boundary_obligations for boundary-crossing ledger-cli-v2")
 
-    # #60 Risk-based selection check (mandatory checks cannot be waived).
-    first_req = next(c["check_id"] for c in ver_out["payload"]["checks"] if c["proof_tier"] == "required")
+    # #60 Risk-based selection check (mandatory checks cannot be waived; optional ranked by risk/budget).
+    mandatory_cids = [c["check_id"] for c in ver_out["payload"]["checks"] if c["proof_tier"] == "required"]
+    first_req = mandatory_cids[0]
+    ver_with_opt = deepcopy(ver_out["payload"])
+    base_chk = deepcopy(ver_with_opt["checks"][0])
+    opt_high = {**deepcopy(base_chk), "check_id": "OPT-high-risk", "proof_tier": "optional"}
+    opt_low = {**deepcopy(base_chk), "check_id": "OPT-low-risk", "proof_tier": "optional"}
+    ver_with_opt["checks"].extend([opt_high, opt_low])
+    opt_signals = {
+        cid: {"risk_score": 100, "estimated_cost_seconds": 10, "reason": "mandatory"}
+        for cid in mandatory_cids
+    }
+    opt_signals["OPT-high-risk"] = {"risk_score": 90, "estimated_cost_seconds": 10, "reason": "changed persistence module"}
+    opt_signals["OPT-low-risk"] = {"risk_score": 15, "estimated_cost_seconds": 30, "reason": "unrelated formatting"}
     risk_res = prioritize_verification_checks(
-        ver_out["payload"],
-        risk_signals={first_req: {"risk_score": 100, "estimated_cost_seconds": 10, "reason": "mandatory"}},
-        budget_seconds=10,
+        ver_with_opt,
+        risk_signals=opt_signals,
+        budget_seconds=10 * len(mandatory_cids) + 15,
         mandatory_skip_requests=[first_req],
     )
     assert first_req in risk_res["selected_mandatory_check_ids"]
+    assert first_req in risk_res["ignored_mandatory_waive_attempts"]
+    assert "OPT-high-risk" in risk_res["selected_optional_check_ids"]
+    assert any(d["check_id"] == "OPT-low-risk" for d in risk_res["deprioritized_optional"])
 
-    # 3. Live Integration Designer (applicable nontrivial boundary-crossing plan)
+    # 3. Live Integration Designer (applicable nontrivial boundary-crossing plan with pre_merge + landed)
     int_out = run_integration_stage(
         request_id="live-req-int-77", operation_id="live-op-77", attempt_id="live-att-int-1",
         subject=subject, verification_output=ver_out,
         interface_contracts=story["interface_contracts"],
         qualified_environments=["installed-package/1"],
-        route=int_route, mode="live",
+        route=int_route, require_landed_scenario=True, mode="live",
     )
     if int_out["status"] != "completed":
         raise SystemExit(f"Integration stage did not complete: {int_out['status']} {int_out['hold_reasons']}")
@@ -343,8 +363,44 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             evidence.gate_v2(skipped_obj, require_lineage=False, allow_unverified_lineage=True)["exit_code"] == 2
         )
 
+        # #62 Stale oracle pin refused
+        stale_oracle_refused = False
+        try:
+            evidence.verify_export_v2(
+                str(reloc / "export.json"),
+                good_exp_sha,
+                str(reloc / "bundle"),
+                expected_pins={"oracle_sha256": "e" * 64},
+            )
+        except QAError as exc:
+            stale_oracle_refused = exc.code == "pin_mismatch"
+        assert stale_oracle_refused, "stale oracle_sha256 pin must be refused with pin_mismatch"
+
+        # #59 Formal gate negative controls (proved never upgrades failed QA; counterexample fails; bounded-only holds)
+        good_exp_obj = json.loads(raw_reloc)
+        base_fr = formal_results[0] if formal_results else {
+            "schema": "sensei.qa.formal-result/1.0",
+            "plan_id": "FP-ledger-cli-conservation",
+            "criterion_id": first_crit,
+            "required": True,
+            "status": "proved_under_assumptions",
+        }
+        ce_gate = evidence.gate_v2(
+            good_exp_obj, require_lineage=False, allow_unverified_lineage=True,
+            formal_results=[{**base_fr, "status": "counterexample", "required": True}],
+        )
+        bounded_gate = evidence.gate_v2(
+            good_exp_obj, require_lineage=False, allow_unverified_lineage=True,
+            formal_results=[{**base_fr, "status": "no_counterexample_within_bounds", "required": True}],
+        )
+        formal_controls = {
+            "proved_does_not_upgrade_failed_qa": bad_gate["exit_code"] == 1,
+            "counterexample_fails_good_qa": ce_gate["exit_code"] == 1,
+            "bounded_only_required_holds_good_qa": bounded_gate["exit_code"] == 2,
+        }
+        assert all(formal_controls.values()), f"formal_controls failed: {formal_controls}"
+
         # Mutate one boundary assertion in a copy of int_out and verify design_sha256 invalidates
-        from copy import deepcopy
         from qasensei_v2.planner.envelope import build_stage_output
 
         mut_int_payload = deepcopy(int_out["payload"])
@@ -383,35 +439,113 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             != compiled["compile_manifest"]["design_sha256"]
         )
 
-        # Optional landed run if the live IntegrationPlan emitted a landed scenario
+        # Required landed run on BOTH good and faulty_zero_exit wheels
         landed_present = any(
             o["obligation_id"] == "OBL-ledger-cli-v2-landed"
             for o in compiled["draft"]["obligations"]
         )
-        landed_verdict = None
-        landed_gate_exit = None
-        if landed_present:
-            landed_subj, _, _ = _wheel_subject(good_whl, label="good-landed", op_id="live-landed")
-            landed_pb, _, landed_psha = bind_plan(
-                oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-landed", "story", "landed",
-                "live-run-landed", landed_subj, "installed-package/1", runtime_profile=good_rt,
-                task_id="live-77", suite="ledger-cli-v2",
-            )
-            (tpath / "landed_plan.json").write_bytes(landed_pb)
-            evidence.run_v2_plan(str(tpath / "landed_plan.json"), landed_psha, str(tpath / "landed_bundle"))
-            evidence.export_v2(
-                str(tpath / "landed_bundle"),
-                str(tpath / "landed_export.json"),
-                report_out=str(tpath / "landed_report.json"),
-            )
-            landed_obj = json.loads((tpath / "landed_export.json").read_bytes())
-            landed_verdict = landed_obj["verdict"]
-            landed_gate_exit = evidence.gate_v2(
-                landed_obj, require_lineage=False, allow_unverified_lineage=True,
-                formal_results=formal_results or None,
-            )["exit_code"]
+        if not landed_present:
+            raise SystemExit("Compiled oracle missing required OBL-ledger-cli-v2-landed obligation")
 
-        # Offline zero-call replay for all completed stages
+        landed_subj, _, _ = _wheel_subject(good_whl, label="good-landed", op_id="live-landed")
+        landed_pb, _, landed_psha = bind_plan(
+            oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-landed", "story", "landed",
+            "live-run-landed", landed_subj, "installed-package/1", runtime_profile=good_rt,
+            task_id="live-77", suite="ledger-cli-v2",
+        )
+        (tpath / "landed_plan.json").write_bytes(landed_pb)
+        evidence.run_v2_plan(str(tpath / "landed_plan.json"), landed_psha, str(tpath / "landed_bundle"))
+        evidence.export_v2(
+            str(tpath / "landed_bundle"),
+            str(tpath / "landed_export.json"),
+            report_out=str(tpath / "landed_report.json"),
+        )
+        landed_exp_sha = sha256_bytes((tpath / "landed_export.json").read_bytes())
+        landed_raw, _, _ = evidence.verify_export_v2(
+            str(tpath / "landed_export.json"), landed_exp_sha, str(tpath / "landed_bundle"),
+            report_path=str(tpath / "landed_report.json"),
+        )
+        landed_verify_export_ok = True
+        landed_obj = json.loads(landed_raw)
+        landed_verdict = landed_obj["verdict"]
+        landed_gate_exit = evidence.gate_v2(
+            landed_obj, require_lineage=False, allow_unverified_lineage=True,
+            formal_results=formal_results or None,
+        )["exit_code"]
+        assert landed_verdict == "passed" and landed_gate_exit == 0
+
+        landed_bad_subj, _, _ = _wheel_subject(bad_whl, label="faulty-landed", op_id="live-landed-bad")
+        landed_bad_pb, _, landed_bad_psha = bind_plan(
+            oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-landed", "story", "landed",
+            "live-run-landed-bad", landed_bad_subj, "installed-package/1", runtime_profile=bad_rt,
+            task_id="live-77", suite="ledger-cli-v2",
+        )
+        (tpath / "landed_bad_plan.json").write_bytes(landed_bad_pb)
+        evidence.run_v2_plan(str(tpath / "landed_bad_plan.json"), landed_bad_psha, str(tpath / "landed_bad_bundle"))
+        evidence.export_v2(
+            str(tpath / "landed_bad_bundle"),
+            str(tpath / "landed_bad_export.json"),
+            report_out=str(tpath / "landed_bad_report.json"),
+        )
+        landed_bad_obj = json.loads((tpath / "landed_bad_export.json").read_bytes())
+        landed_faulty_verdict = landed_bad_obj["verdict"]
+        landed_faulty_gate_exit = evidence.gate_v2(
+            landed_bad_obj, require_lineage=False, allow_unverified_lineage=True,
+            formal_results=formal_results or None,
+        )["exit_code"]
+        assert landed_faulty_verdict == "failed" and landed_faulty_gate_exit == 1
+
+        # #63 Live synthetic-secret sanitization & exact wire capture via outbound evaluator seam
+        raw_synth_secrets = (
+            "alice.synth@example.test",
+            "ghp_SyntheticLiveQualToken1234567890abcd",
+            "sk-live-synth-whole-field-9999",
+        )
+        san_story = deepcopy(story)
+        san_story["clarifications"] = [{
+            "owner": "ops",
+            "note": (
+                "Primary contact alice.synth@example.test and backup alice.synth@example.test "
+                "using token ghp_SyntheticLiveQualToken1234567890abcd"
+            ),
+            "api_key": "sk-live-synth-whole-field-9999",
+        }]
+        san_subject = {**subject, "source_id": f"{story['story_id']}-san-probe"}
+        captured_wire: list[dict] = []
+
+        def _capture_evaluator(ctx: dict) -> dict:
+            captured_wire.append(ctx)
+            return {"allowed": True, "reason": "live-wire-capture-ok"}
+
+        san_route = {
+            **acc_route,
+            "outbound_evaluator_id": "live-wire-capture",
+            "require_outbound_evaluator": True,
+        }
+        register_outbound_evaluator("live-wire-capture", _capture_evaluator)
+        try:
+            san_out = run_acceptance_stage(
+                request_id="live-req-san-63", operation_id="live-op-san-63", attempt_id="live-att-san-1",
+                subject=san_subject, story_input=san_story, route=san_route, mode="live",
+            )
+        finally:
+            unregister_outbound_evaluator("live-wire-capture")
+
+        if san_out["status"] != "completed":
+            raise SystemExit(f"Live sanitization probe did not complete: {san_out['status']} {san_out.get('hold_reasons')}")
+        wire_text = json.dumps([c["messages"] for c in captured_wire], sort_keys=True)
+        receipt_text = json.dumps(san_out, sort_keys=True)
+        raw_absent_wire = all(s not in wire_text for s in raw_synth_secrets)
+        raw_absent_receipt = all(s not in receipt_text for s in raw_synth_secrets)
+        email_tokens = re.findall(r"\[EMAIL_\d+\]|\[SENSEI_PRIVATE_[0-9a-f]{16}\]", captured_wire[0]["messages"][1]["content"])
+        repeated_token_consistent = any(v >= 2 for v in Counter(email_tokens).values())
+        assert raw_absent_wire, "raw synthetic secret leaked onto outbound wire!"
+        assert raw_absent_receipt, "raw synthetic secret leaked into receipt!"
+        assert san_out["sanitization"]["replacements_count"] >= 2
+        assert san_out["sanitization"]["fields_replaced_count"] >= 1
+        assert repeated_token_consistent, f"expected repeated email placeholder in wire text; tokens={email_tokens}"
+
+        # Offline zero-call replay for all completed stages (including live sanitization probe)
         replay_counts = {}
         for name, art in (("acceptance", acc_out), ("verification", ver_out), ("integration", int_out), ("formal", for_out), ("failure-analysis", fa_out)):
             if art.get("status") == "completed":
@@ -429,6 +563,9 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
                 replay_counts[name] = replay_stage_artifact(str(af), expected_stage=name)["model_calls_dispatched"]
             else:
                 replay_counts[name] = 0
+        san_af = tpath / "san-acceptance.json"
+        san_af.write_bytes(canon(san_out))
+        san_replay_calls = replay_stage_artifact(str(san_af), expected_stage="acceptance")["model_calls_dispatched"]
 
     receipt = {
         "schema": "sensei.qa.live-qualification-receipt/2.0",
@@ -455,8 +592,22 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         "risk_selection": {
             "selected_mandatory_check_ids": risk_res["selected_mandatory_check_ids"],
             "ignored_mandatory_waive_attempts": risk_res["ignored_mandatory_waive_attempts"],
+            "selected_optional_check_ids": risk_res["selected_optional_check_ids"],
+            "deprioritized_optional": risk_res["deprioritized_optional"],
         },
         "formal_results": formal_results,
+        "formal_controls": formal_controls,
+        "live_sanitization_probe": {
+            "status": san_out["status"],
+            "route": san_out["route"],
+            "sanitization": san_out["sanitization"],
+            "wire_contexts_captured": [c["context_kind"] for c in captured_wire],
+            "raw_secrets_absent_on_wire": raw_absent_wire,
+            "raw_secrets_absent_in_receipt": raw_absent_receipt,
+            "repeated_token_consistent": repeated_token_consistent,
+            "artifact_digest": san_out["artifact_digest"],
+            "replay_dispatched_calls": san_replay_calls,
+        },
         "oracle_compile": {
             "design_sha256": compiled["compile_manifest"]["design_sha256"],
             "oracle_sha256": oracle_sha,
@@ -476,9 +627,13 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             "landed_obligation_present": landed_present,
             "landed_verdict": landed_verdict,
             "landed_gate_exit": landed_gate_exit,
+            "landed_verify_export_ok": landed_verify_export_ok,
+            "landed_faulty_verdict": landed_faulty_verdict,
+            "landed_faulty_gate_exit": landed_faulty_gate_exit,
             "relocated_wrong_sha_refused": wrong_sha_refused,
             "tampered_evidence_refused": tampered_evidence_refused,
             "changed_subject_refused": changed_subject_refused,
+            "stale_oracle_refused": stale_oracle_refused,
             "skipped_mandatory_held": skipped_mandatory_held,
         },
     }

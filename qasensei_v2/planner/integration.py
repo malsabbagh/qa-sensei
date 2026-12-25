@@ -111,6 +111,8 @@ SYSTEM_PROMPT = (
     "expected_effect (string). "
     "For persistence/restart obligations include write_note/c_store_write/ui_save BEFORE "
     "restart_service/replace_service BEFORE c_store_reconnect_read/ui_reopen/assert_persisted. "
+    "When required_stages is provided in input (e.g. ['pre_merge', 'landed']), set stage_scope to 'both' "
+    "and emit at least one scenario with stage='pre_merge' and at least one scenario with stage='landed'. "
     "NEVER emit shell commands or extra keys."
 )
 
@@ -142,6 +144,7 @@ def validate_integration_plan(
     expected_parent_digest: str,
     qualified_environments: set[str] | frozenset[str],
     require_persistence_restart: bool = False,
+    require_landed_scenario: bool = False,
 ) -> dict:
     """Deterministically validate `IntegrationPlan/v1`."""
     if not isinstance(plan, dict):
@@ -247,6 +250,14 @@ def validate_integration_plan(
             code="missing_restart_control",
         )
 
+    if require_landed_scenario:
+        has_landed = any(sc["stage"] == "landed" for sc in scenarios)
+        if plan["stage_scope"] not in ("landed", "both") or not has_landed:
+            raise QAError(
+                "boundary obligation requires stage_scope='both'/'landed' and at least one scenario with stage='landed'",
+                code="missing_landed_scenario",
+            )
+
     return deepcopy(plan)
 
 
@@ -260,6 +271,7 @@ def run_integration_stage(
     interface_contracts: list[dict] | None,
     qualified_environments: list[str] | set[str],
     route: dict,
+    require_landed_scenario: bool = False,
     transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
     sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
     require_sanitizer: bool = True,
@@ -357,6 +369,9 @@ def run_integration_stage(
         "interface_contracts",
         "qualified_environments",
     ]
+    if require_landed_scenario:
+        raw_source["required_stages"] = ["pre_merge", "landed"]
+        allowlist.append("required_stages")
     projected = project_fields(raw_source, allowlist)
     upstream_ref = [{
         "artifact_id": f"verification:{ver_payload['story_id']}",
@@ -382,6 +397,7 @@ def run_integration_stage(
             expected_parent_digest=parent["artifact_digest"],
             qualified_environments=env_set,
             require_persistence_restart=require_restart,
+            require_landed_scenario=require_landed_scenario,
         )
 
     return call_stage_model(
