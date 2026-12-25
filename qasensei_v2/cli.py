@@ -73,6 +73,7 @@ def is_v2_invocation(argv):
         "plan-prioritize",
         "plan-integration",
         "compile-oracle",
+        "plan-formal",
         "formal-check",
         "explain-failure",
     ):
@@ -450,6 +451,7 @@ def _cmd_gate(rest):
     parser.add_argument("--subject", default=None)
     parser.add_argument("--stage", default=None)
     parser.add_argument("--operation-id", default=None)
+    parser.add_argument("--formal-result", action="append", default=None)
     args = parser.parse_args(rest)
 
     if args.require_lineage and args.allow_unverified_lineage:
@@ -475,10 +477,16 @@ def _cmd_gate(rest):
         )
 
     require_lineage = not args.allow_unverified_lineage
+    formal_results = (
+        [loads_strict(read_regular(p, limit=CAP)) for p in args.formal_result]
+        if args.formal_result
+        else None
+    )
     decision = evidence.gate_v2(
         obj,
         require_lineage=require_lineage,
         allow_unverified_lineage=args.allow_unverified_lineage,
+        formal_results=formal_results,
     )
     emit(decision)
     return decision["exit_code"]
@@ -749,6 +757,45 @@ def _cmd_compile_oracle(rest):
     return 0
 
 
+def _cmd_plan_formal(rest):
+    parser = _V2Parser(prog="qa-sensei plan-formal")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--verification", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--criterion-id", action="append", default=[])
+    parser.add_argument("--property-specs", default=None)
+    parser.add_argument("--required", action="store_true", default=False)
+    parser.add_argument("--not-requested", action="store_true", default=False)
+    parser.add_argument("--request-id", default="req-formal-1")
+    parser.add_argument("--operation-id", default="op-formal-1")
+    parser.add_argument("--attempt-id", default="att-formal-1")
+    args = parser.parse_args(rest)
+
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.formal import run_formal_stage
+
+    config = load_planner_config(args.config)
+    route = resolve_stage_route(config, "formal", require_credentials=False)
+    ver_out = loads_strict(read_regular(args.verification, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    specs = loads_strict(read_regular(args.property_specs, limit=CAP)) if args.property_specs else {}
+    res = run_formal_stage(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        verification_output=ver_out,
+        formalizable_criterion_ids=list(args.criterion_id or []),
+        property_specs=specs,
+        route=route,
+        requested=not args.not_requested,
+        required=bool(args.required),
+        mode="live",
+    )
+    emit(res)
+    return 0 if res["status"] in ("completed", "not_applicable") else 2
+
+
 def _cmd_formal_check(rest):
     parser = _V2Parser(prog="qa-sensei formal-check")
     parser.add_argument("--plan", required=True)
@@ -827,6 +874,8 @@ def _dispatch_v2(argv):
             return _cmd_plan_integration(rest)
         if cmd == "compile-oracle":
             return _cmd_compile_oracle(rest)
+        if cmd == "plan-formal":
+            return _cmd_plan_formal(rest)
         if cmd == "formal-check":
             return _cmd_formal_check(rest)
         if cmd == "explain-failure":

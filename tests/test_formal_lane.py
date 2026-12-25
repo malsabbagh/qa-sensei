@@ -97,6 +97,113 @@ class FormalLaneTests(unittest.TestCase):
         res_hold = verify_formal_plan(req_to, max_states=2)
         self.assertTrue(res_hold["gate_hold"])
 
+    def test_formal_stage_self_review_refusal_oracle_binding_and_gate_precedence(self):
+        import json
+        from qasensei_v2.evidence import gate_v2
+        from qasensei_v2.planner.compiler import compile_plans_to_native
+        from qasensei_v2.planner.formal import freeze_formal_plan, run_formal_stage
+        from tests.test_oracle_compiler import _build_stage_chain, _load, _route, NOTES_V2
+
+        subj, acc, ver, integ = _build_stage_chain(rev=1, total_expected=875)
+        route = _route("formal")
+
+        # 0-call not_applicable short-circuit
+        na_out = run_formal_stage(
+            request_id="req-f-na", operation_id="op-f", attempt_id="att-f-na",
+            subject=subj, verification_output=ver,
+            formalizable_criterion_ids=[], property_specs={}, route=route, mode="mock",
+        )
+        self.assertEqual(na_out["status"], "not_applicable")
+        self.assertEqual(na_out["route"]["calls"], 0)
+
+        # Draft claiming self-approval is refused by run_formal_stage
+        draft = _transfer_plan(faulty=False, required=True, reviewed=False)
+        draft["criterion_id"] = "C-ledger-total"
+        bad_self = copy.deepcopy(draft)
+        bad_self["independent_review"]["reviewed"] = True
+        held = run_formal_stage(
+            request_id="req-f-bad", operation_id="op-f", attempt_id="att-f-bad",
+            subject=subj, verification_output=ver,
+            formalizable_criterion_ids=["C-ledger-total"],
+            property_specs={"invariant": "a_next + b_next == a + b"},
+            route={**route, "max_repair_attempts": 0},
+            transport_fn=lambda r, m: (json.dumps(bad_self), "gemma4:latest", {"input_tokens": 5, "output_tokens": 5, "total_tokens": 10, "cost_usd": None, "known": True}),
+            mode="mock",
+        )
+        self.assertEqual(held["status"], "hold")
+        self.assertIn("formal_self_review_refused", " ".join(held["hold_reasons"]))
+
+        # Valid unreviewed draft -> explicit freeze -> bind to compiled oracle
+        ok_out = run_formal_stage(
+            request_id="req-f-ok", operation_id="op-f", attempt_id="att-f-ok",
+            subject=subj, verification_output=ver,
+            formalizable_criterion_ids=["C-ledger-total"],
+            property_specs={"invariant": "a_next + b_next == a + b"},
+            route=route,
+            transport_fn=lambda r, m: (json.dumps(draft), "gemma4:latest", {"input_tokens": 5, "output_tokens": 5, "total_tokens": 10, "cost_usd": None, "known": True}),
+            mode="mock",
+        )
+        self.assertEqual(ok_out["status"], "completed")
+        frozen = freeze_formal_plan(ok_out["payload"], reviewer="qa-lead")
+        catalog = _load(NOTES_V2 / "catalog.json")
+
+        # Required unreviewed draft cannot be compiled into oracle
+        with self.assertRaises(QAError) as ctx_rev:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=integ, formal_plans=[draft], catalog=catalog,
+            )
+        self.assertEqual(ctx_rev.exception.code, "formal_review_required")
+
+        c_a = compile_plans_to_native(
+            subject=subj, acceptance_output=acc, verification_output=ver,
+            integration_output=integ, formal_plans=[frozen], catalog=catalog,
+        )
+        validate_v2("compile-manifest", c_a["compile_manifest"])
+        self.assertEqual(len(c_a["compile_manifest"]["formal_obligations"]), 1)
+
+        # Changing formal claim invalidates design_sha256
+        frozen_b = copy.deepcopy(frozen)
+        frozen_b["assumptions"] = ["amt >= 1", "amt <= a"]
+        c_b = compile_plans_to_native(
+            subject=subj, acceptance_output=acc, verification_output=ver,
+            integration_output=integ, formal_plans=[frozen_b], catalog=catalog,
+        )
+        self.assertNotEqual(c_a["compile_manifest"]["design_sha256"], c_b["compile_manifest"]["design_sha256"])
+
+        # gate_v2 integration & precedence
+        base_pass = {
+            "verdict": "passed",
+            "cleanup_status": "clean",
+            "optional_captures_status": "not_declared",
+            "lineage_status": "verified",
+            "artifact_match": True,
+            "evidence_integrity": "passed",
+            "source_qualified": True,
+            "conflicts": [],
+            "unresolved_obligations": [],
+        }
+        base_fail = {**base_pass, "verdict": "failed"}
+
+        f_proved = verify_formal_plan(frozen)
+        f_cex = verify_formal_plan(freeze_formal_plan(_transfer_plan(faulty=True, required=True, reviewed=False), reviewer="qa-lead"))
+        nl_req = freeze_formal_plan(
+            {**_transfer_plan(required=True, reviewed=False), "claim": "a_next * b_next >= 0"},
+            reviewer="qa-lead",
+        )
+        f_to = verify_formal_plan(nl_req, max_states=2)
+
+        # Proved formal result passes when behavioral passed, NEVER upgrades behavioral failure
+        self.assertEqual(gate_v2(base_pass, formal_results=[f_proved])["exit_code"], 0)
+        self.assertEqual(gate_v2(base_fail, formal_results=[f_proved])["exit_code"], 1)
+        # Required counterexample fails gate (exit 1); required timeout holds gate (exit 2)
+        g_cex = gate_v2(base_pass, formal_results=[f_cex])
+        self.assertEqual(g_cex["exit_code"], 1)
+        self.assertIn("formal_counterexample", g_cex["reasons"])
+        g_to = gate_v2(base_pass, formal_results=[f_to])
+        self.assertEqual(g_to["exit_code"], 2)
+        self.assertIn("formal_required_unknown_timeout", g_to["reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

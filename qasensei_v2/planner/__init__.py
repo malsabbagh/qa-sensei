@@ -33,6 +33,14 @@ from .sanitizer import (
     register_sanitizer_backend,
     resolve_sanitizer,
 )
+from .formal import (
+    FORMAL_PLAN_SCHEMA,
+    FORMAL_RESULT_SCHEMA,
+    freeze_formal_plan,
+    run_formal_stage,
+    validate_formal_plan_draft,
+    verify_formal_plan,
+)
 from .transport import (
     call_stage_model,
     replay_stage_artifact,
@@ -41,6 +49,8 @@ from .transport import (
 __all__ = [
     "BUILTIN_SANITIZER_ID",
     "BUILTIN_SANITIZER_VERSION",
+    "FORMAL_PLAN_SCHEMA",
+    "FORMAL_RESULT_SCHEMA",
     "PLANNER_CONFIG_SCHEMA",
     "PLANNER_STAGES",
     "SANITIZATION_CATEGORIES",
@@ -54,13 +64,17 @@ __all__ = [
     "build_stage_input",
     "build_stage_output",
     "call_stage_model",
+    "freeze_formal_plan",
     "load_planner_config",
     "project_fields",
     "register_sanitizer_backend",
     "replay_stage_artifact",
     "resolve_sanitizer",
     "resolve_stage_route",
+    "run_formal_stage",
+    "validate_formal_plan_draft",
     "validate_planner_config",
+    "verify_formal_plan",
     "verify_stage_output",
     "verify_upstream_chain",
 ]

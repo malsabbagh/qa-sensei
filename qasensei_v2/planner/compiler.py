@@ -243,6 +243,7 @@ def compile_plans_to_native(
     scope: str = "story",
     stage: str = "pre_merge",
     integration_output: dict | None = None,
+    formal_plans: list[dict] | None = None,
     check_overrides: dict[str, dict] | None = None,
     obligation_id: str | None = None,
     expected_verdict: str = "passed",
@@ -631,6 +632,75 @@ def compile_plans_to_native(
             },
         })
 
+    # Bind optional/required FormalPlan/v1 obligations into oracle decisions (#78).
+    # Formal proofs NEVER replace behavioral check coverage.
+    decisions: list[dict] = []
+    formal_obligations: list[dict] = []
+    if formal_plans:
+        from .formal import CHECKER_ID, FORMAL_PLAN_SCHEMA, validate_formal_plan_draft
+
+        seen_formal_ids: set[str] = set()
+        for fp in sorted(formal_plans, key=lambda p: str(p.get("plan_id", "")) if isinstance(p, dict) else ""):
+            if not isinstance(fp, dict) or fp.get("schema") != FORMAL_PLAN_SCHEMA:
+                raise QAError(f"formal plan must have schema {FORMAL_PLAN_SCHEMA}", code="invalid_formal_plan")
+            pid = fp.get("plan_id")
+            if not isinstance(pid, str) or not pid or pid in seen_formal_ids:
+                raise QAError(f"invalid or duplicate formal plan_id: {pid!r}", code="invalid_formal_plan")
+            seen_formal_ids.add(pid)
+            cid = _sanitize_id(str(fp.get("criterion_id", "")), "C")
+            if cid not in selected_criteria:
+                raise QAError(
+                    f"formal plan '{pid}' targets unknown/unselected criterion '{fp.get('criterion_id')}'",
+                    code="unknown_criterion_id",
+                )
+            if not crit_to_checks_map.get(cid):
+                raise QAError(
+                    f"formal plan '{pid}' criterion '{cid}' lacks behavioral check coverage; "
+                    "formal verification cannot replace behavioral QA",
+                    code="formal_cannot_replace_behavioral",
+                )
+            validate_formal_plan_draft(
+                fp,
+                allowed_criterion_ids={fp["criterion_id"]},
+                require_unreviewed=False,
+            )
+            review = fp.get("independent_review") or {}
+            is_reviewed = (
+                review.get("reviewed") is True
+                and review.get("translation_checked") is True
+                and review.get("non_vacuity_checked") is True
+            )
+            if fp.get("required") is True and not is_reviewed:
+                raise QAError(
+                    f"required formal plan '{pid}' must be frozen with independent_review before oracle compile",
+                    code="formal_review_required",
+                )
+            p_digest = normalized_sha(fp)
+            dec_ref = _sanitize_id(f"FORMAL-{pid}", "FORMAL")
+            formal_entry = {
+                "plan_id": pid,
+                "criterion_id": cid,
+                "plan_digest": p_digest,
+                "checker_id": CHECKER_ID,
+                "required": bool(fp.get("required", False)),
+                "representation": fp["representation"],
+                "decision_ref": dec_ref,
+            }
+            formal_obligations.append(formal_entry)
+            decisions.append({
+                "decision_ref": dec_ref,
+                "kind": "formal_obligation",
+                "status": "approved" if is_reviewed else "pending_review",
+                "criterion_ids": [cid],
+                "scope": scope,
+                "stale": False,
+                "plan_id": pid,
+                "plan_digest": p_digest,
+                "checker_id": CHECKER_ID,
+                "required": bool(fp.get("required", False)),
+                "representation": fp["representation"],
+            })
+
     inventory = {
         "schema": INVENTORY_SCHEMA,
         "initiative_id": story_id,
@@ -643,7 +713,7 @@ def compile_plans_to_native(
         "selected_criteria": selected_criteria,
         "mappings": mappings,
         "deferrals": [],
-        "decisions": [],
+        "decisions": decisions,
         "checks": checks,
         "obligations": obligations,
         "questions": [],
@@ -660,6 +730,7 @@ def compile_plans_to_native(
         "integration_status": integ["status"] if integ is not None else "not_provided",
         "compiled_integration_check_ids": sorted(compiled_integration_check_ids),
         "compiled_integration_scenarios": compiled_integration_scenarios,
+        "formal_obligations": formal_obligations,
         "inventory_sha256": normalized_sha(inventory),
         "draft_sha256": normalized_sha(draft),
         "design_sha256": computed_design_sha,

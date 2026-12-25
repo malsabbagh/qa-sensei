@@ -19,12 +19,63 @@ import itertools
 import operator
 import time
 
+from typing import Callable
+
 from ..common import QAError, is_int, normalized_sha
+from .envelope import (
+    STAGE_INPUT_SCHEMAS,
+    build_stage_input,
+    build_stage_output,
+    project_fields,
+    verify_upstream_chain,
+)
+from .transport import call_stage_model
 
 FORMAL_PLAN_SCHEMA = "sensei.qa.formal-plan/1.0"
 FORMAL_RESULT_SCHEMA = "sensei.qa.formal-result/1.0"
+FORMAL_INPUT_SCHEMA = STAGE_INPUT_SCHEMAS["formal"]
+FORMAL_PROMPT_VERSION = "formal-designer/1.0"
 CHECKER_ID = "qasensei-bounded-arith-checker/1.0"
 CHECKER_VERSION = "1.0.0"
+
+_FORMAL_PLAN_KEYS = frozenset({
+    "schema",
+    "plan_id",
+    "criterion_id",
+    "requested",
+    "required",
+    "representation",
+    "correspondence_verified",
+    "variables",
+    "assumptions",
+    "transition",
+    "claim",
+    "independent_review",
+})
+_REVIEW_KEYS = frozenset({
+    "reviewed",
+    "translation_checked",
+    "non_vacuity_checked",
+    "reviewer",
+})
+
+SYSTEM_PROMPT = (
+    "You are the optional QA Formal Specification Designer. "
+    "From selected formalizable criterion_id, property specification, bounds, and assumptions, "
+    "emit ONLY a single valid JSON object (no markdown prose) matching exact closed schema "
+    "sensei.qa.formal-plan/1.0 with these EXACT top-level keys: "
+    "schema ('sensei.qa.formal-plan/1.0'), plan_id (string), criterion_id (exact allowed id), "
+    "requested (boolean), required (boolean), representation ('abstract_model' or 'implementation'), "
+    "correspondence_verified (boolean, MUST be false on draft), "
+    "variables (object mapping var name -> {min: int, max: int}), "
+    "assumptions (list of safe integer/boolean expression strings), "
+    "transition (object mapping EVERY variable name -> safe integer expression string), "
+    "claim (safe boolean expression string using var and var_next), "
+    "independent_review ({reviewed: false, translation_checked: false, non_vacuity_checked: false, reviewer: 'pending-human-review'}). "
+    "Allowed operators ONLY: +, -, *, ==, !=, <, <=, >, >=, and, or, not. "
+    "NEVER set reviewed/translation_checked/non_vacuity_checked/correspondence_verified to true. "
+    "NEVER add extra keys."
+)
 
 FORMAL_STATUSES = (
     "proved_under_assumptions",
@@ -336,4 +387,277 @@ def verify_formal_plan(
         states=checked,
         reason=f"Exhausted all {checked} states within declared bounds; no unbounded proof attempted.",
         impl_proof=False,
+    )
+
+
+def validate_formal_plan_draft(
+    plan: dict,
+    *,
+    allowed_criterion_ids: set[str] | frozenset[str],
+    require_unreviewed: bool = True,
+) -> dict:
+    """Validate a model-generated `FormalPlan/v1` draft and refuse self-approval."""
+    if not isinstance(plan, dict):
+        raise QAError("formal plan draft must be an object", code="invalid_formal_plan")
+    missing = sorted(_FORMAL_PLAN_KEYS - set(plan.keys()))
+    extra = sorted(set(plan.keys()) - _FORMAL_PLAN_KEYS)
+    if missing or extra:
+        raise QAError(
+            f"formal plan draft keys mismatch (missing={missing}, extra={extra})",
+            code="invalid_formal_plan",
+        )
+    if plan["schema"] != FORMAL_PLAN_SCHEMA:
+        raise QAError(f"schema must be {FORMAL_PLAN_SCHEMA}", code="invalid_formal_plan")
+    if not isinstance(plan["plan_id"], str) or not plan["plan_id"].strip():
+        raise QAError("plan_id must be a nonempty string", code="invalid_formal_plan")
+    if plan["criterion_id"] not in allowed_criterion_ids:
+        raise QAError(
+            f"formal plan criterion_id {plan['criterion_id']!r} not in allowed formalizable criteria",
+            code="unknown_criterion_id",
+        )
+    if type(plan["requested"]) is not bool or type(plan["required"]) is not bool:
+        raise QAError("requested and required must be booleans", code="invalid_formal_plan")
+    if plan["representation"] not in ("abstract_model", "implementation"):
+        raise QAError("representation must be abstract_model or implementation", code="invalid_formal_plan")
+    if type(plan["correspondence_verified"]) is not bool:
+        raise QAError("correspondence_verified must be boolean", code="invalid_formal_plan")
+
+    review = plan["independent_review"]
+    if not isinstance(review, dict) or set(review.keys()) != _REVIEW_KEYS:
+        raise QAError("independent_review invalid shape", code="invalid_formal_plan")
+    if not isinstance(review["reviewer"], str) or not review["reviewer"].strip():
+        raise QAError("independent_review.reviewer must be nonempty string", code="invalid_formal_plan")
+    for flag in ("reviewed", "translation_checked", "non_vacuity_checked"):
+        if type(review[flag]) is not bool:
+            raise QAError(f"independent_review.{flag} must be boolean", code="invalid_formal_plan")
+    if require_unreviewed:
+        if any(review[f] for f in ("reviewed", "translation_checked", "non_vacuity_checked")):
+            raise QAError(
+                "model-generated formal plan draft cannot self-approve independent_review",
+                code="formal_self_review_refused",
+            )
+        if plan["correspondence_verified"] is True:
+            raise QAError(
+                "model-generated formal plan draft cannot self-verify correspondence",
+                code="formal_self_review_refused",
+            )
+
+    variables = plan["variables"]
+    if not isinstance(variables, dict) or not variables:
+        raise QAError("variables must be a nonempty object", code="invalid_formal_plan")
+    for v, bounds in variables.items():
+        if not isinstance(v, str) or not v.isidentifier():
+            raise QAError(f"invalid variable name: {v!r}", code="invalid_formal_plan")
+        if (
+            not isinstance(bounds, dict)
+            or set(bounds.keys()) != {"min", "max"}
+            or not is_int(bounds["min"])
+            or not is_int(bounds["max"])
+            or bounds["min"] > bounds["max"]
+        ):
+            raise QAError(f"invalid bounds for variable '{v}'", code="invalid_formal_plan")
+
+    assumptions = plan["assumptions"]
+    if not isinstance(assumptions, list):
+        raise QAError("assumptions must be a list", code="invalid_formal_plan")
+    for expr in assumptions:
+        _parse_safe_expr(expr)
+
+    transition = plan["transition"]
+    if not isinstance(transition, dict) or set(transition.keys()) != set(variables.keys()):
+        raise QAError("transition must define next-state expression for every declared variable", code="invalid_formal_plan")
+    for expr in transition.values():
+        _parse_safe_expr(expr)
+
+    _parse_safe_expr(plan["claim"])
+    return deepcopy(plan)
+
+
+def freeze_formal_plan(
+    draft_plan: dict,
+    *,
+    reviewer: str,
+    translation_checked: bool = True,
+    non_vacuity_checked: bool = True,
+) -> dict:
+    """Apply explicit independent human/operator review to freeze a FormalPlan/v1."""
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise QAError("reviewer must be a nonempty string", code="invalid_formal_plan")
+    if not (translation_checked and non_vacuity_checked):
+        raise QAError(
+            "freeze_formal_plan requires translation_checked=True and non_vacuity_checked=True",
+            code="formal_review_required",
+        )
+    frozen = validate_formal_plan_draft(
+        draft_plan,
+        allowed_criterion_ids={draft_plan.get("criterion_id", "")},
+        require_unreviewed=False,
+    )
+    frozen["independent_review"] = {
+        "reviewed": True,
+        "translation_checked": True,
+        "non_vacuity_checked": True,
+        "reviewer": reviewer.strip(),
+    }
+    return frozen
+
+
+def run_formal_stage(
+    *,
+    request_id: str,
+    operation_id: str,
+    attempt_id: str,
+    subject: dict,
+    verification_output: dict,
+    formalizable_criterion_ids: list[str] | set[str],
+    property_specs: dict | list[dict] | None,
+    route: dict,
+    requested: bool = True,
+    required: bool = False,
+    transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
+    sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
+    require_sanitizer: bool = True,
+    mode: str = "live",
+) -> dict:
+    """Opt-in model-assisted FormalPlan/v1 draft generation stage (#78)."""
+    parent = verify_upstream_chain(
+        verification_output,
+        expected_stage="verification",
+        expected_subject=subject,
+        allowed_statuses=("completed",),
+    )
+    ver_payload = parent["payload"]
+    allowed_set = {cid for cid in formalizable_criterion_ids if isinstance(cid, str) and cid}
+
+    # Short-circuit with 0 model calls when not requested or no formalizable criterion exists.
+    if not requested or not allowed_set:
+        proj = {
+            "story_id": ver_payload["story_id"],
+            "requested": bool(requested),
+            "formalizable_criterion_ids": sorted(allowed_set),
+        }
+        return build_stage_output(
+            stage="formal",
+            request_id=request_id,
+            operation_id=operation_id,
+            attempt_id=attempt_id,
+            subject=subject,
+            projected_input=proj,
+            sanitized_input_digest=normalized_sha(proj),
+            prompt_version=FORMAL_PROMPT_VERSION,
+            route={
+                "provider": "none",
+                "requested_model": "none",
+                "observed_model": "none",
+                "base_url_host": "",
+                "calls": 0,
+                "repair_attempts": 0,
+                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cost_usd": 0, "known": True},
+                "mode": "replay",
+            },
+            status="not_applicable",
+            payload_schema=FORMAL_PLAN_SCHEMA,
+            payload={
+                "schema": FORMAL_PLAN_SCHEMA,
+                "plan_id": f"FP-{ver_payload['story_id']}-na",
+                "criterion_id": sorted(allowed_set)[0] if allowed_set else "none",
+                "requested": False,
+                "required": False,
+                "representation": "abstract_model",
+                "correspondence_verified": False,
+                "variables": {},
+                "assumptions": [],
+                "transition": {},
+                "claim": "",
+                "independent_review": {
+                    "reviewed": False,
+                    "translation_checked": False,
+                    "non_vacuity_checked": False,
+                    "reviewer": "not-applicable",
+                },
+            },
+            upstream=[{
+                "artifact_id": f"verification:{ver_payload['story_id']}",
+                "artifact_digest": parent["artifact_digest"],
+                "projection_digest": normalized_sha(proj),
+            }],
+            parent_artifact_digest=parent["artifact_digest"],
+            limitations=["not_applicable:no_formal_obligation_requested" if not requested else "not_applicable:no_formalizable_criteria"],
+        )
+
+    known_criteria = {
+        cid
+        for chk in ver_payload.get("checks", [])
+        for cid in chk.get("criterion_ids", [])
+    }
+    unknown = sorted(allowed_set - known_criteria)
+    if unknown:
+        raise QAError(
+            f"formalizable criteria missing from verification plan behavioral coverage: {unknown}",
+            code="unknown_criterion_id",
+            details={"unknown_criteria": unknown},
+        )
+
+    raw_source = {
+        "story_id": ver_payload["story_id"],
+        "parent_artifact_digest": parent["artifact_digest"],
+        "formalizable_criterion_ids": sorted(allowed_set),
+        "required": bool(required),
+        "property_specs": deepcopy(property_specs or {}),
+        "checks": [c for c in ver_payload.get("checks", []) if set(c.get("criterion_ids", [])) & allowed_set],
+    }
+    allowlist = [
+        "story_id",
+        "parent_artifact_digest",
+        "formalizable_criterion_ids",
+        "required",
+        "property_specs",
+        "checks.*.check_id",
+        "checks.*.criterion_ids",
+        "checks.*.independent_observable",
+    ]
+    projected = project_fields(raw_source, allowlist)
+    upstream_ref = [{
+        "artifact_id": f"verification:{ver_payload['story_id']}",
+        "artifact_digest": parent["artifact_digest"],
+        "projection_digest": normalized_sha(projected),
+    }]
+    build_stage_input(
+        stage="formal",
+        request_id=request_id,
+        subject=subject,
+        payload=raw_source,
+        allowlist=allowlist,
+        source_schema=ver_payload["schema"],
+        prompt_version=FORMAL_PROMPT_VERSION,
+        upstream=upstream_ref,
+        schema_name=FORMAL_INPUT_SCHEMA,
+    )
+
+    def _validator(candidate: dict) -> dict:
+        return validate_formal_plan_draft(
+            candidate,
+            allowed_criterion_ids=allowed_set,
+            require_unreviewed=True,
+        )
+
+    return call_stage_model(
+        stage="formal",
+        request_id=request_id,
+        operation_id=operation_id,
+        attempt_id=attempt_id,
+        subject=subject,
+        route=route,
+        system_prompt=SYSTEM_PROMPT,
+        projected_input=projected,
+        payload_schema=FORMAL_PLAN_SCHEMA,
+        prompt_version=FORMAL_PROMPT_VERSION,
+        validator=_validator,
+        upstream=upstream_ref,
+        parent_artifact_digest=parent["artifact_digest"],
+        sanitizer=sanitizer,
+        require_sanitizer=require_sanitizer,
+        transport_fn=transport_fn,
+        mode=mode,
+        limitations=["draft_requires_independent_review", "never_replaces_behavioral_qa"],
     )

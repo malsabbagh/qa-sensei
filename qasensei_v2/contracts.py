@@ -1084,6 +1084,15 @@ DEFS_V2 = {
         boundary_assertions_sha256=SHA,
         failure_restart_control_sha256=SHA,
     ),
+    "formal-obligation-ref": _record(
+        plan_id=TEXT,
+        criterion_id=TEXT,
+        plan_digest=SHA,
+        checker_id=TEXT,
+        required=BOOL,
+        representation=_choice("abstract_model", "implementation"),
+        decision_ref=TEXT,
+    ),
     "compile-manifest": _record(
         schema=_fixed("sensei.qa.compile-manifest/1.0"),
         story_id=TEXT,
@@ -1094,6 +1103,7 @@ DEFS_V2 = {
         integration_status=TEXT,
         compiled_integration_check_ids=_array(TEXT),
         compiled_integration_scenarios=_array(_ref("compiled-integration-scenario")),
+        formal_obligations=_array(_ref("formal-obligation-ref")),
         inventory_sha256=SHA,
         draft_sha256=SHA,
         design_sha256=SHA,
