@@ -22,6 +22,7 @@ from .envelope import (
     default_sanitization_summary,
     verify_stage_output,
 )
+from .sanitizer import LocalPseudonymVault, resolve_sanitizer
 
 MAX_RESPONSE_BYTES = CAP
 
@@ -288,7 +289,7 @@ def call_stage_model(
     approved_methods: list[dict] | None = None,
     qualified_skill_texts: list[str] | None = None,
     sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
-    require_sanitizer: bool = False,
+    require_sanitizer: bool = True,
     transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
     mode: str = "live",
     limitations: list[str] | None = None,
@@ -320,6 +321,10 @@ def call_stage_model(
     last_error: str | None = None
     last_input_digest: str | None = None
     skill_list = list(qualified_skill_texts or [])
+    task_vault = LocalPseudonymVault(task_id=request_id)
+    active_sanitizer = sanitizer
+    if active_sanitizer is None and require_sanitizer:
+        active_sanitizer = resolve_sanitizer(vault=task_vault)
 
     for attempt in range(max_repairs + 1):
         packet = {
@@ -338,7 +343,7 @@ def call_stage_model(
             }
 
         sanitized_packet, san_summary = _apply_sanitizer(
-            sanitizer, packet, required=require_sanitizer
+            active_sanitizer, packet, required=require_sanitizer
         )
         san_acc = _merge_sanitization(san_acc, san_summary)
         packet_digest = normalized_sha(sanitized_packet)
