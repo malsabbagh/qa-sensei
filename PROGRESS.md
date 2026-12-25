@@ -121,6 +121,34 @@ isolated project against the installed wheel; CI runs it from the source distrib
 macOS arm64 with CPython 3.11.15, 3.13.12 and 3.14.6. Agent selection of the skills and the opt-in
 container and browser profiles are not exercised.
 
+## Epic #53 staged QA planning, formal lane, failure analyst, and delivery integrity (December 25, 2026)
+
+Implemented over the existing native `oracle-preview` / `oracle-freeze` / `bind` / `run` / `report` / `export` / `verify-export` / `gate` pipeline with zero new runtime dependencies (`dependencies = []`), `manager-sensei` absent, and `qasensei_contracts/v1/` untouched. Starting base commit on `main`: `b1da1219532824b12f76607dbc387ddb1ce1d857`.
+
+| Issue | PR | Merge commit | Scope |
+| --- | --- | --- | --- |
+| `#54` | [PR #64](https://github.com/malsabbagh/qa-sensei/pull/64) | `a302e49` | Versioned planner contracts, selective projections, default route + stage overrides (`no silent fallback`), offline zero-call replay |
+| `#63` (planner layer) | [PR #67](https://github.com/malsabbagh/qa-sensei/pull/67) | `eec2f65` | Mandatory local per-call sanitization & task-local pseudonym vault; explicit opt-in seam for parallel draft PR #66 (`origin/privacy-local-sanitization`, left untouched) |
+| `#55` | [PR #68](https://github.com/malsabbagh/qa-sensei/pull/68) | `f4bc571` | Acceptance Analyst stage (`AcceptancePlan/v1`, `plan-acceptance`) isolated from candidate code/diffs |
+| `#56` | [PR #69](https://github.com/malsabbagh/qa-sensei/pull/69) | `3ba1fea` | Verification Designer stage (`VerificationPlan/v1`, `plan-verification`, passive QA P-Stack only; refuses `pstack.tdd`) |
+| `#60` | [PR #71](https://github.com/malsabbagh/qa-sensei/pull/71) | `ad827b4` | Deterministic risk-based optional check selection (`plan-prioritize`; never waives mandatory criteria) |
+| `#57` | [PR #70](https://github.com/malsabbagh/qa-sensei/pull/70) | `cbca4b4` | Integration Designer stage (`IntegrationPlan/v1`, `plan-integration`; `not_applicable` short-circuit) |
+| `#58` | [PR #72](https://github.com/malsabbagh/qa-sensei/pull/72) | `e5f549b` | Deterministic oracle compiler (`compile-oracle`, `sensei.qa.compile-manifest/1.0`), `fixtures/ledger-v2/`, real live installed-wheel qualification |
+| `#59` | [PR #73](https://github.com/malsabbagh/qa-sensei/pull/73) | `c97ce6a` | Optional AST-only formal-verification lane (`FormalPlan/v1`, `formal-check`, `qasensei-bounded-arith-checker/1.0`; holds bounded-only required claims; never claims implementation proof) |
+| `#61` | [PR #74](https://github.com/malsabbagh/qa-sensei/pull/74) | `71c5aa8` | Read-only advisory Failure Analyst (`FailureExplanation/v1`, `explain-failure`; failed-only citable refs, bounded excerpts, hold degradation) |
+| `#62` | This PR | pending merge | Delivery-integrity controls (`fixtures/delivery-integrity/`, `tests/test_delivery_integrity.py`, `docs/delivery-integrity.md`) and optional stateful evaluation (`tests/eval_hypothesis_stateful.py`) |
+
+- **Real installed-wheel live qualification (`#58`):** executed in a fresh venv outside the checkout (`manager-sensei` absent, wheel SHA-256 `64d6e358464aff3c0ad81d9d9628c06dc04b4d3cffe7718c7261027773f1899a`) on unseen non-notes story `expense-ledger-v2`:
+  - Acceptance Analyst (global default `local-ollama`): requested/observed `gemma4:latest`, `mode: "live"`, `1` call / `0` repairs, `584` in / `1606` out / `2190` total tokens, `cost_usd: null`, sanitization `builtin-local/1 v1.0.0` (`clean`), offline replay `0` calls.
+  - Verification Designer (override `local-ollama`): requested/observed `qwen2.5-coder:14b`, `mode: "live"`, `1` call / `0` repairs, `556` in / `617` out / `1173` total tokens, `cost_usd: null`, sanitization `builtin-local/1 v1.0.0` (`clean`), offline replay `0` calls.
+  - Integration Designer: `not_applicable` (`0` calls).
+  - Compiled & frozen oracle: `design_sha256` `c89c8f7a879b451512369c73cab71733a54b37f6368ddbc283de33b8bff703e5`, `oracle_sha256` `eed2129bd7098bdd92320ac407ce8b848c647db19c4b13ae0b6c4b27f15fa8f3`.
+  - Faulty baseline (`ledger_faulty.py`, exit `0`) rejected (`375` cents, `negative_rejected: false`); fixed candidate (`ledger_fixed.py`) passed (`875` cents, `negative_rejected: true`, `ledger_unchanged_on_negative: true`).
+  - See [docs/staged-qa-planning.md](docs/staged-qa-planning.md) for full digests.
+- **Optional Hypothesis stateful evaluation (`#62`):** `hypothesis_installed: false`, ran `stdlib_seeded_fallback` (`seed: 20261225`, `sequences: 50`, `max_steps: 8`, `violations: []`). Does not replace fixed behavioral controls.
+- **Local installed-wheel + unpacked-sdist verification (`#62`, CPython 3.14, macOS arm64, `manager-sensei` absent):** `tools/test_verify_merge_approvals.py` 10 OK; `test_qasensei.py` 27 OK; `tests/test_*.py` 167 OK (`skipped=3` opt-in real Docker/Browser checks).
+- **Known limits:** `cost_usd` is `null` (unknown) for local Ollama inference; `container-service/1` and `browser-journey/1` remain qualified on `linux/amd64` only; `#63` retained-evidence sanitization continues separately in draft PR #66.
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

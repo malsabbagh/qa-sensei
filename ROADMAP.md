@@ -11,6 +11,7 @@ Unstarted work is not a completion claim or an execution authorization.
 - [x] Q4 (`linux/amd64`): `container-service/1` (`#20`) and `browser-journey/1` (`#23`) passed the `pipefail`-enforced opt-in real Linux `amd64` Docker Engine (`29.4.2`, API `1.54`) and Playwright Chromium (`1.66.1`, `chromium_sandbox=True`) suites ([run `50641489422`](https://github.com/malsabbagh/qa-sensei/actions/runs/50641489422) on `0673450`). Non-`linux/amd64` platforms remain `qualified: false`.
 - [ ] Q5: Extend distribution qualification as needed. [Current platform evidence](PROGRESS.md), [v2 acceptance guide](docs/v2-acceptance-guide.md), and [local retention boundaries](docs/native-evidence.md) cover the tested interpreters and fixtures.
 - [x] Q6: Standalone plan, run and verify [agent skills](docs/skills.md) with installed-wheel command tests. Observing agent selection is a separate step.
+- [x] Q7 (Epic `#53`): Staged model-assisted QA planning (`#54`–`#58`, `#60`), local per-call planner sanitization (`#63` planner layer; parallel draft PR #66 retained separately), optional AST-only formal lane (`#59`), advisory Failure Analyst (`#61`), and delivery-integrity controls (`#62`). See [PROGRESS.md](PROGRESS.md) and [docs/staged-qa-planning.md](docs/staged-qa-planning.md).
 
 Each milestone needs a linked issue with concrete success/failure fixtures before
 implementation. Do not turn protocol completion, a passed fixture or synthetic
