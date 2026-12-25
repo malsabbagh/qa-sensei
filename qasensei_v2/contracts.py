@@ -1134,6 +1134,31 @@ DEFS_V2 = {
         reason=NULLABLE_TEXT,
         replaces_behavioral_qa=BOOL,
     ),
+    # Failure analyst (#61):
+    "failure-hypothesis": _record(
+        label=TEXT,
+        explanation=TEXT,
+    ),
+    "failure-explanation": _record(
+        schema=_fixed("sensei.qa.failure-explanation/1.0"),
+        native_verdict=VERDICT,
+        advisory_only=BOOL,
+        verdict_mutated=BOOL,
+        category=_choice(
+            "product_mismatch",
+            "missing_proof",
+            "unsupported_profile",
+            "environment_failure",
+            "unresolved_cleanup",
+            "indeterminate",
+        ),
+        observed_failure=TEXT,
+        evidence_refs=_array(TEXT),
+        hypotheses=_array(_ref("failure-hypothesis"), 1),
+        uncertainty=TEXT,
+        next_action=TEXT,
+        owner=TEXT,
+    ),
 }
 
 PUBLIC_V2 = (
@@ -1171,6 +1196,7 @@ PUBLIC_V2 = (
     "compile-manifest",
     "formal-plan",
     "formal-result",
+    "failure-explanation",
 )
 
 

@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:failure-explanation",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.failure-explanation/1.0"
+    },
+    "native_verdict": {
+      "enum": [
+        "passed",
+        "failed",
+        "incomplete"
+      ]
+    },
+    "advisory_only": {
+      "type": "boolean"
+    },
+    "verdict_mutated": {
+      "type": "boolean"
+    },
+    "category": {
+      "enum": [
+        "product_mismatch",
+        "missing_proof",
+        "unsupported_profile",
+        "environment_failure",
+        "unresolved_cleanup",
+        "indeterminate"
+      ]
+    },
+    "observed_failure": {
+      "type": "string",
+      "minLength": 1
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "hypotheses": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/failure-hypothesis"
+      },
+      "minItems": 1
+    },
+    "uncertainty": {
+      "type": "string",
+      "minLength": 1
+    },
+    "next_action": {
+      "type": "string",
+      "minLength": 1
+    },
+    "owner": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "schema",
+    "native_verdict",
+    "advisory_only",
+    "verdict_mutated",
+    "category",
+    "observed_failure",
+    "evidence_refs",
+    "hypotheses",
+    "uncertainty",
+    "next_action",
+    "owner"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "failure-hypothesis": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "explanation": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "label",
+        "explanation"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
