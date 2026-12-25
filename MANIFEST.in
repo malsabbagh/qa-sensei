@@ -27,3 +27,4 @@ include tests/test_browser_journey.py
 include tests/test_epic18_matrix.py
 include tests/test_planner_foundation.py
 include tests/test_local_sanitization.py
+include tests/test_acceptance_stage.py
