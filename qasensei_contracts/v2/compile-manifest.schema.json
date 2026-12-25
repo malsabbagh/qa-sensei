@@ -41,6 +41,19 @@
       "type": "string",
       "minLength": 1
     },
+    "compiled_integration_check_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "compiled_integration_scenarios": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/compiled-integration-scenario"
+      }
+    },
     "inventory_sha256": {
       "type": "string",
       "maxLength": 64,
@@ -71,11 +84,66 @@
     "verification_artifact_digest",
     "integration_artifact_digest",
     "integration_status",
+    "compiled_integration_check_ids",
+    "compiled_integration_scenarios",
     "inventory_sha256",
     "draft_sha256",
     "design_sha256",
     "operator_approval_required",
     "auto_approved"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "compiled-integration-scenario": {
+      "type": "object",
+      "properties": {
+        "scenario_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "check_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stage": {
+          "enum": [
+            "pre_merge",
+            "landed"
+          ]
+        },
+        "criterion_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        },
+        "boundary_assertions_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "failure_restart_control_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "scenario_id",
+        "check_id",
+        "profile",
+        "stage",
+        "criterion_ids",
+        "boundary_assertions_sha256",
+        "failure_restart_control_sha256"
+      ],
+      "additionalProperties": false
+    }
+  }
 }

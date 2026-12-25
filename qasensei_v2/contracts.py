@@ -1074,7 +1074,16 @@ DEFS_V2 = {
         scenarios=_array(_ref("integration-scenario")),
         cleanup_steps=_array(TEXT),
     ),
-    # Compiler manifest (#58):
+    # Compiler manifest (#58, #76):
+    "compiled-integration-scenario": _record(
+        scenario_id=TEXT,
+        check_id=TEXT,
+        profile=TEXT,
+        stage=_choice("pre_merge", "landed"),
+        criterion_ids=_array(TEXT, 1),
+        boundary_assertions_sha256=SHA,
+        failure_restart_control_sha256=SHA,
+    ),
     "compile-manifest": _record(
         schema=_fixed("sensei.qa.compile-manifest/1.0"),
         story_id=TEXT,
@@ -1083,6 +1092,8 @@ DEFS_V2 = {
         verification_artifact_digest=SHA,
         integration_artifact_digest=NULLABLE_SHA,
         integration_status=TEXT,
+        compiled_integration_check_ids=_array(TEXT),
+        compiled_integration_scenarios=_array(_ref("compiled-integration-scenario")),
         inventory_sha256=SHA,
         draft_sha256=SHA,
         design_sha256=SHA,

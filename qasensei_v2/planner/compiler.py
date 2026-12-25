@@ -27,10 +27,160 @@ from ..oracle import (
     oracle_preview,
 )
 from .envelope import verify_upstream_chain
+from .integration import _check_no_commands
 
 COMPILE_MANIFEST_SCHEMA = "sensei.qa.compile-manifest/1.0"
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+
+# Closed allowlisted translation from IntegrationPlan/v1 structured step actions
+# into each target native profile's ALLOWLISTED_ACTIONS. Unlisted actions/profiles
+# fail closed as `unresolved_integration_scenario`.
+_INTEGRATION_ACTION_MAP: dict[str, dict[str, str | None]] = {
+    "fixture-double/1": {
+        "arrange": "arrange",
+        "seed_data": "arrange",
+        "write_note": "write_note",
+        "c_store_write": "write_note",
+        "c_store_reconnect_read": "reconnect_read",
+        "ui_save": "ui_save",
+        "ui_reload": "ui_reload",
+        "ui_reopen": "ui_reopen",
+        "replace_service": "replace_service",
+        "restart_service": "replace_service",
+        "assert_persisted": "reconnect_read",
+        "assert_json": "assert_json",
+        "assert_unrelated_preserved": "assert_json",
+        "teardown": "teardown",
+    },
+    "container-service/1": {
+        "arrange": "preflight",
+        "seed_data": "start_service",
+        "write_note": "c_store_write",
+        "c_store_write": "c_store_write",
+        "c_store_reconnect_read": "c_store_reconnect_read",
+        "ui_save": "c_store_write",
+        "ui_reload": "c_store_reconnect_read",
+        "ui_reopen": "c_store_reconnect_read",
+        "replace_service": "replace_service",
+        "restart_service": "replace_service",
+        "assert_persisted": "c_store_reconnect_read",
+        "assert_json": "assert_json",
+        "assert_unrelated_preserved": "assert_json",
+        "teardown": "teardown",
+    },
+    "installed-package/1": {
+        "arrange": "cli_boot",
+        "seed_data": "cli_add",
+        "write_note": "cli_add",
+        "c_store_write": "cli_add",
+        "c_store_reconnect_read": "cli_show",
+        "ui_save": "cli_add",
+        "ui_reload": "cli_show",
+        "ui_reopen": "cli_show",
+        "replace_service": "cli_boot",
+        "restart_service": "cli_boot",
+        "assert_persisted": "cli_show",
+        "assert_json": "assert_json",
+        "assert_unrelated_preserved": "assert_json",
+        "teardown": None,  # Handled by installed-package/1 lifecycle finally block + teardown spec
+    },
+    "browser-journey/1": {
+        "arrange": "open_clean_context",
+        "seed_data": "fill",
+        "write_note": "submit_once",
+        "c_store_write": "submit_once",
+        "c_store_reconnect_read": "assert_visible_text",
+        "ui_save": "submit_once",
+        "ui_reload": "reload",
+        "ui_reopen": "reopen_route",
+        "replace_service": "replace_service",
+        "restart_service": "replace_service",
+        "assert_persisted": "assert_visible_text",
+        "assert_json": "assert_json",
+        "assert_unrelated_preserved": "assert_visible_text",
+        "teardown": "teardown",
+    },
+}
+
+
+def _compile_integration_actions(scenario: dict, prof_id: str, prof_entry: dict) -> list[dict]:
+    """Translate structured IntegrationPlan steps into allowlisted native profile actions."""
+    sc_id = scenario["scenario_id"]
+    if prof_id not in ALLOWLISTED_ACTIONS or prof_id not in _INTEGRATION_ACTION_MAP:
+        raise QAError(
+            f"integration scenario '{sc_id}' uses unrepresentable profile '{prof_id}'",
+            code="unresolved_integration_scenario",
+            details={"scenario_id": sc_id, "profile": prof_id},
+        )
+    if prof_entry.get("qualified") is False:
+        raise QAError(
+            f"integration scenario '{sc_id}' requires unqualified profile '{prof_id}'",
+            code="unresolved_integration_scenario",
+            details={"scenario_id": sc_id, "profile": prof_id},
+        )
+    profile_map = _INTEGRATION_ACTION_MAP[prof_id]
+    allowed_set = ALLOWLISTED_ACTIONS[prof_id]
+    if isinstance(prof_entry.get("allowed_actions"), list):
+        allowed_set = allowed_set & frozenset(prof_entry["allowed_actions"])
+
+    compiled_actions: list[dict] = []
+    for step in scenario.get("steps") or []:
+        if not isinstance(step, dict):
+            raise QAError(
+                f"integration scenario '{sc_id}' has non-object step",
+                code="unresolved_integration_scenario",
+            )
+        src_action = step.get("action")
+        if src_action not in profile_map:
+            raise QAError(
+                f"integration scenario '{sc_id}' step '{step.get('step_id')}' action "
+                f"{src_action!r} cannot be mapped to profile '{prof_id}'",
+                code="unresolved_integration_scenario",
+                details={"scenario_id": sc_id, "action": src_action, "profile": prof_id},
+            )
+        native_action = profile_map[src_action]
+        if native_action is None:
+            continue
+        if native_action not in allowed_set:
+            raise QAError(
+                f"mapped action {native_action!r} is not allowlisted for profile '{prof_id}'",
+                code="unresolved_integration_scenario",
+                details={"scenario_id": sc_id, "action": native_action, "profile": prof_id},
+            )
+        if prof_id == "installed-package/1":
+            if native_action == "cli_boot":
+                compiled_actions.append({"action": native_action, "op": "version"})
+            elif native_action == "cli_add":
+                compiled_actions.append({
+                    "action": native_action,
+                    "op": "add",
+                    "text": str(step.get("expected_effect") or sc_id),
+                })
+            elif native_action in ("cli_show", "assert_json"):
+                compiled_actions.append({
+                    "action": native_action,
+                    "op": "show",
+                    "note_id": "$last_id",
+                })
+            else:
+                raise QAError(
+                    f"unhandled installed-package/1 action mapping: {native_action!r}",
+                    code="unresolved_integration_scenario",
+                )
+        else:
+            compiled_actions.append({"action": native_action})
+
+    if not compiled_actions:
+        raise QAError(
+            f"integration scenario '{sc_id}' produced zero executable actions for '{prof_id}'",
+            code="unresolved_integration_scenario",
+            details={"scenario_id": sc_id, "profile": prof_id},
+        )
+    if prof_id != "installed-package/1" and prof_entry.get("requires_teardown") and "teardown" in allowed_set:
+        if not any(a.get("action") == "teardown" for a in compiled_actions):
+            compiled_actions.append({"action": "teardown"})
+    return compiled_actions
 
 
 def _sanitize_id(raw: str, prefix: str) -> str:
@@ -142,6 +292,45 @@ def compile_plans_to_native(
     if acc_payload["story_id"] != ver_payload["story_id"]:
         raise QAError("cross-plan story_id mismatch between acceptance and verification", code="cross_plan_swap")
 
+    integ_payload = None
+    if integ is not None:
+        integ_payload = integ["payload"]
+        if integ_payload.get("story_id") != acc_payload["story_id"]:
+            raise QAError(
+                "cross-plan story_id mismatch between acceptance and integration",
+                code="cross_plan_swap",
+            )
+        if integ["status"] == "not_applicable":
+            reason = integ_payload.get("not_applicable_reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise QAError(
+                    "not_applicable integration plan requires a nonempty reason",
+                    code="missing_not_applicable_reason",
+                )
+            if ver_payload.get("boundary_obligations"):
+                raise QAError(
+                    "verification plan declares boundary_obligations but integration plan is not_applicable",
+                    code="unresolved_integration_obligations",
+                    details={"boundary_obligations": list(ver_payload["boundary_obligations"])},
+                )
+        else:
+            _check_no_commands(integ_payload, "integration_plan")
+            if integ_payload.get("applicability") != "applicable":
+                raise QAError(
+                    "completed integration plan must declare applicability='applicable'",
+                    code="invalid_integration_plan",
+                )
+            if not integ_payload.get("scenarios"):
+                raise QAError(
+                    "applicable integration plan has no scenarios to compile",
+                    code="unresolved_integration_scenario",
+                )
+            if not integ_payload.get("cleanup_steps"):
+                raise QAError(
+                    "applicable integration plan must declare non-empty cleanup_steps",
+                    code="unresolved_integration_scenario",
+                )
+
     catalog_profiles = catalog.get("profiles") if isinstance(catalog, dict) else None
     if not isinstance(catalog_profiles, dict) or not catalog_profiles:
         raise QAError("catalog must define a nonempty 'profiles' map", code="invalid_catalog")
@@ -248,21 +437,199 @@ def compile_plans_to_native(
                 "check_ids": cids,
             })
 
+    # Compile applicable IntegrationPlan/v1 scenarios into executable native checks & obligations (#76).
+    compiled_integration_check_ids: list[str] = []
+    compiled_integration_scenarios: list[dict] = []
+    landed_check_ids: list[str] = []
+    pre_merge_integration_check_ids: list[str] = []
+    crit_to_checks_map: dict[str, set[str]] = {
+        m["criterion_id"]: set(m["check_ids"]) for m in mappings
+    }
+
+    if integ_payload is not None and integ["status"] == "completed":
+        components = list(integ_payload.get("components") or [])
+        setup_steps = list(integ_payload.get("setup_steps") or [])
+        cleanup_steps = list(integ_payload.get("cleanup_steps") or [])
+        existing_ids = set(all_check_ids)
+        for scenario in sorted(integ_payload["scenarios"], key=lambda s: s["scenario_id"]):
+            sc_id = _sanitize_id(scenario["scenario_id"], "SC")
+            chk_id = _sanitize_id(f"INT-{sc_id}", "INT")
+            if chk_id in existing_ids:
+                raise QAError(
+                    f"duplicate compiled integration check_id: {chk_id}",
+                    code="duplicate_id",
+                )
+            existing_ids.add(chk_id)
+            prof_id = scenario["profile"]
+            if prof_id not in catalog_profiles:
+                raise QAError(
+                    f"integration scenario '{sc_id}' profile '{prof_id}' missing from native catalog",
+                    code="unresolved_integration_scenario",
+                    details={"scenario_id": sc_id, "profile": prof_id},
+                )
+            prof_entry = catalog_profiles[prof_id]
+            prof_digest = prof_entry["profile_digest"]
+            ovr = overrides.get(chk_id, {})
+            if "actions" in ovr:
+                # Explicitly overridden actions must still pass allowlist checks in oracle_preview.
+                actions = deepcopy(ovr["actions"])
+            else:
+                actions = _compile_integration_actions(scenario, prof_id, prof_entry)
+
+            # Validate every scenario/step criterion maps to the inventory.
+            sc_criteria: list[str] = []
+            for raw_cid in scenario.get("criterion_ids") or []:
+                norm_cid = _sanitize_id(raw_cid, "C")
+                if norm_cid not in crit_to_checks:
+                    raise QAError(
+                        f"integration scenario '{sc_id}' references unknown criterion '{raw_cid}'",
+                        code="unknown_criterion_id",
+                    )
+                sc_criteria.append(norm_cid)
+            for step in scenario.get("steps") or []:
+                for raw_cid in step.get("criterion_ids") or []:
+                    norm_cid = _sanitize_id(raw_cid, "C")
+                    if norm_cid not in crit_to_checks:
+                        raise QAError(
+                            f"integration scenario '{sc_id}' step '{step.get('step_id')}' references unknown criterion '{raw_cid}'",
+                            code="unknown_criterion_id",
+                        )
+                    if norm_cid not in sc_criteria:
+                        sc_criteria.append(norm_cid)
+            if not sc_criteria:
+                raise QAError(
+                    f"integration scenario '{sc_id}' maps zero criteria",
+                    code="unresolved_integration_scenario",
+                )
+
+            assertions = list(scenario.get("boundary_assertions") or [])
+            ctrl = deepcopy(scenario.get("failure_restart_control") or {})
+            if not assertions:
+                raise QAError(
+                    f"integration scenario '{sc_id}' must declare at least one boundary_assertion",
+                    code="unresolved_integration_scenario",
+                )
+            assertions_sha = normalized_sha(assertions)
+            ctrl_sha = normalized_sha(ctrl)
+            sc_stage = scenario.get("stage", "pre_merge")
+            if sc_stage not in ("pre_merge", "landed"):
+                raise QAError(
+                    f"integration scenario '{sc_id}' has invalid stage {sc_stage!r}",
+                    code="unresolved_integration_scenario",
+                )
+
+            # Always bind scenario identity, assertions digest, control digest, and cleanup into setup.
+            default_setup = {
+                "integration_scenario_id": sc_id,
+                "integration_stage": sc_stage,
+                "components": components,
+                "setup_steps": setup_steps,
+                "cleanup_steps": cleanup_steps,
+                "boundary_assertions": assertions,
+                "boundary_assertions_sha256": assertions_sha,
+                "failure_restart_control": ctrl,
+                "failure_restart_control_sha256": ctrl_sha,
+                "preserves_unrelated_data": bool(scenario.get("preserves_unrelated_data", True)),
+            }
+            setup = {**deepcopy(ovr.get("setup", {})), **default_setup}
+            default_expected = {
+                "scenario_id": sc_id,
+                "boundary_assertions": assertions,
+                "failure_restart_control": ctrl,
+                "preserves_unrelated_data": bool(scenario.get("preserves_unrelated_data", True)),
+            }
+            expected = deepcopy(ovr.get("expected", default_expected))
+            effects = deepcopy(ovr.get("effects", _default_effects_for_profile(prof_id)))
+            timeout_seconds = ovr.get("timeout_seconds", min(30, prof_entry.get("max_timeout_seconds", 60)))
+            has_teardown_action = any(a.get("action") == "teardown" for a in actions)
+            requires_teardown = bool(prof_entry.get("requires_teardown"))
+            allowed_actions = ALLOWLISTED_ACTIONS.get(prof_id, frozenset({"assert_json", "teardown"}))
+            default_teardown = (
+                {"action": "teardown", "required": True}
+                if requires_teardown and "teardown" in allowed_actions and (has_teardown_action or prof_id == "installed-package/1")
+                else {}
+            )
+            teardown = deepcopy(ovr.get("teardown", default_teardown))
+            ev_types = list(scenario.get("evidence_types") or ["json_stdout"])
+
+            checks.append({
+                "check_id": chk_id,
+                "profile": prof_id,
+                "profile_digest": prof_digest,
+                "purpose": f"Integration scenario {sc_id} ({sc_stage}, required)",
+                "actions": actions,
+                "setup": setup,
+                "depends_on": deepcopy(ovr.get("depends_on", [])),
+                "fixture_hashes": deepcopy(ovr.get("fixture_hashes", {})),
+                "inputs": deepcopy(ovr.get("inputs", [])),
+                "outputs": deepcopy(ovr.get("outputs", [])),
+                "expected": expected,
+                "comparator": ovr.get("comparator", "subset_json"),
+                "required_evidence": ev_types,
+                "effects": effects,
+                "timeout_seconds": timeout_seconds,
+                "resource_limits": deepcopy(ovr.get("resource_limits", {"max_output_bytes": 16384})),
+                "teardown": teardown,
+            })
+            all_check_ids.append(chk_id)
+            required_check_ids.append(chk_id)
+            compiled_integration_check_ids.append(chk_id)
+            compiled_integration_scenarios.append({
+                "scenario_id": sc_id,
+                "check_id": chk_id,
+                "profile": prof_id,
+                "stage": sc_stage,
+                "criterion_ids": sorted(set(sc_criteria)),
+                "boundary_assertions_sha256": assertions_sha,
+                "failure_restart_control_sha256": ctrl_sha,
+            })
+            if sc_stage == "landed":
+                landed_check_ids.append(chk_id)
+            else:
+                pre_merge_integration_check_ids.append(chk_id)
+            for norm_cid in sc_criteria:
+                crit_to_checks_map.setdefault(norm_cid, set()).add(chk_id)
+
+        # Rebuild mappings sorted by criterion_id including compiled integration checks.
+        mappings = [
+            {"criterion_id": cid, "check_ids": sorted(crit_to_checks_map[cid])}
+            for cid in selected_criteria
+            if crit_to_checks_map.get(cid)
+        ]
+
     obl_id = obligation_id or _sanitize_id(f"OBL-{story_id}-{stage}", "OBL")
+    primary_check_ids = sorted(set(all_check_ids) - set(landed_check_ids)) if landed_check_ids else sorted(all_check_ids)
+    primary_required_ids = sorted(set(required_check_ids) - set(landed_check_ids)) if landed_check_ids else sorted(required_check_ids)
     obligations = [{
         "obligation_id": obl_id,
         "purpose": f"Compiled behavioral obligation for {story_id} ({stage})",
         "scope": scope,
         "stage": stage,
         "subject_rule": f"Exact bound subject for {story_id}",
-        "check_ids": sorted(all_check_ids),
-        "required_check_ids": sorted(required_check_ids),
+        "check_ids": primary_check_ids,
+        "required_check_ids": primary_required_ids,
         "expected_verdict": expected_verdict,
         "expected_witness": None,
         "target_values": {
-            chk["check_id"]: chk["expected"] for chk in checks if chk["check_id"] in required_check_ids
+            chk["check_id"]: chk["expected"] for chk in checks if chk["check_id"] in primary_required_ids
         },
     }]
+    if landed_check_ids:
+        landed_obl_id = _sanitize_id(f"OBL-{story_id}-landed", "OBL")
+        obligations.append({
+            "obligation_id": landed_obl_id,
+            "purpose": f"Compiled landed integration obligation for {story_id} (landed)",
+            "scope": scope,
+            "stage": "landed",
+            "subject_rule": f"Exact landed artifact subject for {story_id}",
+            "check_ids": sorted(landed_check_ids),
+            "required_check_ids": sorted(landed_check_ids),
+            "expected_verdict": expected_verdict,
+            "expected_witness": None,
+            "target_values": {
+                chk["check_id"]: chk["expected"] for chk in checks if chk["check_id"] in landed_check_ids
+            },
+        })
 
     inventory = {
         "schema": INVENTORY_SCHEMA,
@@ -291,6 +658,8 @@ def compile_plans_to_native(
         "verification_artifact_digest": ver["artifact_digest"],
         "integration_artifact_digest": integ["artifact_digest"] if integ is not None else None,
         "integration_status": integ["status"] if integ is not None else "not_provided",
+        "compiled_integration_check_ids": sorted(compiled_integration_check_ids),
+        "compiled_integration_scenarios": compiled_integration_scenarios,
         "inventory_sha256": normalized_sha(inventory),
         "draft_sha256": normalized_sha(draft),
         "design_sha256": computed_design_sha,
