@@ -39,3 +39,4 @@ include tests/test_failure_analyst.py
 include fixtures/delivery-integrity/title_service.py
 include tests/test_delivery_integrity.py
 include tests/eval_hypothesis_stateful.py
+include tests/test_local_privacy.py

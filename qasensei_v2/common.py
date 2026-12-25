@@ -9,6 +9,8 @@ import stat
 import sys
 import tempfile
 
+from .local_sanitizer import active_sanitizer
+
 CAP = 1048576  # 1 MiB
 PLAN_CAP = 262144  # 256 KiB
 OBS_CAP = 16384  # 16 KiB
@@ -262,7 +264,11 @@ def sanitize_bytes(data):
         data,
     )
     data = re.sub(rb"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", rb"\1[REDACTED]", data)
-    return data
+    try:
+        text = data.decode("utf-8")
+    except UnicodeError:
+        return b"[SENSEI_FIELD_REMOVED]" + b"\n" * data.count(b"\n")
+    return active_sanitizer().text(text).text.encode("utf-8")
 
 
 def valid_loopback_origin(origin):
