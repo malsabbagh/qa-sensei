@@ -139,9 +139,13 @@ class LocalSanitizationTests(unittest.TestCase):
 
             # Verify consistent task-scoped placeholders across repeated email occurrences
             first_req_body = _CapturingHandler.captured[0]["body"]
+            second_req_body = _CapturingHandler.captured[1]["body"]
             self.assertIn("[EMAIL_1]", first_req_body)
             self.assertNotIn("[EMAIL_2]", first_req_body)
             self.assertIn("[REDACTED_FIELD:CREDENTIALS_1]", first_req_body)
+            # Repair diagnostic is present and sanitized on retry attempt
+            self.assertIn("repair_diagnostic", second_req_body)
+            self.assertNotIn(secrets["api_key"], second_req_body)
         finally:
             server.shutdown()
             server.server_close()

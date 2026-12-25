@@ -139,6 +139,11 @@ class LocalPseudonymVault:
         """Return only the count of distinct pseudonymized entries."""
         return len(self._map)
 
+    def clear(self) -> None:
+        """Drop all retained in-memory mappings at end of task."""
+        self._map.clear()
+        self._counters.clear()
+
     def __repr__(self) -> str:
         return f"<LocalPseudonymVault task={self._task_id!r} entries={len(self._map)}>"
 
@@ -164,9 +169,11 @@ class BuiltinLocalSanitizer:
         *,
         policy_id: str = SANITIZER_POLICY_ID,
         vault: LocalPseudonymVault | None = None,
+        compose_external_local: bool = False,
     ) -> None:
         self.policy_id = policy_id
         self._default_vault = vault
+        self.compose_external_local = bool(compose_external_local)
 
     def _sanitize_text(
         self,
@@ -207,7 +214,7 @@ class BuiltinLocalSanitizer:
     ) -> Any:
         if isinstance(value, str):
             return self._sanitize_text(value, vault, counts)
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return [self._sanitize_value(item, vault, counts) for item in value]
         if isinstance(value, dict):
             result: dict[str, Any] = {}
@@ -223,7 +230,11 @@ class BuiltinLocalSanitizer:
                     continue
                 result[key] = self._sanitize_value(val, vault, counts)
             return result
-        return deepcopy(value)
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, (bytes, bytearray)):
+            return vault.field_placeholder("BINARY")
+        return str(value)
 
     def sanitize_packet(
         self,
@@ -237,17 +248,16 @@ class BuiltinLocalSanitizer:
         counts = {"replacements": 0, "fields_replaced": 0}
         sanitized = self._sanitize_value(packet, active_vault, counts)
         categories = list(SANITIZATION_CATEGORIES)
-        # Optional composition with cross-repo sensei-local-sanitizer/1 (PR #66)
-        # when installed alongside this module; never bypasses restrictions.
-        if importlib.util.find_spec("qasensei_v2.local_sanitizer") is not None:
+        # Explicit opt-in composition with cross-repo sensei-local-sanitizer/1 (PR #66);
+        # never alters default behavior based on ambient installation state.
+        if self.compose_external_local and importlib.util.find_spec("qasensei_v2.local_sanitizer") is not None:
             try:
                 ext_mod = importlib.import_module("qasensei_v2.local_sanitizer")
                 ext_sanitizer = ext_mod.active_sanitizer()
                 sanitized, ext_rep, ext_rem = ext_sanitizer.project(sanitized)
                 counts["replacements"] += int(ext_rep)
                 counts["fields_replaced"] += int(ext_rem)
-                ext_ver = getattr(ext_mod, "VERSION", "sensei-local-sanitizer/1")
-                categories.append(str(ext_ver))
+                categories.append("external_local_sanitizer")
             except Exception as exc:
                 raise QAError(
                     f"composed qasensei_v2.local_sanitizer failed: {exc}",
