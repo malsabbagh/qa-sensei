@@ -1015,6 +1015,29 @@ DEFS_V2 = {
         boundary_obligations=_array(TEXT),
         risk_selection=NULLABLE_OBJECT,
     ),
+    # Risk-based optional selection (#60):
+    "risk-deprioritized": _record(
+        check_id=TEXT,
+        risk_score=UINT,
+        estimated_cost_seconds=UINT,
+        reason=TEXT,
+    ),
+    "risk-selection": _record(
+        schema=_fixed("sensei.qa.risk-selection/1.0"),
+        story_id=TEXT,
+        status=_choice("selected", "hold"),
+        hold_reasons=_array(TEXT),
+        tie_break_rule=TEXT,
+        budget_seconds={"type": ["integer", "null"], "minimum": 0},
+        estimated_mandatory_cost_seconds=UINT,
+        estimated_optional_cost_seconds=UINT,
+        selected_mandatory_check_ids=_array(TEXT),
+        selected_optional_check_ids=_array(TEXT),
+        deprioritized_optional=_array(_ref("risk-deprioritized")),
+        ignored_mandatory_waive_attempts=_array(TEXT),
+        unknowns=_array(TEXT),
+        selection_digest=SHA,
+    ),
 }
 
 PUBLIC_V2 = (
@@ -1047,6 +1070,7 @@ PUBLIC_V2 = (
     "stage-output",
     "acceptance-plan",
     "verification-plan",
+    "risk-selection",
 )
 
 

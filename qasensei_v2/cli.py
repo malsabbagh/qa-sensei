@@ -69,6 +69,7 @@ def is_v2_invocation(argv):
         "planner-replay",
         "plan-acceptance",
         "plan-verification",
+        "plan-prioritize",
     ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
@@ -619,6 +620,34 @@ def _cmd_plan_verification(rest):
     return 0 if result["status"] == "completed" else 2
 
 
+def _cmd_plan_prioritize(rest):
+    parser = _V2Parser(prog="qa-sensei plan-prioritize")
+    parser.add_argument("--verification", required=True)
+    parser.add_argument("--budget-seconds", type=int, default=None)
+    parser.add_argument("--profiles", default=None)
+    parser.add_argument("--risk-signals", default=None)
+    args = parser.parse_args(rest)
+
+    from .planner.risk_selection import prioritize_verification_checks
+
+    ver_doc = loads_strict(read_regular(args.verification, limit=CAP))
+    ver_plan = ver_doc.get("payload") if ver_doc.get("schema") == "sensei.qa.stage-output/1.0" else ver_doc
+    profiles = (
+        {p.strip() for p in args.profiles.split(",") if p.strip()}
+        if args.profiles is not None
+        else None
+    )
+    signals = loads_strict(read_regular(args.risk_signals, limit=CAP)) if args.risk_signals else None
+    result = prioritize_verification_checks(
+        ver_plan,
+        budget_seconds=args.budget_seconds,
+        available_profiles=profiles,
+        risk_signals=signals,
+    )
+    emit(result)
+    return 0 if result["status"] == "selected" else 2
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -640,6 +669,8 @@ def dispatch_v2(argv):
             return _cmd_plan_acceptance(rest)
         if cmd == "plan-verification":
             return _cmd_plan_verification(rest)
+        if cmd == "plan-prioritize":
+            return _cmd_plan_prioritize(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":
