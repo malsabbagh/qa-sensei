@@ -1089,6 +1089,51 @@ DEFS_V2 = {
         operator_approval_required=BOOL,
         auto_approved=BOOL,
     ),
+    # Formal verification lane (#59):
+    "formal-plan": _record(
+        schema=_fixed("sensei.qa.formal-plan/1.0"),
+        plan_id=TEXT,
+        criterion_id=TEXT,
+        requested=BOOL,
+        required=BOOL,
+        representation=_choice("abstract_model", "implementation"),
+        correspondence_verified=BOOL,
+        variables=OBJECT,
+        assumptions=_array(TEXT),
+        transition=OBJECT,
+        claim=TEXT,
+        independent_review=_record(
+            reviewed=BOOL,
+            translation_checked=BOOL,
+            non_vacuity_checked=BOOL,
+            reviewer=TEXT,
+        ),
+    ),
+    "formal-result": _record(
+        schema=_fixed("sensei.qa.formal-result/1.0"),
+        plan_id=TEXT,
+        criterion_id=TEXT,
+        plan_digest=SHA,
+        checker_id=TEXT,
+        checker_version=TEXT,
+        status=_choice(
+            "proved_under_assumptions",
+            "no_counterexample_within_bounds",
+            "counterexample",
+            "unknown_timeout",
+            "unsupported",
+            "not_requested",
+        ),
+        required=BOOL,
+        gate_hold=BOOL,
+        representation=_choice("abstract_model", "implementation"),
+        correspondence_verified=BOOL,
+        implementation_proof_claimed=BOOL,
+        states_checked=UINT,
+        counterexample=NULLABLE_OBJECT,
+        reason=NULLABLE_TEXT,
+        replaces_behavioral_qa=BOOL,
+    ),
 }
 
 PUBLIC_V2 = (
@@ -1124,6 +1169,8 @@ PUBLIC_V2 = (
     "risk-selection",
     "integration-plan",
     "compile-manifest",
+    "formal-plan",
+    "formal-result",
 )
 
 
