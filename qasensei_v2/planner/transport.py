@@ -306,7 +306,7 @@ def call_stage_model(
     }
     san_acc: dict | None = None
     last_error: str | None = None
-    first_input_digest: str | None = None
+    last_input_digest: str | None = None
     skill_list = list(qualified_skill_texts or [])
 
     for attempt in range(max_repairs + 1):
@@ -330,8 +330,7 @@ def call_stage_model(
         )
         san_acc = _merge_sanitization(san_acc, san_summary)
         packet_digest = normalized_sha(sanitized_packet)
-        if first_input_digest is None:
-            first_input_digest = packet_digest
+        last_input_digest = packet_digest
 
         user_obj: dict[str, Any] = {
             "payload_schema": payload_schema,
@@ -366,7 +365,7 @@ def call_stage_model(
                 attempt_id=attempt_id,
                 subject=subject,
                 projected_input=projected_input,
-                sanitized_input_digest=first_input_digest,
+                sanitized_input_digest=last_input_digest,
                 prompt_version=prompt_version,
                 route={
                     "provider": route["provider"],
@@ -403,7 +402,7 @@ def call_stage_model(
         attempt_id=attempt_id,
         subject=subject,
         projected_input=projected_input,
-        sanitized_input_digest=first_input_digest or normalized_sha(projected_input),
+        sanitized_input_digest=last_input_digest or normalized_sha(projected_input),
         prompt_version=prompt_version,
         route={
             "provider": route["provider"],
@@ -451,6 +450,7 @@ def replay_stage_artifact(path: str, *, expected_stage: str | None = None) -> di
         "stage": verified["stage"],
         "status": verified["status"],
         "hold_reasons": verified["hold_reasons"],
-        "route": replayed_route,
+        "route": verified["route"],
+        "replay_route": replayed_route,
         "artifact": verified,
     }

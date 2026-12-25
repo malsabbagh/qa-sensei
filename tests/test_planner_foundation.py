@@ -296,6 +296,26 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
             verify_stage_output(tampered)
         self.assertEqual(ctx.exception.code, "invalid_envelope")
 
+        # Tampered stage-input with extra non-allowlisted field + recomputed digest rejected (RS-68B146)
+        tampered_inp = copy.deepcopy(inp)
+        tampered_inp["payload"]["smuggled"] = "SENTINEL"
+        tampered_inp["request_digest"] = normalized_sha(
+            {k: v for k, v in tampered_inp.items() if k != "request_digest"}
+        )
+        with self.assertRaises(QAError) as ctx:
+            verify_stage_input(tampered_inp)
+        self.assertEqual(ctx.exception.code, "invalid_projection")
+
+        # Non-string base_url_host rejected in route receipt (RS-6ACC88)
+        bad_host_out = copy.deepcopy(parent)
+        bad_host_out["route"]["base_url_host"] = 12345
+        bad_host_out["artifact_digest"] = normalized_sha(
+            {k: v for k, v in bad_host_out.items() if k != "artifact_digest"}
+        )
+        with self.assertRaises(QAError) as ctx:
+            verify_stage_output(bad_host_out)
+        self.assertEqual(ctx.exception.code, "invalid_envelope")
+
     def test_bounded_repair_exhaustion_holds(self):
         calls = 0
 
@@ -348,12 +368,13 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
             cfg_path.write_bytes(canon(_route_cfg()))
             art_path.write_bytes(canon(out))
 
-            # Replay helper
+            # Replay helper preserves original route and exposes replay_route separately
             replayed = replay_stage_artifact(str(art_path), expected_stage="acceptance")
             self.assertTrue(replayed["replayed"])
             self.assertEqual(replayed["model_calls_dispatched"], 0)
-            self.assertEqual(replayed["route"]["mode"], "replay")
-            self.assertEqual(replayed["route"]["calls"], 0)
+            self.assertEqual(replayed["route"]["calls"], out["route"]["calls"])
+            self.assertEqual(replayed["replay_route"]["mode"], "replay")
+            self.assertEqual(replayed["replay_route"]["calls"], 0)
 
             # CLI validation and replay with scrubbed env (no credentials)
             clean_env = {"PATH": os.environ.get("PATH", "")}

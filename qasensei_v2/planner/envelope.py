@@ -261,11 +261,13 @@ def _validate_route_receipt(route: object) -> dict:
     cost = usage["cost_usd"]
     if cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0):
         raise QAError("route.usage.cost_usd must be a nonnegative number or null", code="invalid_envelope")
+    if not isinstance(obj["base_url_host"], str):
+        raise QAError("route.base_url_host must be a string", code="invalid_envelope")
     return {
         "provider": _validate_nonempty_str(obj["provider"], "route.provider"),
         "requested_model": _validate_nonempty_str(obj["requested_model"], "route.requested_model"),
         "observed_model": _validate_nonempty_str(obj["observed_model"], "route.observed_model"),
-        "base_url_host": obj["base_url_host"] if isinstance(obj["base_url_host"], str) else "",
+        "base_url_host": obj["base_url_host"],
         "calls": obj["calls"],
         "repair_attempts": obj["repair_attempts"],
         "usage": dict(usage),
@@ -323,16 +325,33 @@ def project_fields(source_obj: dict, allowlist: Iterable[str]) -> dict:
             star_idx = parts.index("*")
             if star_idx == 0 or star_idx != len(parts) - 2:
                 raise QAError(f"unsupported wildcard projection path: {field}", code="invalid_projection")
-            list_key = ".".join(parts[:star_idx])
             item_key = parts[-1]
             raw_list = _project_nested(source_obj, parts[:star_idx])
             if isinstance(raw_list, list):
                 existing = _project_nested(projected, parts[:star_idx])
-                if not isinstance(existing, list):
+                if existing is _MISSING:
                     existing = [{} for _ in raw_list]
                     _assign_nested(projected, parts[:star_idx], existing)
+                elif not isinstance(existing, list):
+                    raise QAError(
+                        f"conflicting projection path for wildcard list: {field}",
+                        code="invalid_projection",
+                    )
+                else:
+                    if len(existing) < len(raw_list):
+                        existing.extend({} for _ in range(len(raw_list) - len(existing)))
+                    elif len(existing) > len(raw_list):
+                        raise QAError(
+                            f"incompatible list length during wildcard projection: {field}",
+                            code="invalid_projection",
+                        )
                 for idx, item in enumerate(raw_list):
                     if isinstance(item, dict) and item_key in item:
+                        if not isinstance(existing[idx], dict):
+                            raise QAError(
+                                f"wildcard projection item at {field}[{idx}] conflicts with non-object",
+                                code="invalid_projection",
+                            )
                         existing[idx][item_key] = deepcopy(item[item_key])
             continue
         val = _project_nested(source_obj, parts)
@@ -468,6 +487,17 @@ def verify_stage_input(envelope: object) -> dict:
         raise QAError(f"invalid stage-input status: {obj['status']!r}", code="invalid_envelope")
     if not isinstance(obj["payload"], dict):
         raise QAError("stage-input.payload must be an object", code="invalid_envelope")
+    allowlist = obj["projection_spec"].get("allowlist")
+    if not isinstance(allowlist, list) or not allowlist or not all(
+        isinstance(k, str) and k for k in allowlist
+    ):
+        raise QAError("projection_spec.allowlist must be a nonempty list of strings", code="invalid_projection")
+    reprojected = project_fields(obj["payload"], allowlist)
+    if reprojected != obj["payload"]:
+        raise QAError(
+            "stage-input payload contains non-allowlisted fields",
+            code="invalid_projection",
+        )
     expected = normalized_sha({k: v for k, v in obj.items() if k != "request_digest"})
     if obj["request_digest"] != expected:
         raise QAError(
