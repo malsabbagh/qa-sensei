@@ -1,0 +1,66 @@
+"""Opt-in standalone QA-Sensei model-assisted planning layer (Epic #53).
+
+All modules in this package are pure Python stdlib and remain strictly optional:
+existing v1 and v2 offline commands work without credentials, network access,
+or any peer Sensei package.
+"""
+
+from .envelope import (
+    STAGE_INPUT_SCHEMAS,
+    STAGE_OUTPUT_SCHEMA,
+    STAGE_STATUSES,
+    build_stage_input,
+    build_stage_output,
+    project_fields,
+    verify_stage_output,
+    verify_upstream_chain,
+)
+from .routing import (
+    PLANNER_CONFIG_SCHEMA,
+    PLANNER_STAGES,
+    SUPPORTED_PROVIDERS,
+    load_planner_config,
+    resolve_stage_route,
+    validate_planner_config,
+)
+from .sanitizer import (
+    BUILTIN_SANITIZER_ID,
+    BUILTIN_SANITIZER_VERSION,
+    SANITIZATION_CATEGORIES,
+    SANITIZER_POLICY_ID,
+    BuiltinLocalSanitizer,
+    LocalPseudonymVault,
+    register_sanitizer_backend,
+    resolve_sanitizer,
+)
+from .transport import (
+    call_stage_model,
+    replay_stage_artifact,
+)
+
+__all__ = [
+    "BUILTIN_SANITIZER_ID",
+    "BUILTIN_SANITIZER_VERSION",
+    "PLANNER_CONFIG_SCHEMA",
+    "PLANNER_STAGES",
+    "SANITIZATION_CATEGORIES",
+    "SANITIZER_POLICY_ID",
+    "STAGE_INPUT_SCHEMAS",
+    "STAGE_OUTPUT_SCHEMA",
+    "STAGE_STATUSES",
+    "SUPPORTED_PROVIDERS",
+    "BuiltinLocalSanitizer",
+    "LocalPseudonymVault",
+    "build_stage_input",
+    "build_stage_output",
+    "call_stage_model",
+    "load_planner_config",
+    "project_fields",
+    "register_sanitizer_backend",
+    "replay_stage_artifact",
+    "resolve_sanitizer",
+    "resolve_stage_route",
+    "validate_planner_config",
+    "verify_stage_output",
+    "verify_upstream_chain",
+]

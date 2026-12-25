@@ -1,0 +1,286 @@
+"""Deterministic end-to-end tests for compiling stage plans to native QA oracle (#58)."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from jsonschema import Draft202012Validator
+
+from qasensei_v2.common import QAError, canon, sha256_bytes
+from qasensei_v2.contracts import standalone_v2, validate_v2
+from qasensei_v2 import evidence
+from qasensei_v2.oracle import bind_plan, oracle_freeze, oracle_preview
+from qasensei_v2.planner import replay_stage_artifact, resolve_stage_route
+from qasensei_v2.planner.acceptance import ACCEPTANCE_PLAN_SCHEMA, run_acceptance_stage
+from qasensei_v2.planner.compiler import compile_plans_to_native
+from qasensei_v2.planner.integration import run_integration_stage
+from qasensei_v2.planner.routing import PLANNER_CONFIG_SCHEMA
+from qasensei_v2.planner.verification import VERIFICATION_PLAN_SCHEMA, run_verification_stage
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NOTES_V2 = REPO_ROOT / "fixtures" / "notes-v2"
+LEDGER_V2 = REPO_ROOT / "fixtures" / "ledger-v2"
+
+
+def _load(p):
+    return json.loads(Path(p).read_bytes())
+
+
+def _subject(story_id="expense-ledger-v2"):
+    return {
+        "repo": "malsabbagh/ledger",
+        "base": "1" * 40,
+        "head": None,
+        "source_id": story_id,
+        "content_sha256": sha256_bytes((LEDGER_V2 / "requirement.json").read_bytes()),
+    }
+
+
+def _route(stage):
+    return resolve_stage_route(
+        {
+            "schema": PLANNER_CONFIG_SCHEMA,
+            "default_route": {"provider": "local-ollama", "model": "gemma4:latest", "max_repair_attempts": 0},
+        },
+        stage,
+        env={},
+    )
+
+
+def _build_stage_chain(*, rev=1, total_expected=875, prior_acc=None):
+    story = _load(LEDGER_V2 / "requirement.json")
+    subj = _subject(story["story_id"])
+    acc_plan = {
+        "schema": ACCEPTANCE_PLAN_SCHEMA,
+        "story_id": story["story_id"],
+        "revision": rev,
+        "prior_revision_digest": prior_acc["artifact_digest"] if prior_acc else None,
+        "ambiguity_status": "clear",
+        "independence_statement": {"isolated_from_candidate": True, "limitations": []},
+        "criteria": [
+            {
+                "criterion_id": "C-ledger-total",
+                "requirement_ids": ["R-ledger-total"],
+                "origin": "owner_requirement",
+                "mandatory": True,
+                "summary": "Compute integer total_cents as sum(unit_cents * quantity).",
+                "pass_condition": f"total_cents equals {total_expected}.",
+                "fail_condition": f"total_cents differs from {total_expected}.",
+                "waivable": False,
+            },
+            {
+                "criterion_id": "C-ledger-persist",
+                "requirement_ids": ["R-ledger-persist"],
+                "origin": "owner_requirement",
+                "mandatory": True,
+                "summary": "Append ledger record without mutating prior entries.",
+                "pass_condition": "preserved_previous_entries is true.",
+                "fail_condition": "prior entries modified or missing.",
+                "waivable": False,
+            },
+            {
+                "criterion_id": "C-ledger-reject-neg",
+                "requirement_ids": ["R-ledger-reject-neg"],
+                "origin": "owner_requirement",
+                "mandatory": True,
+                "summary": "Reject negative expense items without mutating ledger.",
+                "pass_condition": "negative_rejected is true and ledger_unchanged_on_negative is true.",
+                "fail_condition": "negative entry accepted or appended.",
+                "waivable": False,
+            },
+        ],
+        "scope_exclusions": ["Multi-currency excluded."],
+        "unresolved_questions": [],
+    }
+    acc = run_acceptance_stage(
+        request_id=f"req-a-{rev}", operation_id="op-1", attempt_id=f"att-a-{rev}",
+        subject=subj, story_input=story, route=_route("acceptance"),
+        prior_acceptance_output=prior_acc,
+        transport_fn=lambda r, m: (json.dumps(acc_plan), "gemma4:latest", {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20, "cost_usd": None, "known": True}),
+        mode="mock",
+    )
+    ver_plan = {
+        "schema": VERIFICATION_PLAN_SCHEMA,
+        "story_id": story["story_id"],
+        "acceptance_revision": rev,
+        "parent_artifact_digest": acc["artifact_digest"],
+        "checks": [
+            {
+                "check_id": "CHK-ledger-behavioral",
+                "criterion_ids": ["C-ledger-total", "C-ledger-persist", "C-ledger-reject-neg"],
+                "level": "component",
+                "profile": "fixture-double/1",
+                "proof_tier": "required",
+                "fixture_ref": "fixtures/ledger-v2/requirement.json",
+                "independent_observable": "stdout total_cents, append-only ledger, negative rejection",
+                "expected_observable": {
+                    "printed_total_cents": total_expected,
+                    "stored_total_cents": total_expected,
+                    "preserved_previous_entries": True,
+                    "negative_rejected": True,
+                    "ledger_unchanged_on_negative": True,
+                },
+                "negative_control": {
+                    "description": "Faulty baseline exits 0 with wrong total and accepts negative entry",
+                    "discriminating_observable": {"printed_total_cents": 375, "negative_rejected": False},
+                },
+                "evidence_type": "cli_json_stdout",
+                "inconclusive_disposition": "incomplete_fail_closed",
+                "clarification_owner": "qa-lead",
+            }
+        ],
+        "boundary_obligations": [],
+        "risk_selection": None,
+    }
+    ver = run_verification_stage(
+        request_id=f"req-v-{rev}", operation_id="op-1", attempt_id=f"att-v-{rev}",
+        subject=subj, acceptance_output=acc,
+        qualified_profiles=["fixture-double/1", "python-json-check/1"],
+        route=_route("verification"),
+        transport_fn=lambda r, m: (json.dumps(ver_plan), "qwen2.5-coder:14b", {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20, "cost_usd": None, "known": True}),
+        mode="mock",
+    )
+    integ = run_integration_stage(
+        request_id=f"req-i-{rev}", operation_id="op-1", attempt_id=f"att-i-{rev}",
+        subject=subj, verification_output=ver,
+        interface_contracts=None, qualified_environments=[],
+        route=_route("integration"), mode="mock",
+    )
+    return subj, acc, ver, integ
+
+
+class OracleCompilerTests(unittest.TestCase):
+    def test_compile_freeze_bind_run_verify_export_and_revision_invalidation(self):
+        policy = _load(NOTES_V2 / "policy.json")
+        catalog = _load(NOTES_V2 / "catalog.json")
+        subj, acc, ver, integ = _build_stage_chain(rev=1, total_expected=875)
+        self.assertEqual(integ["status"], "not_applicable")
+
+        compiled = compile_plans_to_native(
+            subject=subj,
+            acceptance_output=acc,
+            verification_output=ver,
+            integration_output=integ,
+            catalog=catalog,
+            owner="qa-lead",
+            scope="story",
+            stage="pre_merge",
+        )
+        manifest = compiled["compile_manifest"]
+        validate_v2("compile-manifest", manifest)
+        Draft202012Validator(standalone_v2("compile-manifest")).validate(manifest)
+        self.assertFalse(manifest["auto_approved"])
+        self.assertTrue(manifest["operator_approval_required"])
+
+        preview = oracle_preview(compiled["inventory"], compiled["draft"], policy=policy, catalog=catalog)
+        self.assertTrue(preview["valid_for_freeze"], preview["refusals"])
+        approval = {
+            "schema": "sensei.qa.oracle-approval/1.0",
+            "approval_ref": "APP-ledger-001",
+            "approver": "qa-lead",
+            "decision": "approved",
+            "design_sha256": preview["design_sha256"],
+        }
+        oracle, ack = oracle_freeze(
+            compiled["inventory"], compiled["draft"], approval, policy=policy, catalog=catalog
+        )
+        oracle_sha = ack["oracle_sha256"]
+
+        # Real ledger behavioral probe: faulty exits 0 yet fails expected; fixed passes
+        with tempfile.TemporaryDirectory() as tmp:
+            work_bad = Path(tmp) / "bad"
+            work_bad.mkdir()
+            shutil.copy(LEDGER_V2 / "ledger_faulty.py", work_bad / "ledger.py")
+            shutil.copy(LEDGER_V2 / "check_ledger.py", work_bad / "check_ledger.py")
+            res_bad = subprocess.run([sys.executable, "check_ledger.py"], cwd=work_bad, capture_output=True, text=True, check=True)
+            obs_bad = json.loads(res_bad.stdout)["observed"]
+            self.assertNotEqual(obs_bad["printed_total_cents"], 875)
+            self.assertFalse(obs_bad["negative_rejected"])
+
+            work_good = Path(tmp) / "good"
+            work_good.mkdir()
+            shutil.copy(LEDGER_V2 / "ledger_fixed.py", work_good / "ledger.py")
+            shutil.copy(LEDGER_V2 / "check_ledger.py", work_good / "check_ledger.py")
+            res_good = subprocess.run([sys.executable, "check_ledger.py"], cwd=work_good, capture_output=True, text=True, check=True)
+            obs_good = json.loads(res_good.stdout)["observed"]
+            self.assertEqual(obs_good["printed_total_cents"], 875)
+            self.assertTrue(obs_good["negative_rejected"])
+            self.assertTrue(obs_good["ledger_unchanged_on_negative"])
+
+            # Run native v2 bind -> run -> export -> verify-export -> gate
+            qa_subj = {
+                "kind": "service",
+                "label": "B",
+                "source_qualified": False,
+                "candidate_ref": "cand-ledger-fixed",
+                "operation_id": "op-ledger-1",
+                "artifact": {
+                    "kind": "fixture",
+                    "platform": "any",
+                    "algorithm": "sha256",
+                    "digest_scope": "fixture",
+                    "expected_sha256": "a" * 64,
+                },
+            }
+            oracle_bytes = oracle if isinstance(oracle, (bytes, bytearray)) else canon(oracle)
+            plan_bytes, _plan_obj, plan_sha = bind_plan(
+                oracle_bytes,
+                oracle_sha,
+                "OBL-expense-ledger-v2-pre_merge",
+                "story",
+                "pre_merge",
+                "run-ledger-1",
+                qa_subj,
+                "fixture-double/1",
+                task_id="ledger",
+                suite="ledger-v2",
+            )
+            plan_path = Path(tmp) / "plan.json"
+            plan_path.write_bytes(plan_bytes)
+            bundle_dir = Path(tmp) / "bundle"
+            evidence.run_v2_plan(str(plan_path), plan_sha, str(bundle_dir))
+            export_path = Path(tmp) / "export.json"
+            report_path = Path(tmp) / "report.json"
+            evidence.export_v2(str(bundle_dir), str(export_path), report_out=str(report_path))
+            export_sha = sha256_bytes(export_path.read_bytes())
+
+            # Offline zero-dispatch replay verification
+            raw_exp, _, rep = evidence.verify_export_v2(
+                str(export_path), export_sha, str(bundle_dir), report_path=str(report_path)
+            )
+            self.assertEqual(rep["verdict"], "passed")
+            gate = evidence.gate_v2(json.loads(raw_exp), require_lineage=False, allow_unverified_lineage=True)
+            self.assertEqual(gate["exit_code"], 0, gate)
+
+            # Wrong pinned export SHA refused
+            with self.assertRaises(QAError):
+                evidence.verify_export_v2(str(export_path), "0" * 64, str(bundle_dir))
+
+            # Replay planner stage artifact with 0 model calls
+            acc_path = Path(tmp) / "acc.json"
+            acc_path.write_bytes(canon(acc))
+            replayed = replay_stage_artifact(str(acc_path), expected_stage="acceptance")
+            self.assertEqual(replayed["model_calls_dispatched"], 0)
+
+        # Revised upstream plan produces a NEW design_sha256 -> old approval MUST be refused
+        subj2, acc2, ver2, integ2 = _build_stage_chain(rev=2, total_expected=900, prior_acc=acc)
+        compiled2 = compile_plans_to_native(
+            subject=subj2,
+            acceptance_output=acc2,
+            verification_output=ver2,
+            integration_output=integ2,
+            catalog=catalog,
+        )
+        self.assertNotEqual(
+            compiled["compile_manifest"]["design_sha256"],
+            compiled2["compile_manifest"]["design_sha256"],
+        )
+        with self.assertRaises(QAError):
+            oracle_freeze(compiled2["inventory"], compiled2["draft"], approval, policy=policy, catalog=catalog)
+
+
+if __name__ == "__main__":
+    unittest.main()

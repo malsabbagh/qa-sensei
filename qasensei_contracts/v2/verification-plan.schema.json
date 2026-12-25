@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:verification-plan",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.verification-plan/1.0"
+    },
+    "story_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "acceptance_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "parent_artifact_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/verification-check"
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "boundary_obligations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "risk_selection": {
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "story_id",
+    "acceptance_revision",
+    "parent_artifact_digest",
+    "checks",
+    "boundary_obligations",
+    "risk_selection"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "verification-check": {
+      "type": "object",
+      "properties": {
+        "check_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "criterion_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "level": {
+          "enum": [
+            "unit",
+            "contract",
+            "component",
+            "integration",
+            "end_to_end"
+          ]
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "proof_tier": {
+          "enum": [
+            "required",
+            "optional"
+          ]
+        },
+        "fixture_ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "independent_observable": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expected_observable": {
+          "type": "object"
+        },
+        "negative_control": {
+          "$ref": "#/$defs/verification-negative-control"
+        },
+        "evidence_type": {
+          "enum": [
+            "structured_observation",
+            "persisted_state",
+            "http_response",
+            "browser_assertion",
+            "cli_json_stdout",
+            "capture_artifact"
+          ]
+        },
+        "inconclusive_disposition": {
+          "enum": [
+            "hold",
+            "incomplete_fail_closed"
+          ]
+        },
+        "clarification_owner": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "check_id",
+        "criterion_ids",
+        "level",
+        "profile",
+        "proof_tier",
+        "fixture_ref",
+        "independent_observable",
+        "expected_observable",
+        "negative_control",
+        "evidence_type",
+        "inconclusive_disposition",
+        "clarification_owner"
+      ],
+      "additionalProperties": false
+    },
+    "verification-negative-control": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "discriminating_observable": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "description",
+        "discriminating_observable"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

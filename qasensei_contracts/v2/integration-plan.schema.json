@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:qasensei:schema:2.0:integration-plan",
+  "$comment": "Native JSON uses UTF-8, unique keys, finite numbers, and integer tokens for integer fields. The CLI additionally enforces byte limits, linked records, digests, and execution identity.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "sensei.qa.integration-plan/1.0"
+    },
+    "story_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "applicability": {
+      "enum": [
+        "applicable",
+        "not_applicable"
+      ]
+    },
+    "not_applicable_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "parent_artifact_digest": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stage_scope": {
+      "enum": [
+        "pre_merge",
+        "landed",
+        "both"
+      ]
+    },
+    "components": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "setup_steps": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/integration-scenario"
+      }
+    },
+    "cleanup_steps": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "story_id",
+    "applicability",
+    "not_applicable_reason",
+    "parent_artifact_digest",
+    "stage_scope",
+    "components",
+    "setup_steps",
+    "scenarios",
+    "cleanup_steps"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "integration-scenario": {
+      "type": "object",
+      "properties": {
+        "scenario_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "criterion_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stage": {
+          "enum": [
+            "pre_merge",
+            "landed"
+          ]
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/integration-step"
+          },
+          "minItems": 1
+        },
+        "boundary_assertions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "failure_restart_control": {
+          "$ref": "#/$defs/integration-failure-control"
+        },
+        "preserves_unrelated_data": {
+          "type": "boolean"
+        },
+        "evidence_types": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "scenario_id",
+        "criterion_ids",
+        "profile",
+        "stage",
+        "steps",
+        "boundary_assertions",
+        "failure_restart_control",
+        "preserves_unrelated_data",
+        "evidence_types"
+      ],
+      "additionalProperties": false
+    },
+    "integration-step": {
+      "type": "object",
+      "properties": {
+        "step_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "criterion_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "expected_effect": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "step_id",
+        "action",
+        "target",
+        "criterion_ids",
+        "expected_effect"
+      ],
+      "additionalProperties": false
+    },
+    "integration-failure-control": {
+      "type": "object",
+      "properties": {
+        "control_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fails_when": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "control_type",
+        "description",
+        "fails_when"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

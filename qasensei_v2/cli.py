@@ -62,7 +62,20 @@ def is_v2_invocation(argv):
         return "--profiles" in rest
     if cmd == "schema":
         return "2" in _extract_format_values(rest)
-    if cmd in ("oracle-preview", "oracle-freeze", "bind"):
+    if cmd in (
+        "oracle-preview",
+        "oracle-freeze",
+        "bind",
+        "planner-validate-config",
+        "planner-replay",
+        "plan-acceptance",
+        "plan-verification",
+        "plan-prioritize",
+        "plan-integration",
+        "compile-oracle",
+        "formal-check",
+        "explain-failure",
+    ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
         return _has_format_flag(rest)
@@ -504,6 +517,284 @@ def _cmd_reconcile(rest):
     return 0 if cleanup_status == "clean" else 2
 
 
+def _cmd_planner_validate_config(rest):
+    parser = _V2Parser(prog="qa-sensei planner-validate-config")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--allow-missing-credentials", action="store_true", default=False)
+    args = parser.parse_args(rest)
+
+    from .planner import load_planner_config, resolve_stage_route
+
+    config = load_planner_config(args.config)
+    if args.stage is not None:
+        resolved = resolve_stage_route(
+            config,
+            args.stage,
+            require_credentials=not args.allow_missing_credentials,
+        )
+        emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "resolved_route": resolved})
+    else:
+        emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "config": config})
+    return 0
+
+
+def _cmd_planner_replay(rest):
+    parser = _V2Parser(prog="qa-sensei planner-replay")
+    parser.add_argument("--artifact", required=True)
+    parser.add_argument("--stage", default=None)
+    args = parser.parse_args(rest)
+
+    from .planner import replay_stage_artifact
+
+    emit(replay_stage_artifact(args.artifact, expected_stage=args.stage))
+    return 0
+
+
+def _cmd_plan_acceptance(rest):
+    parser = _V2Parser(prog="qa-sensei plan-acceptance")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--story", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--request-id", default="req-acceptance-1")
+    parser.add_argument("--operation-id", default="op-acceptance-1")
+    parser.add_argument("--attempt-id", default="att-acceptance-1")
+    parser.add_argument("--prior", default=None)
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(rest)
+
+    from .common import canon, write_exclusive
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.acceptance import run_acceptance_stage
+
+    config = load_planner_config(args.config)
+    route = resolve_stage_route(config, "acceptance")
+    story = loads_strict(read_regular(args.story, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    prior = loads_strict(read_regular(args.prior, limit=CAP)) if args.prior else None
+    result = run_acceptance_stage(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        story_input=story,
+        route=route,
+        prior_acceptance_output=prior,
+        mode="live",
+    )
+    if args.out:
+        write_exclusive(args.out, canon(result))
+    emit(result)
+    return 0 if result["status"] == "completed" else 2
+
+
+def _cmd_plan_verification(rest):
+    parser = _V2Parser(prog="qa-sensei plan-verification")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--acceptance", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--profiles", required=True, help="Comma-separated qualified profile IDs")
+    parser.add_argument("--request-id", default="req-verification-1")
+    parser.add_argument("--operation-id", default="op-verification-1")
+    parser.add_argument("--attempt-id", default="att-verification-1")
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(rest)
+
+    from .common import canon, write_exclusive
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.verification import run_verification_stage
+
+    config = load_planner_config(args.config)
+    route = resolve_stage_route(config, "verification")
+    acceptance_out = loads_strict(read_regular(args.acceptance, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
+    result = run_verification_stage(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        acceptance_output=acceptance_out,
+        qualified_profiles=profiles,
+        route=route,
+        mode="live",
+    )
+    if args.out:
+        write_exclusive(args.out, canon(result))
+    emit(result)
+    return 0 if result["status"] == "completed" else 2
+
+
+def _cmd_plan_prioritize(rest):
+    parser = _V2Parser(prog="qa-sensei plan-prioritize")
+    parser.add_argument("--verification", required=True)
+    parser.add_argument("--budget-seconds", type=int, default=None)
+    parser.add_argument("--profiles", default=None)
+    parser.add_argument("--risk-signals", default=None)
+    args = parser.parse_args(rest)
+
+    from .planner.risk_selection import prioritize_verification_checks
+
+    ver_doc = loads_strict(read_regular(args.verification, limit=CAP))
+    ver_plan = ver_doc.get("payload") if ver_doc.get("schema") == "sensei.qa.stage-output/1.0" else ver_doc
+    profiles = (
+        {p.strip() for p in args.profiles.split(",") if p.strip()}
+        if args.profiles is not None
+        else None
+    )
+    signals = loads_strict(read_regular(args.risk_signals, limit=CAP)) if args.risk_signals else None
+    result = prioritize_verification_checks(
+        ver_plan,
+        budget_seconds=args.budget_seconds,
+        available_profiles=profiles,
+        risk_signals=signals,
+    )
+    emit(result)
+    return 0 if result["status"] == "selected" else 2
+
+
+def _cmd_plan_integration(rest):
+    parser = _V2Parser(prog="qa-sensei plan-integration")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--verification", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--contracts", default=None)
+    parser.add_argument("--environments", default="", help="Comma-separated qualified environment/profile IDs")
+    parser.add_argument("--request-id", default="req-integration-1")
+    parser.add_argument("--operation-id", default="op-integration-1")
+    parser.add_argument("--attempt-id", default="att-integration-1")
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(rest)
+
+    from .common import canon, write_exclusive
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.integration import run_integration_stage
+
+    ver_out = loads_strict(read_regular(args.verification, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    contracts = loads_strict(read_regular(args.contracts, limit=CAP)) if args.contracts else None
+    envs = [e.strip() for e in args.environments.split(",") if e.strip()]
+    config = load_planner_config(args.config)
+    obligations = (ver_out.get("payload") or {}).get("boundary_obligations") or []
+    route = resolve_stage_route(config, "integration", require_credentials=bool(obligations))
+    result = run_integration_stage(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        verification_output=ver_out,
+        interface_contracts=contracts,
+        qualified_environments=envs,
+        route=route,
+        mode="live",
+    )
+    if args.out:
+        write_exclusive(args.out, canon(result))
+    emit(result)
+    return 0 if result["status"] in ("completed", "not_applicable") else 2
+
+
+def _cmd_compile_oracle(rest):
+    parser = _V2Parser(prog="qa-sensei compile-oracle")
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--acceptance", required=True)
+    parser.add_argument("--verification", required=True)
+    parser.add_argument("--integration", default=None)
+    parser.add_argument("--catalog", required=True)
+    parser.add_argument("--owner", default="qa-lead")
+    parser.add_argument("--scope", default="story")
+    parser.add_argument("--stage", default="pre_merge")
+    parser.add_argument("--out-dir", required=True)
+    args = parser.parse_args(rest)
+
+    from pathlib import Path
+    from .common import canon, ensure_dir_0700, write_exclusive
+    from .planner.compiler import compile_plans_to_native
+
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    acc = loads_strict(read_regular(args.acceptance, limit=CAP))
+    ver = loads_strict(read_regular(args.verification, limit=CAP))
+    integ = loads_strict(read_regular(args.integration, limit=CAP)) if args.integration else None
+    catalog = loads_strict(read_regular(args.catalog, limit=CAP))
+    compiled = compile_plans_to_native(
+        subject=subject,
+        acceptance_output=acc,
+        verification_output=ver,
+        integration_output=integ,
+        catalog=catalog,
+        owner=args.owner,
+        scope=args.scope,
+        stage=args.stage,
+    )
+    ensure_dir_0700(args.out_dir)
+    out = Path(args.out_dir)
+    artifacts = [
+        (out / "inventory.json", canon(compiled["inventory"])),
+        (out / "draft.json", canon(compiled["draft"])),
+        (out / "compile-manifest.json", canon(compiled["compile_manifest"])),
+    ]
+    written: list[Path] = []
+    try:
+        for target, payload in artifacts:
+            write_exclusive(str(target), payload)
+            written.append(target)
+    except Exception:
+        for target in written:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        raise
+    emit(compiled["compile_manifest"])
+    return 0
+
+
+def _cmd_formal_check(rest):
+    parser = _V2Parser(prog="qa-sensei formal-check")
+    parser.add_argument("--plan", required=True)
+    parser.add_argument("--max-states", type=int, default=10000)
+    parser.add_argument("--timeout-seconds", type=float, default=5.0)
+    args = parser.parse_args(rest)
+
+    from .planner.formal import verify_formal_plan
+
+    plan = loads_strict(read_regular(args.plan, limit=CAP))
+    res = verify_formal_plan(plan, max_states=args.max_states, timeout_seconds=args.timeout_seconds)
+    emit(res)
+    return 2 if res["gate_hold"] else 0
+
+
+def _cmd_explain_failure(rest):
+    parser = _V2Parser(prog="qa-sensei explain-failure")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--export", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--request-id", default="req-failure-1")
+    parser.add_argument("--operation-id", default="op-failure-1")
+    parser.add_argument("--attempt-id", default="att-failure-1")
+    args = parser.parse_args(rest)
+
+    from .planner import BuiltinLocalSanitizer, load_planner_config, resolve_stage_route
+    from .planner.failure_analyst import run_failure_analyst
+
+    config = load_planner_config(args.config)
+    route = resolve_stage_route(config, "failure-analysis")
+    export_obj = loads_strict(read_regular(args.export, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    result = run_failure_analyst(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        export_obj=export_obj,
+        route=route,
+        sanitizer=BuiltinLocalSanitizer().sanitize,
+        mode="live",
+    )
+    emit(result)
+    return 0
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     with privacy_task():
@@ -522,6 +813,24 @@ def _dispatch_v2(argv):
             return _cmd_schema(rest)
         if cmd in ("oracle-preview", "oracle-freeze", "bind"):
             return _cmd_oracle(cmd, rest)
+        if cmd == "planner-validate-config":
+            return _cmd_planner_validate_config(rest)
+        if cmd == "planner-replay":
+            return _cmd_planner_replay(rest)
+        if cmd == "plan-acceptance":
+            return _cmd_plan_acceptance(rest)
+        if cmd == "plan-verification":
+            return _cmd_plan_verification(rest)
+        if cmd == "plan-prioritize":
+            return _cmd_plan_prioritize(rest)
+        if cmd == "plan-integration":
+            return _cmd_plan_integration(rest)
+        if cmd == "compile-oracle":
+            return _cmd_compile_oracle(rest)
+        if cmd == "formal-check":
+            return _cmd_formal_check(rest)
+        if cmd == "explain-failure":
+            return _cmd_explain_failure(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":

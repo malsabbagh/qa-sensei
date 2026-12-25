@@ -25,3 +25,17 @@ include fixtures/notes-service-v2/app.py fixtures/notes-service-v2/datastore.py 
 include tests/test_container_service.py
 include tests/test_browser_journey.py
 include tests/test_epic18_matrix.py
+include tests/test_planner_foundation.py
+include tests/test_local_sanitization.py
+include tests/test_acceptance_stage.py
+include tests/test_verification_stage.py
+include tests/test_risk_selection.py
+include tests/test_integration_stage.py
+include tests/test_oracle_compiler.py
+include tests/qualify_live_pipeline.py
+include fixtures/ledger-v2/requirement.json fixtures/ledger-v2/*.py
+include tests/test_formal_lane.py
+include tests/test_failure_analyst.py
+include fixtures/delivery-integrity/title_service.py
+include tests/test_delivery_integrity.py
+include tests/eval_hypothesis_stateful.py
