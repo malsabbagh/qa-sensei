@@ -73,6 +73,7 @@ def is_v2_invocation(argv):
         "plan-integration",
         "compile-oracle",
         "formal-check",
+        "explain-failure",
     ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
@@ -762,6 +763,36 @@ def _cmd_formal_check(rest):
     return 2 if res["gate_hold"] else 0
 
 
+def _cmd_explain_failure(rest):
+    parser = _V2Parser(prog="qa-sensei explain-failure")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--export", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--request-id", default="req-failure-1")
+    parser.add_argument("--operation-id", default="op-failure-1")
+    parser.add_argument("--attempt-id", default="att-failure-1")
+    args = parser.parse_args(rest)
+
+    from .planner import load_planner_config, resolve_stage_route
+    from .planner.failure_analyst import run_failure_analyst
+
+    config = load_planner_config(args.config)
+    route = resolve_stage_route(config, "failure-analysis")
+    export_obj = loads_strict(read_regular(args.export, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    result = run_failure_analyst(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        attempt_id=args.attempt_id,
+        subject=subject,
+        export_obj=export_obj,
+        route=route,
+        mode="live",
+    )
+    emit(result)
+    return 0
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -791,6 +822,8 @@ def dispatch_v2(argv):
             return _cmd_compile_oracle(rest)
         if cmd == "formal-check":
             return _cmd_formal_check(rest)
+        if cmd == "explain-failure":
+            return _cmd_explain_failure(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":
