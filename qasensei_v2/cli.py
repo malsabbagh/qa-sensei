@@ -61,7 +61,7 @@ def is_v2_invocation(argv):
         return "--profiles" in rest
     if cmd == "schema":
         return "2" in _extract_format_values(rest)
-    if cmd in ("oracle-preview", "oracle-freeze", "bind"):
+    if cmd in ("oracle-preview", "oracle-freeze", "bind", "planner-validate-config", "planner-replay"):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
         return _has_format_flag(rest)
@@ -503,6 +503,40 @@ def _cmd_reconcile(rest):
     return 0 if cleanup_status == "clean" else 2
 
 
+def _cmd_planner_validate_config(rest):
+    parser = _V2Parser(prog="qa-sensei planner-validate-config")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--stage", default=None)
+    parser.add_argument("--allow-missing-credentials", action="store_true", default=False)
+    args = parser.parse_args(rest)
+
+    from .planner import load_planner_config, resolve_stage_route
+
+    config = load_planner_config(args.config)
+    if args.stage is not None:
+        resolved = resolve_stage_route(
+            config,
+            args.stage,
+            require_credentials=not args.allow_missing_credentials,
+        )
+        emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "resolved_route": resolved})
+    else:
+        emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "config": config})
+    return 0
+
+
+def _cmd_planner_replay(rest):
+    parser = _V2Parser(prog="qa-sensei planner-replay")
+    parser.add_argument("--artifact", required=True)
+    parser.add_argument("--stage", default=None)
+    args = parser.parse_args(rest)
+
+    from .planner import replay_stage_artifact
+
+    emit(replay_stage_artifact(args.artifact, expected_stage=args.stage))
+    return 0
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     try:
@@ -516,6 +550,10 @@ def dispatch_v2(argv):
             return _cmd_schema(rest)
         if cmd in ("oracle-preview", "oracle-freeze", "bind"):
             return _cmd_oracle(cmd, rest)
+        if cmd == "planner-validate-config":
+            return _cmd_planner_validate_config(rest)
+        if cmd == "planner-replay":
+            return _cmd_planner_replay(rest)
         if cmd == "run":
             return _cmd_run(rest)
         if cmd == "report":
