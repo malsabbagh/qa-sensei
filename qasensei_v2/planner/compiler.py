@@ -43,22 +43,28 @@ def _sanitize_id(raw: str, prefix: str) -> str:
     return cleaned
 
 
-def _default_actions_for_profile(profile_id: str) -> list[dict]:
+def _default_actions_for_profile(profile_id: str, *, requires_teardown: bool = False) -> list[dict]:
+    allowed = ALLOWLISTED_ACTIONS.get(profile_id, frozenset({"assert_json", "teardown"}))
     if profile_id == "python-json-check/1":
-        return [{"action": "run_python_check"}]
+        actions = [{"action": "run_python_check"}]
+        if requires_teardown and "teardown" in allowed:
+            actions.append({"action": "teardown"})
+        return actions
     if profile_id == "fixture-double/1":
-        return [
+        actions = [
             {"action": "arrange"},
             {"action": "write_note"},
             {"action": "reconnect_read"},
             {"action": "assert_json"},
-            {"action": "teardown"},
         ]
-    allowed = sorted(ALLOWLISTED_ACTIONS.get(profile_id, frozenset({"assert_json", "teardown"})))
-    actions = [{"action": act} for act in allowed if act not in ("assert_json", "teardown")]
+        if "teardown" in allowed:
+            actions.append({"action": "teardown"})
+        return actions
+    ordered = sorted(allowed)
+    actions = [{"action": act} for act in ordered if act not in ("assert_json", "teardown")]
     if "assert_json" in allowed:
         actions.append({"action": "assert_json"})
-    if "teardown" in allowed:
+    if requires_teardown and "teardown" in allowed:
         actions.append({"action": "teardown"})
     return actions or [{"action": "assert_json"}]
 
@@ -189,16 +195,24 @@ def compile_plans_to_native(
         prof_entry = catalog_profiles[prof_id]
         prof_digest = prof_entry["profile_digest"]
         ovr = overrides.get(chk_id, {})
-        actions = deepcopy(ovr.get("actions", _default_actions_for_profile(prof_id)))
+        requires_teardown = bool(prof_entry.get("requires_teardown"))
+        allowed_actions = ALLOWLISTED_ACTIONS.get(prof_id, frozenset({"assert_json", "teardown"}))
+        actions = deepcopy(
+            ovr.get("actions", _default_actions_for_profile(prof_id, requires_teardown=requires_teardown))
+        )
+        has_teardown_action = any(a.get("action") == "teardown" for a in actions)
         setup = deepcopy(ovr.get("setup", {"fixture_ref": chk["fixture_ref"]}))
         fixture_hashes = deepcopy(ovr.get("fixture_hashes", {}))
         expected = deepcopy(ovr.get("expected", chk["expected_observable"]))
         comparator = ovr.get("comparator", "subset_json")
         effects = deepcopy(ovr.get("effects", _default_effects_for_profile(prof_id)))
         timeout_seconds = ovr.get("timeout_seconds", min(30, prof_entry.get("max_timeout_seconds", 60)))
-        teardown = deepcopy(
-            ovr.get("teardown", {"action": "teardown", "required": True} if prof_entry.get("requires_teardown") else {})
+        default_teardown = (
+            {"action": "teardown", "required": True}
+            if requires_teardown and "teardown" in allowed_actions and has_teardown_action
+            else {}
         )
+        teardown = deepcopy(ovr.get("teardown", default_teardown))
         checks.append({
             "check_id": chk_id,
             "profile": prof_id,

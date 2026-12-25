@@ -725,9 +725,23 @@ def _cmd_compile_oracle(rest):
     )
     ensure_dir_0700(args.out_dir)
     out = Path(args.out_dir)
-    write_exclusive(str(out / "inventory.json"), canon(compiled["inventory"]))
-    write_exclusive(str(out / "draft.json"), canon(compiled["draft"]))
-    write_exclusive(str(out / "compile-manifest.json"), canon(compiled["compile_manifest"]))
+    artifacts = [
+        (out / "inventory.json", canon(compiled["inventory"])),
+        (out / "draft.json", canon(compiled["draft"])),
+        (out / "compile-manifest.json", canon(compiled["compile_manifest"])),
+    ]
+    written: list[Path] = []
+    try:
+        for target, payload in artifacts:
+            write_exclusive(str(target), payload)
+            written.append(target)
+    except Exception:
+        for target in written:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        raise
     emit(compiled["compile_manifest"])
     return 0
 
