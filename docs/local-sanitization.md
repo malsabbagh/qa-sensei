@@ -1,0 +1,77 @@
+# Local Per-Call Sanitization and Pseudonymization (#63)
+
+Every model-bound call in `qasensei_v2.planner.transport.call_stage_model()`
+passes through a local/offline sanitization step **before** JSON serialization
+and HTTP transmission. This applies to:
+
+- Initial stage calls (`acceptance`, `verification`, `integration`, `formal`,
+  `failure-analysis`).
+- Every bounded stage-local repair/retry call.
+- All outbound text fields: `system_prompt` (persona/instructions),
+  `qualified_skills`, `projected_input`, `repair_diagnostic`, and any
+  projected evidence excerpts.
+
+Deterministic local QA execution, oracle verification, and `verify-export`
+remain completely independent of model sanitization and require no network or
+external security service.
+
+## Data categories (`builtin-local/1`, v1.0.0)
+
+| Category | Handling |
+| --- | --- |
+| `api_keys_and_tokens` | Pattern match (GitHub tokens, `sk-` keys, AWS `AKIA`, Slack `xox`, Google `AIza`, `Bearer`, JWT) → task-scoped opaque token (`[SECRET_1]`, `[TOKEN_1]`) |
+| `private_keys` | PEM private key block → `[PRIVATE_KEY_1]` |
+| `connection_strings` | DB/broker URLs (`postgres://`, `mysql://`, `mongodb://`, `redis://`, `amqp://`, `mssql://`) → `[CONNECTION_STRING_1]` |
+| `pii_email` | Email address → `[EMAIL_1]` |
+| `pii_phone` | US/North American phone number → `[PHONE_1]` |
+| `pii_ssn_gov_id` | SSN-shaped identifier → `[GOV_ID_1]` |
+| `pii_credit_card` | Luhn-verified 13–19 digit card number → `[CREDIT_CARD_1]` |
+| `sensitive_field_names` | Keys such as `password`, `secret`, `api_key`, `token`, `cookie`, `authorization`, `credentials`, `ssn`, `credit_card` → whole-field replacement `[REDACTED_FIELD:<KEY>_<N>]` |
+
+## Task-scoped consistency and privacy boundary
+
+- `LocalPseudonymVault` keeps the original-to-placeholder mapping solely in
+  local memory for the lifetime of a task. Repeated values receive the exact
+  same opaque token (preserving intra-task relationships).
+- Original values and the reverse map never appear in outbound model packets,
+  `stage-output/1.0` receipts, logs, or diagnostics.
+- Only non-sensitive metadata (`policy_id`, `sanitizer_id`,
+  `sanitizer_version`, `categories_checked`, `replacements_count`,
+  `fields_replaced_count`, `status`) is exported.
+
+## Continue-by-default and fail-closed rules
+
+- Detection of sensitive text does **not** introduce a review hold; QA planning
+  continues with the sanitized remainder by default.
+- If the configured sanitizer backend is unavailable or raises an exception,
+  `call_stage_model()` fails closed with `sanitization_unavailable` or
+  `sanitization_failed` **before** any network I/O. It never falls back to
+  transmitting unsanitized text.
+
+## Daybreak seam, PR #66 composition, and external candidate evaluation
+
+- When the complementary cross-repo `qasensei_v2.local_sanitizer` module
+  (`sensei-local-sanitizer/1`, tracked in draft PR #66 for QA v2 retained text
+  evidence) is installed, `BuiltinLocalSanitizer.sanitize_packet()` composes
+  `active_sanitizer().project()` on top of its own pass and aggregates the
+  counts without bypassing any restriction.
+- `register_sanitizer_backend()` / `resolve_sanitizer()` allow wiring an
+  external local security module (such as Daybreak) without duplicating or
+  bypassing independent security restrictions and without adding mandatory
+  runtime dependencies (`pyproject.toml` stays `dependencies = []`).
+
+External candidates under separate evaluation (not preapproved or bundled):
+Presidio, detect-secrets, and Gitleaks.
+
+## Limitations and false positives
+
+`builtin-local/1` is a deterministic stdlib baseline using regexes, Luhn
+checks, and sensitive field-name matching. It makes **no** claim of perfect
+detection:
+
+- Arbitrary domain-specific secrets, free-form passwords, non-US government IDs,
+  or obfuscated/encoded credentials may not be detected.
+- Benign identifiers matching email/phone/key shapes (or benign fields named
+  `token` or `secret`) can produce false positives.
+- Exclude unnecessary real test data at intake rather than relying solely on
+  pattern sanitization.
