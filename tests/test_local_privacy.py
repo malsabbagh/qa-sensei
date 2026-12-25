@@ -46,6 +46,37 @@ class LocalPrivacyTests(unittest.TestCase):
         self.assertEqual(second.replacements, 0)
         self.assertEqual(second.removed_fields, 0)
 
+    def test_sensitive_field_name_dict_list_and_ambiguous_cooccurrence(self):
+        sanitizer = LocalSanitizer()
+
+        # Sensitive field_name removes the entire field.
+        removed = sanitizer.text("ordinary value", field_name="password")
+        self.assertEqual(removed.text, "[SENSEI_FIELD_REMOVED]")
+        self.assertEqual(removed.removed_fields, 1)
+
+        # Dict/list projection preserves shape and non-text scalars.
+        projected, replacements, removed_fields = sanitizer.project(
+            {
+                "password": "secret-value",
+                "count": 42,
+                "ok": True,
+                "notes": ["contact avery.person@example.invalid", 7],
+            }
+        )
+        self.assertEqual(projected["password"], "[SENSEI_FIELD_REMOVED]")
+        self.assertEqual(projected["count"], 42)
+        self.assertIs(projected["ok"], True)
+        self.assertNotIn("avery.person@example.invalid", projected["notes"][0])
+        self.assertIn("[SENSEI_PRIVATE_", projected["notes"][0])
+        self.assertEqual(projected["notes"][1], 7)
+        self.assertEqual(replacements, 1)
+        self.assertEqual(removed_fields, 1)
+
+        # Ambiguous key co-occurring with an unrelated recognized span must still be removed.
+        co = sanitizer.text("ssn: 123-45-6789 contact avery.person@example.invalid")
+        self.assertEqual(co.text, "[SENSEI_FIELD_REMOVED]")
+        self.assertEqual(co.removed_fields, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,11 +53,16 @@ _SENSITIVE_KEYS = re.compile(
 )
 
 
-def _has_unredacted_ambiguous(value: str) -> bool:
+def _has_unredacted_ambiguous(value: str, spans: list[tuple[int, int]]) -> bool:
     for match in _AMBIGUOUS.finditer(value):
-        after = value[match.end() :].lstrip(" \t'\"")
-        if not _SENTINEL_PREFIX.match(after):
-            return True
+        pos = match.end()
+        while pos < len(value) and value[pos] in " \t'\"":
+            pos += 1
+        if _SENTINEL_PREFIX.match(value[pos:]):
+            continue
+        if any(start <= pos < end for start, end in spans):
+            continue
+        return True
     return False
 
 
@@ -146,7 +151,7 @@ class LocalSanitizer:
             if tail.startswith(" ") and re.match(r"\s+[A-Za-z0-9_]+", tail):
                 return Projection(_REMOVED + "\n" * value.count("\n"), 0, 1)
         spans = self._spans(value)
-        if _has_unredacted_ambiguous(value) and not spans:
+        if _has_unredacted_ambiguous(value, spans):
             return Projection(_REMOVED + "\n" * value.count("\n"), 0, 1)
         result: list[str] = []
         cursor = 0
