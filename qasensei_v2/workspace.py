@@ -1697,8 +1697,8 @@ def _extract_expected_artifact_sha(plan_obj: dict[str, Any]) -> str | None:
     subj = plan_obj.get("subject")
     if isinstance(subj, dict):
         artifact = subj.get("artifact")
-        if isinstance(artifact, dict) and isinstance(artifact.get("expected_sha256"), str):
-            return artifact["expected_sha256"]
+        if isinstance(artifact, dict) and artifact.get("expected_sha256") is not None:
+            return _require_hex64(artifact["expected_sha256"], "subject.artifact.expected_sha256")
         for key in ("expected_artifact_sha256", "artifact_sha256"):
             val = subj.get(key)
             if isinstance(val, str) and S64.fullmatch(val):
@@ -3094,6 +3094,9 @@ def _export_artifacts(rdir, meta, attempt, exp_bytes, rep_bytes, gate_decision):
 
 
 def _acknowledge_export(conn, rdir, attempt, out_refs, gate_ref, gate_decision, *, recovered=False):
+    _require((gate_ref is None) == (gate_decision is None)
+             and (gate_ref is None or gate_ref["sha256"] == sha256_bytes(canon(gate_decision))),
+             "integrity_failure", "Gate decision differs from its retained artifact.")
     exp_sha = out_refs[0]["sha256"]
     rep_sha = out_refs[1]["sha256"] if len(out_refs) > 1 else None
     gate_exit_code = gate_decision["exit_code"] if gate_decision else None
@@ -3193,16 +3196,21 @@ def _verify_acknowledged_gate(conn, rdir, attempt):
 
 def _recover_transfer(conn, rdir, attempt, pins):
     """Never derive the expected digest or the original gate policy from the transfer."""
-    def pinned_bytes(path, key):
-        raw = read_regular(str(path), limit=CAP)
-        _require(sha256_bytes(raw) == pins.get(key), "integrity_failure", f"Missing or mismatched {key}.")
-        return raw
-
-    exp_bytes = pinned_bytes(attempt["export_path"], "export_sha256")
-    rep_bytes = None
+    required = {"export_sha256"}
+    paths = ["export_path"]
     if attempt["plan_format"] == 2:
-        rep_bytes = pinned_bytes(attempt["report_path"], "report_sha256")
-        evidence.verify_export_v2(
+        required.add("report_sha256")
+        paths.append("report_path")
+    _require(set(pins) in (required | {"gate_sha256"}, required | {"gate_skipped"}),
+             "incomplete_transfer_pins", "Incomplete or conflicting staged export pins.")
+    _require(all(attempt[key] and Path(attempt[key]).is_file() for key in paths),
+             "incomplete_transfer_files", "Staged export publication is incomplete.")
+
+    meta = _get_meta(conn)
+    if attempt["plan_format"] == 2:
+        # Retain exactly the export returned by verification. Native reports
+        # are canonical, so their verified object must reproduce the pinned bytes.
+        exp_bytes, exported, report = evidence.verify_export_v2(
             attempt["export_path"], pins["export_sha256"], attempt["bundle_path"],
             report_path=attempt["report_path"],
             expected_pins={
@@ -3211,8 +3219,31 @@ def _recover_transfer(conn, rdir, attempt, pins):
                 "subject_digest": attempt["subject_ref"],
             },
         )
-    gate = _read_pinned_gate(rdir, pins, loads_strict(exp_bytes)["verdict"])
-    out_refs, gate_ref = _export_artifacts(rdir, _get_meta(conn), attempt, exp_bytes, rep_bytes, gate)
+        rep_bytes = canon(report)
+        _require(sha256_bytes(rep_bytes) == pins["report_sha256"], "integrity_failure",
+                 "Verified report differs from its staged bytes.")
+    else:
+        # Neither the candidate nor the reviewed plan may be inferred from the
+        # transferred v1 export. Only task and suite labels come from its pinned bytes.
+        _require(meta["candidate_path"] and meta["candidate_sha256"],
+                 "missing_native_state", "No independently admitted v1 candidate for recovery.")
+        candidate = loads_strict(read_regular(meta["candidate_path"], limit=CAP))
+        _require(isinstance(candidate, dict), "invalid_candidate", "Invalid admitted v1 candidate.")
+        _verify_attempt_inputs(meta, attempt, candidate_obj=candidate)
+        raw = read_regular(attempt["export_path"], limit=CAP)
+        _require(sha256_bytes(raw) == pins["export_sha256"], "export_sha256_mismatch", "Changed v1 export.")
+        labels = loads_strict(raw)
+        _require(isinstance(labels, dict), "invalid_export", "Missing v1 export labels.")
+        exp_bytes, exported, _ = _verify_v1_export_local(
+            export_path=attempt["export_path"], export_sha256=pins["export_sha256"],
+            bundle_dir=attempt["bundle_path"], candidate_obj=candidate, plan_sha256=attempt["plan_sha256"],
+            task_id=labels.get("task_id"), suite=labels.get("suite"),
+        )
+        rep_bytes = None
+    _require(exported.get("verdict") in ("passed", "failed", "incomplete"),
+             "invalid_export", "Missing or invalid native verdict.")
+    gate = _read_pinned_gate(rdir, pins, exported["verdict"])
+    out_refs, gate_ref = _export_artifacts(rdir, meta, attempt, exp_bytes, rep_bytes, gate)
     _acknowledge_export(conn, rdir, attempt, out_refs, gate_ref, gate, recovered=True)
     return {
         "attempt_id": attempt["attempt_id"],
@@ -3563,7 +3594,10 @@ def run_workspace_attempt(
             if meta["oracle_path"]:
                 gate_oracle_bytes, _ = _load_and_verify_oracle(meta["oracle_path"], attempt["oracle_sha256"])
             if meta["build_receipt_path"]:
-                receipt_bytes = read_regular(meta["build_receipt_path"], limit=CAP)
+                try:
+                    receipt_bytes = read_regular(meta["build_receipt_path"], limit=CAP)
+                except FileNotFoundError as exc:
+                    raise QAError("Admitted build receipt is missing.", code="missing_native_state") from exc
                 _require(sha256_bytes(receipt_bytes) == meta["build_receipt_sha256"],
                          "build_receipt_mismatch", "Build receipt differs from admitted bytes.")
                 admitted = loads_strict(receipt_bytes)

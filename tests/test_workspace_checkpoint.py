@@ -558,7 +558,11 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             with self.assertRaises(QAError) as err:
                 ws.run_workspace_attempt(root, ns, task_id="qa", suite="total", fault_inject="after_export_lost_ack")
             self.assertEqual(err.exception.code, "simulated_interrupt")
-            ack = ws.reconcile_workspace_run(root, ns)
+            with mock.patch.object(ws, "_verify_v1_export_local", wraps=ws._verify_v1_export_local) as verify:
+                ack = ws.reconcile_workspace_run(root, ns)
+            verify.assert_called_once()
+            self.assertEqual(verify.call_args.kwargs["candidate_obj"], v1["candidate"])
+            self.assertEqual(verify.call_args.kwargs["plan_sha256"], v1["plan_sha256"])
             self.assertEqual(ack["attempt_id"], retry["attempt_id"])
             self.assertEqual((ack["gate_exit_code"], ack["checks_dispatched"]), (0, 0))
 
@@ -575,6 +579,28 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             self.assertTrue(ver["read_only_verified"])
             self.assertEqual(ver["checks_dispatched"], 0)
             self.assertEqual(ver["verdict"], "passed")
+
+    def test_v1_lost_ack_rejects_changed_admitted_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            v1 = _make_v1_repo_and_plan(root)
+            ns = ws.init_workspace_run(
+                root, repository_id="org/v1", native_run_id="changed",
+                plan_path=str(v1["plan_path"]), plan_sha256=v1["plan_sha256"],
+                candidate_path=str(v1["candidate_path"]),
+            )["run_namespace"]
+            with self.assertRaises(QAError) as err:
+                ws.run_workspace_attempt(root, ns, fault_inject="after_export_lost_ack")
+            self.assertEqual(err.exception.code, "simulated_interrupt")
+            other = {**v1["candidate"], "commit": "a" * 40}
+            with mock.patch.object(ws, "_run_v1_plan_bytes", side_effect=AssertionError("redispatched")):
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns, candidate_obj=other)
+                self.assertEqual(err.exception.code, "candidate_mismatch")
+                v1["candidate_path"].write_bytes(canon(other))
+                rec = ws.reconcile_workspace_run(root, ns)
+                self.assertEqual((rec["action"], rec["checks_dispatched"]), ("held", 0))
+                self.assertIsNone(ws.inspect_workspace_run(root, ns)["attempts"][0]["gate_exit_code"])
 
     def test_all_interruption_points_and_lost_ack_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -684,9 +710,9 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             self.assertEqual(ok5["export_sha256"], rec5["export_sha256"])
 
     def test_lost_ack_retains_original_gate_and_never_redispatches(self):
-        for mode, relaxed, expected in (
-            ("pass", True, 0), ("expected_mismatch", True, 1),
-            ("pass", False, 2), ("skipped", True, 2),
+        for mode, relaxed, expected, verdict in (
+            ("pass", True, 0, "passed"), ("expected_mismatch", True, 1, "failed"),
+            ("pass", False, 2, "passed"), ("skipped", True, 2, "incomplete"),
         ):
             for reconcile in (True, False):
                 with self.subTest(mode=mode, relaxed=relaxed, reconcile=reconcile), tempfile.TemporaryDirectory() as tmp:
@@ -712,10 +738,12 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                             rec = ws.reconcile_workspace_run(root, ns)
                             self.assertEqual(rec["action"], "recovered_export_ack")
                             self.assertEqual(rec["gate_exit_code"], expected)
+                            self.assertEqual(rec["gate_verdict"], verdict)
                         for _ in range(2):
                             # A different caller default must not reinterpret the original decision.
                             result = ws.run_workspace_attempt(root, ns, allow_unverified_lineage=not relaxed)
                             self.assertEqual(result["gate_exit_code"], expected)
+                            self.assertEqual(result["gate_verdict"], verdict)
                             self.assertEqual(result["gate_verdict"], json.loads(export)["verdict"])
                             self.assertEqual(result["export_sha256"], sha256_bytes(export))
                             self.assertEqual(result["execution_count"], 1)
@@ -774,7 +802,7 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 self.assertFalse(Path(attempt["export_path"]).exists())
 
     def test_lost_ack_missing_gate_or_replaced_files_hold_but_explicit_skip_survives(self):
-        for case in ("missing_gate", "missing_pin", "report", "export", "skip", "after_ack"):
+        for case in ("missing_gate", "missing_pin", "missing_report_pin", "partial", "report", "export", "skip", "after_ack"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 fix = _make_fixture_oracle_and_plan(root / "input")
@@ -790,17 +818,25 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 rdir = ws.run_directory(root, ns)
                 if case == "after_ack":
                     self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "recovered_export_ack")
-                if case in ("missing_gate", "missing_pin", "after_ack"):
+                if case in ("missing_gate", "missing_pin", "missing_report_pin", "after_ack"):
                     conn = sqlite3.connect(rdir / ws.INDEX_DB_REL)
                     try:
                         if case in ("missing_gate", "after_ack"):
                             locator, = conn.execute("SELECT locator FROM pins WHERE kind='gate_sha256'").fetchone()
                             (rdir / locator).unlink()
-                        else:
-                            conn.execute("DELETE FROM pins WHERE kind='gate_sha256'")
+                        elif case == "missing_report_pin":
+                            conn.execute("DELETE FROM pins WHERE kind='report_sha256'")
                             conn.commit()
+                        else:
+                            conn.execute("DELETE FROM pins WHERE kind IN ('gate_sha256','gate_skipped')")
+                            conn.commit()
+                            self.assertEqual(conn.execute(
+                                "SELECT COUNT(*) FROM pins WHERE kind IN ('gate_sha256','gate_skipped')"
+                            ).fetchone()[0], 0)
                     finally:
                         conn.close()
+                elif case == "partial":
+                    Path(view["attempts"][0]["export_path"]).unlink()
                 elif case in ("report", "export"):
                     path = Path(view["attempts"][0][case + "_path"])
                     path.write_bytes(path.read_bytes() + b" ")  # Semantically identical, different bytes.
@@ -817,6 +853,8 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                         self.assertEqual(err.exception.code, "attempt_held")
 
     def test_workspace_rejects_replaced_inputs_before_dispatch(self):
+        with self.assertRaises(QAError):
+            ws._extract_expected_artifact_sha({"subject": {"artifact": {"expected_sha256": "bad"}}})
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             fix = _make_fixture_oracle_and_plan(
@@ -841,6 +879,10 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 with self.assertRaises(QAError) as err:
                     ws.run_workspace_attempt(root, ns)
                 self.assertEqual(err.exception.code, "build_receipt_mismatch")
+                build.unlink()
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns)
+                self.assertEqual(err.exception.code, "missing_native_state")
                 build.write_bytes(canon({"id": "approved"}))
                 fix["oracle_path"].write_bytes(fix["oracle_bytes"] + b" ")
                 with self.assertRaises(QAError) as err:
