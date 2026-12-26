@@ -205,6 +205,49 @@ class IntegrationStageTests(unittest.TestCase):
                 with self.assertRaises(QAError):
                     validate(bad)
 
+    def test_single_phase_with_and_without_selected_boundaries(self):
+        for phase, other in (("pre_merge", "landed"), ("landed", "pre_merge")):
+            for selected in ([], ["persist_across_restart"]):
+                with self.subTest(phase=phase, selected=selected):
+                    _, ver = _upstream_ver("single", selected)
+                    plan = _valid_int_plan("single", ver["artifact_digest"])
+                    plan["stage_scope"] = phase
+                    sc = plan["scenarios"][0]
+                    sc["stage"] = phase
+                    self.assertTrue(sc["boundary_assertions"])
+                    kwargs = dict(expected_parent_digest=ver["artifact_digest"],
+                                  qualified_environments={"container-service/1"},
+                                  require_landed_scenario=False)
+                    self.assertEqual(validate_integration_plan(plan, ver["payload"], **kwargs), plan)
+                    plan["scenarios"].append(dict(sc, scenario_id="extra", stage=other))
+                    with self.assertRaises(QAError) as held:
+                        validate_integration_plan(plan, ver["payload"], **kwargs)
+                    self.assertEqual(held.exception.code, "unresolved_integration_scenario")
+
+    def test_single_descriptive_boundary_still_needs_a_post_restart_read(self):
+        for token in ("persist", "durab", "restart", "storage", "datastore"):
+            with self.subTest(token=token):
+                name = "check_" + token.upper()
+                _, ver = _upstream_ver("single", [name])
+                plan = _valid_int_plan("single", ver["artifact_digest"])
+                sc = plan["scenarios"][0]
+                last = next(s for s in sc["steps"] if s["action"] == "c_store_reconnect_read")
+                sc["steps"].insert(0, dict(last, step_id="prior"))
+                sc["boundary_assertions"].insert(0, "prior row is absent")
+                kwargs = dict(expected_parent_digest=ver["artifact_digest"],
+                              qualified_environments={"container-service/1"})
+                self.assertEqual(validate_integration_plan(plan, ver["payload"], **kwargs), plan)
+                bad = deepcopy(plan)
+                bad["scenarios"][0]["boundary_assertions"][0] = name
+                with self.assertRaises(QAError) as wrong:
+                    validate_integration_plan(bad, ver["payload"], **kwargs)
+                self.assertEqual(wrong.exception.code, "missing_restart_control")
+                sc["steps"].remove(last)
+                sc["boundary_assertions"].pop(1)
+                with self.assertRaises(QAError) as early:
+                    validate_integration_plan(plan, ver["payload"], **kwargs)
+                self.assertEqual(early.exception.code, "missing_restart_control")
+
     def test_multiple_mandatory_boundaries_are_mapped_in_each_phase(self):
         obligations = ["persist_across_restart", "preserve_unrelated_entries"]
         _, ver = _upstream_ver("multi", obligations)
