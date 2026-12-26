@@ -2654,6 +2654,17 @@ def adopt_native_bundle(
         assert oracle_path is not None and oracle_sha256 is not None
         _load_and_verify_oracle(oracle_path, oracle_sha256)
 
+    cand_sha256: str | None = None
+    if candidate_path is not None:
+        cand_obj = loads_strict(read_regular(candidate_path, limit=CAP))
+        cand_sha256 = sha256_bytes(canon(cand_obj))
+        if fmt == 2 and isinstance(plan_obj.get("candidate"), dict):
+            _require(
+                cand_obj == plan_obj["candidate"],
+                "candidate_mismatch",
+                "Supplied candidate does not match adopted plan candidate.",
+            )
+
     root = Path(sensei_root).resolve(strict=False)
     root_doc = _ensure_root_manifest(root, workspace_id=workspace_id)
     ws_id = root_doc["workspace_id"]
@@ -2694,7 +2705,7 @@ def adopt_native_bundle(
                 scope=receipt.get("scope") if fmt == 2 else None,
                 stage=receipt.get("stage") if fmt == 2 else None,
                 profile_id=receipt.get("profile_id") if fmt == 2 else "python-json-check/1",
-                candidate_sha256=fp(candidate_path)[0] if candidate_path else None,
+                candidate_sha256=cand_sha256,
                 candidate_path=os.path.abspath(candidate_path) if candidate_path else None,
                 build_receipt_sha256=None,
                 build_receipt_path=None,
@@ -2807,6 +2818,8 @@ def adopt_native_bundle(
             _record_pin(conn, attempt_id=attempt["attempt_id"], revision=1, kind="receipt_sha256", sha256=receipt_ref["sha256"], locator=receipt_ref["relative_path"])
             if eff_oracle_sha:
                 _record_pin(conn, attempt_id=attempt["attempt_id"], revision=1, kind="oracle_sha256", sha256=eff_oracle_sha, locator=None)
+            if cand_sha256 is not None:
+                _record_pin(conn, attempt_id=attempt["attempt_id"], revision=1, kind="candidate_sha256", sha256=cand_sha256, locator=None)
             conn.execute("UPDATE run_meta SET migration_state='completed', updated_at=? WHERE id=1", (now_iso(),))
             conn.commit()
 

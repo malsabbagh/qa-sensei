@@ -689,14 +689,26 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 ws.reconcile_workspace_run(root, mig_ns)
             self.assertEqual(ctx.exception.code, "interrupted_migration")
 
-            # Clean adoption + rollback leaves original bundle byte-identical
+            # Clean adoption with pretty-printed candidate + replay confirms canonical candidate_sha256
+            plan_doc = json.loads((bundle / "plan.json").read_text(encoding="utf-8"))
+            cand_obj = plan_doc.get("candidate") if isinstance(plan_doc.get("candidate"), dict) else {"artifact": "adopted-demo", "version": 1}
+            pretty_cand = base / "adopted_pretty_candidate.json"
+            pretty_cand.write_text(json.dumps(cand_obj, indent=2, sort_keys=False) + "\n", encoding="utf-8")
             ad = ws.adopt_native_bundle(
                 root, bundle_dir=bundle, repository_id="repo/leg", native_run_id="r-adopted",
                 export_path=str(exp_p), report_path=str(rep_p),
                 oracle_path=str(fix["oracle_path"]), oracle_sha256=fix["oracle_sha256"],
+                candidate_path=str(pretty_cand),
             )
             self.assertFalse(ad["original_bundle_modified"])
             self.assertEqual(_sha256_file(bundle / "receipt.json"), orig_receipt_sha)
+            # Delete pretty-printed file so replay must rely on canonical candidate_sha256.
+            pretty_cand.unlink()
+            replayed = ws.run_workspace_attempt(
+                root, ad["run_namespace"], candidate_obj=dict(cand_obj), allow_unverified_lineage=True
+            )
+            self.assertTrue(replayed["replayed"])
+            self.assertEqual(replayed["checks_dispatched"], 0)
 
             rb = ws.rollback_workspace_run(root, ad["run_namespace"])
             self.assertTrue(rb["original_store_intact"])
