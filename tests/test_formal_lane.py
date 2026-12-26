@@ -40,6 +40,50 @@ def _transfer_plan(*, faulty=False, required=False, requested=True, reviewed=Tru
 
 
 class FormalLaneTests(unittest.TestCase):
+    def test_accounting_fixture_pairs_each_native_plan_with_one_independent_query(self):
+        from hashlib import sha256
+        from qasensei_v2.common import normalized_sha
+        from qasensei_v2.planner.formal import freeze_formal_plan
+        from qualify_formal_accounting import FIXTURE_PINS, model, solver_query
+
+        for name, fault in (("valid", False), ("missing-credit", True)):
+            with self.subTest(name=name):
+                plan = freeze_formal_plan(model(fault), reviewer="qualification-fixture-only")
+                query = solver_query(fault).encode("ascii")
+                self.assertEqual((normalized_sha(plan), sha256(query).hexdigest()), FIXTURE_PINS[name])
+                other = solver_query(not fault).encode("ascii")
+                self.assertNotEqual(sha256(other).hexdigest(), FIXTURE_PINS[name][1])
+                result = verify_formal_plan(plan, max_states=1000, timeout_seconds=5)
+                self.assertEqual(result["status"], "counterexample" if fault else "proved_under_assumptions")
+                self.assertFalse(result["implementation_proof_claimed"])
+                self.assertFalse(result["replaces_behavioral_qa"])
+                if fault:
+                    sample = result["counterexample"]
+                    before, after = sample["pre_state"], sample["post_state"]
+                    self.assertLessEqual(before["amt"], before["a"])
+                    self.assertGreater(before["amt"], 0)
+                    self.assertEqual(after["a"] + after["b"], before["a"] + before["b"] - before["amt"])
+
+    def test_accounting_control_refuses_a_different_query_or_inconclusive_solver(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        import qualify_formal_accounting as pilot
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pilot.subprocess, "run") as run:
+            with patch.object(pilot, "solver_query", return_value=pilot.solver_query(True)):
+                with self.assertRaisesRegex(RuntimeError, "different accounting query"):
+                    pilot.solver_check(Path(tmp), "unused", False)
+                run.assert_not_called()
+
+        for output in ("unsat\nunsat\n", "sat\nunknown\n", "sat\n", "sat\nsat\n"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                response = subprocess.CompletedProcess([], 0, stdout=output)
+                with patch.object(pilot.subprocess, "run", return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, "solver disagreement"):
+                        pilot.solver_check(Path(tmp), "unused", False)
+
     def test_valid_conservation_proved_and_faulty_returns_counterexample(self):
         valid = _transfer_plan(faulty=False)
         validate_v2("formal-plan", valid)
