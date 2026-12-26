@@ -63,6 +63,7 @@ def is_v2_invocation(argv):
     if cmd == "schema":
         return "2" in _extract_format_values(rest)
     if cmd in (
+        "architecture",
         "oracle-preview",
         "oracle-freeze",
         "bind",
@@ -1326,6 +1327,9 @@ def _dispatch_v2(argv):
             raise QAError("missing command", code="invalid_arguments")
         cmd = argv[0]
         rest = argv[1:]
+        if cmd == "architecture":
+            from .architecture.cmd import dispatch
+            return dispatch(rest, _V2Parser)
         if cmd == "capabilities":
             return _cmd_capabilities(rest)
         if cmd == "schema":

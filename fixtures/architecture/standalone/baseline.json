@@ -1,0 +1,88 @@
+{
+  "approved_by": "Fixture owner (qualification only)",
+  "exceptions": [],
+  "modules": [],
+  "project_id": "standalone-qa",
+  "repositories": [
+    {
+      "default_ref": "refs/heads/main",
+      "repo_id": "manager"
+    },
+    {
+      "default_ref": "refs/heads/main",
+      "repo_id": "qa"
+    }
+  ],
+  "revision": "pilot-1",
+  "rules": [
+    {
+      "document": {
+        "commit": "60b5f0c2ea7472ed5a7d6ff82d26ba133d1c3696",
+        "path": "DESIGN.md",
+        "repo_id": "qa",
+        "sha256": "2b9f041b284e1d9d759f291b771166a07ad0cc63ba4de5d59b5a4f91c66a2eb4"
+      },
+      "expected": "Candidate schema is available without ManagerSensei.",
+      "kind": "forbidden_import",
+      "peer": "",
+      "repo_id": "qa",
+      "rule_id": "candidate",
+      "scope": [
+        "qasensei.py"
+      ],
+      "target": "manager_sensei"
+    },
+    {
+      "document": {
+        "commit": "60b5f0c2ea7472ed5a7d6ff82d26ba133d1c3696",
+        "path": "DESIGN.md",
+        "repo_id": "qa",
+        "sha256": "2b9f041b284e1d9d759f291b771166a07ad0cc63ba4de5d59b5a4f91c66a2eb4"
+      },
+      "expected": "Observation schema stays independently readable.",
+      "kind": "semantic",
+      "peer": "",
+      "repo_id": "qa",
+      "rule_id": "observation",
+      "scope": [
+        "qasensei.py"
+      ],
+      "target": ""
+    },
+    {
+      "document": {
+        "commit": "60b5f0c2ea7472ed5a7d6ff82d26ba133d1c3696",
+        "path": "DESIGN.md",
+        "repo_id": "qa",
+        "sha256": "2b9f041b284e1d9d759f291b771166a07ad0cc63ba4de5d59b5a4f91c66a2eb4"
+      },
+      "expected": "Review ownership of acceptance and implementation.",
+      "kind": "semantic",
+      "peer": "",
+      "repo_id": "qa",
+      "rule_id": "manual",
+      "scope": [
+        "qasensei.py"
+      ],
+      "target": ""
+    },
+    {
+      "document": {
+        "commit": "60b5f0c2ea7472ed5a7d6ff82d26ba133d1c3696",
+        "path": "DESIGN.md",
+        "repo_id": "qa",
+        "sha256": "2b9f041b284e1d9d759f291b771166a07ad0cc63ba4de5d59b5a4f91c66a2eb4"
+      },
+      "expected": "Compare the consumer and producer contract.",
+      "kind": "contract",
+      "peer": "manager",
+      "repo_id": "qa",
+      "rule_id": "boundary",
+      "scope": [
+        "qasensei.py"
+      ],
+      "target": "candidate.schema.json"
+    }
+  ],
+  "schema": "architecture-baseline/v1"
+}
