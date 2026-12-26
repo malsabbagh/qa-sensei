@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from qasensei_v2.common import QAError
 from qasensei_v2.planner import attempts, workflow
+from qasensei_v2.planner.envelope import default_sanitization_summary
 from qasensei_v2 import workspace
 from test_planner_stage_manifests_profiles import (
     ADVICE_KIND, ADVICE_SCHEMA, WORKFLOW_OVERLAY_SCHEMA,
@@ -38,6 +39,11 @@ def _run(path, sender, *, resume=False, root=None, namespace=None, **changes):
         "out_dir": path,
         "resume": resume,
         "transport_fn": sender,
+        # This suite measures crash publication and delivery counts with an
+        # in-process fake provider, never network traffic. Keep the packet
+        # deterministic here; the separate installed HTTP and sanitization
+        # suites still use the real outbound policy.
+        "sanitizer": lambda packet: (packet, default_sanitization_summary()),
         "workspace_root": root,
         "workspace_run_namespace": namespace,
     }
