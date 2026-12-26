@@ -577,8 +577,16 @@ def _cmd_planner_replay(rest):
 
     raw_doc = loads_strict(read_regular(args.artifact, limit=CAP))
     if isinstance(raw_doc, dict) and raw_doc.get("schema") == STAGE_MANIFEST_SCHEMA:
-        art_path = Path(args.artifact)
-        base_dir = Path(args.base_dir) if args.base_dir else art_path.parents[2]
+        art_path = Path(args.artifact).resolve()
+        if args.base_dir:
+            base_dir = Path(args.base_dir)
+        elif len(art_path.parents) >= 3 and art_path.parent.parent.name == "stages":
+            base_dir = art_path.parents[2]
+        else:
+            raise QAError(
+                "stage manifest is not under stages/<id>/; pass --base-dir explicitly",
+                code="invalid_arguments",
+            )
         mf_obj, stage_art = verify_stage_manifest(
             raw_doc,
             base_dir=base_dir,

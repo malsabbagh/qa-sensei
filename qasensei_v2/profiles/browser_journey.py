@@ -29,6 +29,7 @@ from ..common import (
 )
 from ..contracts import validate_v2
 from ..lifecycle import LifecycleError, verify_handle_contract, verify_replacement_transition
+from . import validate_required_observations
 
 PROFILE_ID = "browser-journey/1"
 PROFILE_VERSION = "1.0.0"
@@ -805,6 +806,15 @@ def _settle_resources(check_id, driver, active_ctx, lifecycle, handle, browser_o
     return effects, obligations, browser_ok, service_ok
 
 
+def _apply_observation_check(check, target_expected, observed):
+    obs_ok, obs_status, obs_reason = validate_required_observations(check, target_expected, observed)
+    if obs_ok:
+        return "passed", "passed", 0, None
+    if obs_status == "failed":
+        return "failed", "passed", 0, obs_reason
+    return obs_status, obs_status, None, obs_reason
+
+
 def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, capture_state):
     setup = check.get("setup") if isinstance(check.get("setup"), dict) else {}
     expected = deepcopy(check.get("expected")) if isinstance(check.get("expected"), dict) else {}
@@ -908,14 +918,8 @@ def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, cap
             return
         steps_log.append({"step": "reload", "ok": True})
         if not include_replace:
-            from . import validate_required_observations
-
             observed = {"found": True, "same_id": True, "text": reload_res.get("text")}
-            obs_ok, obs_status, obs_reason = validate_required_observations(check, target_expected, observed)
-            if not obs_ok:
-                status, reported_status, exit_code, reason = obs_status, ("passed" if obs_status == "failed" else reported_status), (0 if obs_status == "failed" else exit_code), obs_reason
-            else:
-                status, reported_status, exit_code, reason = "passed", "passed", 0, None
+            status, reported_status, exit_code, reason = _apply_observation_check(check, target_expected, observed)
             return
         if getattr(driver, "behavior", None) == "interrupt_before_replace":
             raise DriverError("interrupted before service replacement", code="interrupted")
@@ -958,15 +962,8 @@ def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, cap
             return
         observed = _reopen_obs(reopen_res)
         capture("reopen_lookup", "reopen")
-        from . import validate_required_observations
-
-        obs_ok, obs_status, obs_reason = validate_required_observations(check, target_expected, observed)
-        if obs_ok:
-            status, reported_status, exit_code, reason = "passed", "passed", 0, None
-            steps_log.append({"step": "reopen", "ok": True})
-        else:
-            status, reported_status, exit_code, reason = obs_status, ("passed" if obs_status == "failed" else reported_status), (0 if obs_status == "failed" else exit_code), obs_reason
-            steps_log.append({"step": "reopen", "ok": False, "reason": reason})
+        status, reported_status, exit_code, reason = _apply_observation_check(check, target_expected, observed)
+        steps_log.append({"step": "reopen", "ok": status == "passed", **({} if status == "passed" else {"reason": reason})})
 
     try:
         _run_steps()

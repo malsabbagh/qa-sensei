@@ -1333,6 +1333,8 @@ def _persist_stage_manifest_and_artifact(
     effective_recipe_sha256: str,
     input_sha256: str,
     parent_artifact_digests: list[str],
+    recorded_at: str | None = None,
+    preserved_manifest: dict | None = None,
     workspace_root: str | Path | None = None,
     workspace_run_namespace: str | None = None,
 ) -> tuple[dict, Path, str]:
@@ -1345,15 +1347,32 @@ def _persist_stage_manifest_and_artifact(
     write_atomic(str(art_path), art_bytes, mode=0o600)
     # Keep legacy flat sibling stage-<sid>.json in sync for existing consumers/replay tools.
     write_atomic(str(out_path / f"stage-{sid}.json"), art_bytes, mode=0o600)
-    mf_obj = build_stage_manifest(
-        stage_spec=stage_spec,
-        effective_recipe_sha256=effective_recipe_sha256,
-        parent_artifact_digests=parent_artifact_digests,
-        input_sha256=input_sha256,
-        output_bytes=art_bytes,
-        output_artifact_path=art_rel,
-        status=_stage_manifest_status(stage_spec, art["status"]),
-    )
+    if preserved_manifest is not None:
+        if preserved_manifest.get("stage_id") != sid:
+            raise QAError("preserved stage manifest stage_id mismatch", code="stage_mismatch")
+        if preserved_manifest.get("input_sha256") != input_sha256:
+            raise QAError("preserved stage manifest input_sha256 mismatch", code="stale_digest")
+        if preserved_manifest.get("parent_artifact_digests") != sorted(set(parent_artifact_digests)):
+            raise QAError(
+                "preserved stage manifest parent_artifact_digests mismatch",
+                code="parent_artifact_mismatch",
+            )
+        if preserved_manifest.get("output_sha256") != sha256_bytes(art_bytes):
+            raise QAError("preserved stage manifest output_sha256 mismatch", code="digest_mismatch")
+        if preserved_manifest.get("output_artifact_path") != art_rel:
+            raise QAError("preserved stage manifest output_artifact_path mismatch", code="invalid_stage_manifest")
+        mf_obj = deepcopy(preserved_manifest)
+    else:
+        mf_obj = build_stage_manifest(
+            stage_spec=stage_spec,
+            effective_recipe_sha256=effective_recipe_sha256,
+            parent_artifact_digests=parent_artifact_digests,
+            input_sha256=input_sha256,
+            output_bytes=art_bytes,
+            output_artifact_path=art_rel,
+            status=_stage_manifest_status(stage_spec, art["status"]),
+            recorded_at=recorded_at,
+        )
     write_atomic(str(mf_path), canon(mf_obj), mode=0o600)
     fsync_dir(str(mf_path.parent))
     if workspace_root is not None and workspace_run_namespace is not None:
@@ -1545,9 +1564,11 @@ def run_planning_workflow(
                     prior_artifacts=prior_map,
                 )
                 if reused_prior is not None:
-                    art = reused_prior
-                    was_reused = True
-                    reused_stages.append(sid)
+                    prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
+                    if prior_parents == sorted(set(parent_digests)):
+                        art = reused_prior
+                        was_reused = True
+                        reused_stages.append(sid)
 
             if art is None:
                 if inv_reason is not None and inv_reason not in ("prior_held",):
@@ -1571,8 +1592,6 @@ def run_planning_workflow(
                 was_reused = False
                 executed_stages.append(sid)
                 total_calls += int(art["route"]["calls"])
-                if inv_reason is None:
-                    invalidated_set.add(sid)
 
             stage_outputs[sid] = art
             target = spec["feed_target"]
@@ -1600,21 +1619,23 @@ def run_planning_workflow(
             actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
             if out_path is not None:
                 if was_reused and sid in stage_checkpoints:
+                    orig_mf = stage_checkpoints[sid]["manifest"]
                     # Only materialize into out_path if writing to a different directory than stage_dir.
                     if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
                         mf_obj, _, _ = _persist_stage_manifest_and_artifact(
                             out_path,
                             stage_spec=spec,
                             art=art,
-                            effective_recipe_sha256=resolved["effective_recipe_sha256"],
-                            input_sha256=inp_key,
-                            parent_artifact_digests=actual_parents,
+                            effective_recipe_sha256=orig_mf["effective_recipe_sha256"],
+                            input_sha256=orig_mf["input_sha256"],
+                            parent_artifact_digests=list(orig_mf["parent_artifact_digests"]),
+                            preserved_manifest=orig_mf,
                             workspace_root=workspace_root,
                             workspace_run_namespace=workspace_run_namespace,
                         )
                         stage_manifests[sid] = mf_obj
                     else:
-                        stage_manifests[sid] = stage_checkpoints[sid]["manifest"]
+                        stage_manifests[sid] = orig_mf
                 else:
                     mf_obj, _, _ = _persist_stage_manifest_and_artifact(
                         out_path,
@@ -1697,9 +1718,11 @@ def run_planning_workflow(
                 prior_artifacts=prior_map,
             )
             if reused_prior is not None:
-                art = reused_prior
-                was_reused = True
-                reused_stages.append(sid)
+                prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
+                if prior_parents == sorted(set(expected_parents)):
+                    art = reused_prior
+                    was_reused = True
+                    reused_stages.append(sid)
 
         if art is None:
             if inv_reason is not None and inv_reason not in ("prior_held",):
@@ -1774,8 +1797,6 @@ def run_planning_workflow(
             was_reused = False
             executed_stages.append(sid)
             total_calls += int(art["route"]["calls"])
-            if inv_reason is None:
-                invalidated_set.add(sid)
 
         builtin_outputs[sid] = art
         stage_outputs[sid] = art
@@ -1783,20 +1804,22 @@ def run_planning_workflow(
         actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
         if out_path is not None:
             if was_reused and sid in stage_checkpoints:
+                orig_mf = stage_checkpoints[sid]["manifest"]
                 if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
                     mf_obj, _, _ = _persist_stage_manifest_and_artifact(
                         out_path,
                         stage_spec=spec,
                         art=art,
-                        effective_recipe_sha256=resolved["effective_recipe_sha256"],
-                        input_sha256=inp_key,
-                        parent_artifact_digests=actual_parents,
+                        effective_recipe_sha256=orig_mf["effective_recipe_sha256"],
+                        input_sha256=orig_mf["input_sha256"],
+                        parent_artifact_digests=list(orig_mf["parent_artifact_digests"]),
+                        preserved_manifest=orig_mf,
                         workspace_root=workspace_root,
                         workspace_run_namespace=workspace_run_namespace,
                     )
                     stage_manifests[sid] = mf_obj
                 else:
-                    stage_manifests[sid] = stage_checkpoints[sid]["manifest"]
+                    stage_manifests[sid] = orig_mf
             else:
                 mf_obj, _, _ = _persist_stage_manifest_and_artifact(
                     out_path,

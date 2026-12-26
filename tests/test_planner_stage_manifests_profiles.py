@@ -360,6 +360,31 @@ class PlannerStageManifestTests(unittest.TestCase):
             self.assertEqual(res["manifest"]["executed_stages"], ["integration"])
             self.assertEqual(res["manifest"]["total_model_calls"], 1)
             self.assertEqual(res["manifest"]["status"], "completed")
+            # First-time execution of integration must NOT be reported as invalidated (RS-1405B6).
+            self.assertEqual(res["invalidated_stages"], [])
+
+            # 4b. Resuming into a separate out_dir preserves original checkpoint manifest verbatim (RS-5E4D10).
+            copy_dir = root / "wf-copy"
+            res_copy = run_planning_workflow(
+                request_id="r4b",
+                operation_id="op1",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=_planner_config(),
+                overlay=overlay,
+                overlay_dir=root,
+                interface_contracts=_contracts(),
+                stage_dir=out_dir,
+                out_dir=copy_dir,
+                resume=True,
+                transport_fn=_fake_transport([]),
+            )
+            self.assertEqual(res_copy["invalidated_stages"], [])
+            for sid in ("acceptance", "edge-cases", "verification", "integration"):
+                src_mf, _, _ = stage_manifest_paths(out_dir, sid)
+                dst_mf, _, _ = stage_manifest_paths(copy_dir, sid)
+                self.assertEqual(json.loads(dst_mf.read_bytes()), json.loads(src_mf.read_bytes()))
 
             # 5. Full replay with --resume dispatches EXACTLY zero model calls.
             calls5: list[dict] = []
@@ -752,6 +777,16 @@ class PlannerStageManifestTests(unittest.TestCase):
                 )
                 self.assertEqual(p6.returncode, 2)
                 self.assertEqual(json.loads(p6.stdout)["code"], "digest_mismatch")
+
+                # 6. Non-standard manifest path without --base-dir returns invalid_arguments (RS-986E38).
+                loose_mf = root / "loose-stage-manifest.json"
+                loose_mf.write_bytes(acc_mf.read_bytes())
+                p7 = subprocess.run(
+                    [str(cli), "planner-replay", "--artifact", str(loose_mf)],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(p7.returncode, 2)
+                self.assertEqual(json.loads(p7.stdout)["code"], "invalid_arguments")
         finally:
             server.shutdown()
             server.server_close()
