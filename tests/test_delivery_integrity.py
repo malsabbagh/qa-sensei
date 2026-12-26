@@ -200,6 +200,15 @@ class DeliveryIntegrityTests(unittest.TestCase):
             self.assertEqual(neg_omitted["report"]["verdict"], "failed")
             self.assertEqual(neg_omitted["gate"]["exit_code"], 1)
 
+            # A passing producer claim has no QA export, even for the same run.
+            claim = tmp / "producer-claim.json"
+            claim.write_bytes(canon({"run_key": "omitted-behavior", "tests": "all green", "verdict": "passed"}))
+            with self.assertRaises(QAError) as refused:
+                evidence.verify_export_v2(str(claim), sha256_bytes(claim.read_bytes()),
+                                          str(neg_omitted["bundle_dir"]))
+            self.assertEqual(refused.exception.code, "invalid_export")
+            self.assertEqual(_load(neg_omitted["export_path"])["verdict"], "failed")
+
             # 2. Negative control: skipped mandatory check CANNOT pass gate
             neg_skip = _run_control(tmp, oracle_bytes, oracle_sha, "skipped-mandatory", mode_override="skipped")
             self.assertEqual(neg_skip["report"]["verdict"], "incomplete")
@@ -247,6 +256,14 @@ class DeliveryIntegrityTests(unittest.TestCase):
             self.assertNotEqual(runs["clean"]["receipt_sha256"], runs["landed"]["receipt_sha256"])
             self.assertEqual(result["inventory"]["extra"], ["extra_note.txt"])
             self.assertEqual(result["inventory"]["commit"], runs["clean"]["commit"])
+            root = Path(tmp) / "delivery"
+            expected_recipe = sha256_bytes(b"qasensei-ledger-builder:titles:1.0.0")
+            self.assertEqual(_load(root / "frozen-pins.json")["recipe_sha256"], expected_recipe)
+            claim = _load(root / "retained" / "producer-claim.json")
+            self.assertEqual(result["refusals"]["prose_only"], {"exit": 2, "reason": "invalid_export"})
+            self.assertEqual((claim["commit"], claim["wheel_sha256"], claim["verdict"]),
+                             (runs["omitted"]["commit"], runs["omitted"]["wheel_sha256"], "passed"))
+            self.assertEqual(runs["omitted"]["verdict"], "failed")
             for name, case in runs.items():
                 with self.subTest(subject=name):
                     self.assertIs(case["source_qualified"], name != "unavailable")
@@ -254,8 +271,24 @@ class DeliveryIntegrityTests(unittest.TestCase):
                     self.assertEqual(sha256_bytes(candidate.read_bytes()), case["candidate_sha256"])
                     self.assertEqual(_load(candidate)["tree"], case["tree"])
                     self.assertEqual(_load(candidate)["commit"], case["commit"])
+                    self.assertEqual(_load(candidate.with_name("build.json"))["recipe_sha256"], expected_recipe)
             self.assertEqual(result["offline_replays"], 2)
             self.assertEqual(len(result["refusals"]), 5)
+
+    def test_previous_delivery_output_is_preserved(self):
+        from qualify_delivery_integrity import CLI, qualify
+
+        if not CLI.is_file():
+            self.skipTest("run in the installed QA wheel environment")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "previous"
+            root.mkdir()
+            recorded = root / "evidence.json"
+            recorded.write_bytes(b"retained")
+            with self.assertRaisesRegex(FileExistsError, "use a new output directory"):
+                qualify(root)
+            self.assertEqual(list(root.iterdir()), [recorded])
+            self.assertEqual(recorded.read_bytes(), b"retained")
 
     def test_behavioral_contract(self):
         import importlib.util

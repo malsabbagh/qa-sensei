@@ -28,6 +28,7 @@ CASES = {
     "history": ("Do not retain titles after normalization", ["history"], {"titles": []}),
 }
 ALLOWED = ["titles_cli/__init__.py"]
+RECIPE_SHA256 = sha256(b"qasensei-ledger-builder:titles:1.0.0").hexdigest()
 OMITTED = {"accepted": True, "title": ""}
 LEAKED = {"titles": ["Hello  QA"]}
 
@@ -35,6 +36,13 @@ LEAKED = {"titles": ["Hello  QA"]}
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def new_directory(path):
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise FileExistsError(f"{path} already exists, use a new output directory") from exc
 
 
 def save(path, value):
@@ -137,13 +145,16 @@ def build(root, repo, base, label, stage):
     info = builder.build_committed_wheel(
         repo, root / label, base_commit=base, env=git_env(), dist_name="titles-cli", version="1.0.0",
         variant="titles", operation_id="titles-" + label, scope="story", stage=stage, repo_label="fixture")
-    rc = info["build_receipt"]
+    # This builder emits synthetic Code fixture data. The local pilot reports
+    # an operator build and keeps the measured recipe, source and wheel unchanged.
+    rc = info["build_receipt"].copy()
+    require(rc.get("recipe_sha256") == info["expected_subject"].get("recipe_sha256") == RECIPE_SHA256,
+            "title fixture builder recipe differs from the frozen expectation")
+    info["build_receipt"] = rc
     for key in ("authenticated", "attestation_ref"):
         rc.pop(key)
     rc["producer"] = "operator"
     rc.pop("plan_sha256")  # No upstream Code plan was issued for this local build.
-    recipe = normalized_sha([digest(source), "titles-cli", "1.0.0"])
-    rc["recipe_sha256"] = info["expected_subject"]["recipe_sha256"] = recipe
     info["trusted_policy"] = {"trusted_producers": ["operator"], "trusted_builders": [rc["builder_id"]],
                               "require_authenticated": False, "allowed_attestation_prefixes": []}
     return info
@@ -152,6 +163,7 @@ def build(root, repo, base, label, stage):
 def candidates(root):
     repo = root / "repo"
     pkg = repo / "titles_cli"
+    require([(pkg / "__init__.py").relative_to(repo).as_posix()] == ALLOWED, "title fixture scope changed")
     pkg.mkdir(parents=True)
     git(repo, "init", "-q", "-b", "main")
     git(repo, "commit", "-qm", "Empty fixture", "--allow-empty")
@@ -239,7 +251,7 @@ def source_for_build(info):
 def exercise(root, label, info, oracle_sha):
     stage = info["build_receipt"]["stage"]
     folder = root / label
-    folder.mkdir()
+    new_directory(folder)
     plan, bundle, oracle = folder / "plan.json", folder / "bundle", root / "oracle.json"
     profile = dict(info["runtime_profile"])
     skipped, unavailable = label == "skipped", label == "unavailable"
@@ -368,11 +380,13 @@ def qualify(root):
     root = root.resolve()
     require(CLI.is_file() and not util.find_spec("manager_sensei") and not shutil.which("manager-sensei")
             and not list(metadata.distributions(name="manager-sensei")), "use standalone installed QA")
-    root.mkdir(mode=0o700)
+    new_directory(root)
     producer, source = root / "producer", root / "producer/evidence"
     source.mkdir(parents=True)
     pin = freeze(source)
-    save(root / "frozen-pins.json", {"oracle_sha256": pin, "contract_sha256": digest(source / "contract.json")})
+    save(root / "frozen-pins.json", {
+        "oracle_sha256": pin, "contract_sha256": digest(source / "contract.json"), "recipe_sha256": RECIPE_SHA256,
+    })
     runs = {}
     for label, info in candidates(producer):
         if label == "clean":

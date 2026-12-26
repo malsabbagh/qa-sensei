@@ -16,6 +16,11 @@ The bounded permission, approval and operator build receipts are local test
 data. A real Code build receipt, external inventory check and Manager acceptance
 remain separate duties.
 
+The pilot pins the expected fixture recipe before any build. It checks the
+builder's recipe against that pin and carries the emitted value into the local
+operator receipt. Each installed run uses its own working directory. Within
+a run, the final history read can observe a write by an earlier process.
+
 Each run compares the build’s commit, tree and diff with the clean Git source
 before and after dispatch. Offline verification checks the saved candidate
 against the plan and receipt. The unavailable wheel remains unqualified.
