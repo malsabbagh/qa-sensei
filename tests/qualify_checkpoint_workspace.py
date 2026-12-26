@@ -245,7 +245,16 @@ def qualify(out_path: Path, *, keep_workspace: Path | None = None, wheel_sha256:
             assert exc.code == "simulated_interrupt"
         rec_bad = ws.reconcile_workspace_run(ws_root, ns_bad)
         assert rec_bad["action"] == "recovered_completed_bundle" and rec_bad["checks_dispatched"] == 0
-        r_bad = ws.run_workspace_attempt(ws_root, ns_bad, allow_unverified_lineage=True)
+        try:
+            ws.run_workspace_attempt(ws_root, ns_bad, allow_unverified_lineage=True, fault_inject="after_export_lost_ack")
+            raise AssertionError("expected simulated_interrupt")
+        except QAError as exc:
+            assert exc.code == "simulated_interrupt"
+        ack_bad = ws.reconcile_workspace_run(ws_root, ns_bad)
+        assert ack_bad["action"] == "recovered_export_ack" and ack_bad["checks_dispatched"] == 0
+        assert ack_bad["gate_verdict"] == "failed" and ack_bad["gate_exit_code"] == 1
+        r_bad = ws.run_workspace_attempt(ws_root, ns_bad)
+        assert r_bad["export_sha256"] == ack_bad["export_sha256"]
         assert r_bad["checks_dispatched"] == 0 and r_bad["execution_count"] == 1
         assert r_bad["gate_verdict"] == "failed" and r_bad["gate_exit_code"] == 1
 
@@ -338,6 +347,8 @@ def qualify(out_path: Path, *, keep_workspace: Path | None = None, wheel_sha256:
                     "gate_verdict": r_bad["gate_verdict"],
                     "gate_exit_code": r_bad["gate_exit_code"],
                     "reconciled_bundle_action": rec_bad["action"],
+                    "reconciled_export_action": ack_bad["action"],
+                    "reconciled_gate_exit_code": ack_bad["gate_exit_code"],
                 },
                 "good_landed": {
                     "run_namespace": ns_land,

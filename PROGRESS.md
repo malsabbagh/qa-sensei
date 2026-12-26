@@ -10,6 +10,15 @@ from just one phase and substitute one assertion while leaving its sibling
 intact. These controls exercise plan admission. Runtime and cross-product
 qualification require separate evidence.
 
+## Checkpoint recovery (#65)
+
+Workspace export recovery now retains the original gate outcome and checks the
+published files against the digests recorded before publication. Local tests
+interrupt two real installed-package checks after they return observations and
+before the bundle is complete. Recovery holds that attempt without dispatching
+either check again. A separate-host handoff and hosted writer recovery require
+their own qualification.
+
 ## Architecture assurance (#85–89)
 
 The [local architecture pilot](docs/architecture-assurance.md) verifies the installed

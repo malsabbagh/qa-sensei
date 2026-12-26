@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from unittest import mock
 
 from qasensei_v2 import evidence, oracle, workspace as ws
@@ -52,6 +53,7 @@ def _make_fixture_oracle_and_plan(
     subject_extra: dict | None = None,
     runtime_profile: dict | None = None,
     allowed_effects: list[str] | None = None,
+    second_entry: str | None = None,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     exp = expected_obs if expected_obs is not None else {"persisted": True, "text": "hello"}
@@ -149,6 +151,14 @@ def _make_fixture_oracle_and_plan(
         ],
         "questions": [],
     }
+    if second_entry is not None:
+        other = json.loads(json.dumps(draft["checks"][0]))
+        other["check_id"] = "CHK-second"
+        other["actions"][1]["text"] = second_entry
+        other["expected"]["text"] = second_entry
+        draft["checks"].append(other)
+        draft["mappings"][0]["check_ids"].append(other["check_id"])
+        draft["obligations"][0]["check_ids"].append(other["check_id"])
     preview = oracle.oracle_preview(inventory, draft, policy=policy, catalog=catalog)
     if not preview["valid_for_freeze"]:
         raise AssertionError(f"oracle preview invalid: {preview['refusals']}")
@@ -560,6 +570,19 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             self.assertEqual(rep["checks_dispatched"], 0)
             self.assertEqual(rep["export_sha256"], res["export_sha256"])
 
+            # A manual v1 export also retains its own gate across lost acknowledgment.
+            retry = ws.authorize_new_attempt(root, ns, authorization_ref="AUTH-v1-lost-ack")
+            with self.assertRaises(QAError) as err:
+                ws.run_workspace_attempt(root, ns, task_id="qa", suite="total", fault_inject="after_export_lost_ack")
+            self.assertEqual(err.exception.code, "simulated_interrupt")
+            with mock.patch.object(ws, "_verify_v1_export_local", wraps=ws._verify_v1_export_local) as verify:
+                ack = ws.reconcile_workspace_run(root, ns)
+            verify.assert_called_once()
+            self.assertEqual(verify.call_args.kwargs["candidate_obj"], v1["candidate"])
+            self.assertEqual(verify.call_args.kwargs["plan_sha256"], v1["plan_sha256"])
+            self.assertEqual(ack["attempt_id"], retry["attempt_id"])
+            self.assertEqual((ack["gate_exit_code"], ack["checks_dispatched"]), (0, 0))
+
             # Cold read-only verify of v1 export
             ver = ws.verify_workspace_export(
                 export_path=res["export_path"],
@@ -573,6 +596,28 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             self.assertTrue(ver["read_only_verified"])
             self.assertEqual(ver["checks_dispatched"], 0)
             self.assertEqual(ver["verdict"], "passed")
+
+    def test_v1_lost_ack_rejects_changed_admitted_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            v1 = _make_v1_repo_and_plan(root)
+            ns = ws.init_workspace_run(
+                root, repository_id="org/v1", native_run_id="changed",
+                plan_path=str(v1["plan_path"]), plan_sha256=v1["plan_sha256"],
+                candidate_path=str(v1["candidate_path"]),
+            )["run_namespace"]
+            with self.assertRaises(QAError) as err:
+                ws.run_workspace_attempt(root, ns, fault_inject="after_export_lost_ack")
+            self.assertEqual(err.exception.code, "simulated_interrupt")
+            other = {**v1["candidate"], "commit": "a" * 40}
+            with mock.patch.object(ws, "_run_v1_plan_bytes", side_effect=AssertionError("redispatched")):
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns, candidate_obj=other)
+                self.assertEqual(err.exception.code, "candidate_mismatch")
+                v1["candidate_path"].write_bytes(canon(other))
+                rec = ws.reconcile_workspace_run(root, ns)
+                self.assertEqual((rec["action"], rec["checks_dispatched"]), ("held", 0))
+                self.assertIsNone(ws.inspect_workspace_run(root, ns)["attempts"][0]["gate_exit_code"])
 
     def test_all_interruption_points_and_lost_ack_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -658,7 +703,10 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             )
             with self.assertRaises(QAError):
                 ws.run_workspace_attempt(r4, i4["run_namespace"], fault_inject="after_finalize_before_export")
-            ok4 = ws.run_workspace_attempt(r4, i4["run_namespace"], allow_unverified_lineage=True)
+            with mock.patch.object(ws, "_recover_transfer", side_effect=AssertionError("no transfer yet")):
+                ready = ws.reconcile_workspace_run(r4, i4["run_namespace"])
+                self.assertEqual((ready["action"], ready["checks_dispatched"]), ("ready_for_export", 0))
+                ok4 = ws.run_workspace_attempt(r4, i4["run_namespace"], allow_unverified_lineage=True)
             self.assertEqual(ok4["checks_dispatched"], 0)
             self.assertEqual(ok4["execution_count"], 1)
             self.assertEqual(ok4["acknowledgment_state"], "acknowledged")
@@ -680,6 +728,278 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             self.assertEqual(ok5["checks_dispatched"], 0)
             self.assertEqual(ok5["execution_count"], 1)
             self.assertEqual(ok5["export_sha256"], rec5["export_sha256"])
+
+    def test_lost_ack_retains_original_gate_and_never_redispatches(self):
+        for mode, relaxed, expected, verdict in (
+            ("pass", True, 0, "passed"), ("expected_mismatch", True, 1, "failed"),
+            ("pass", False, 2, "passed"), ("skipped", True, 2, "incomplete"),
+        ):
+            for reconcile in (True, False):
+                with self.subTest(mode=mode, relaxed=relaxed, reconcile=reconcile), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    fix = _make_fixture_oracle_and_plan(
+                        root / "input", fixture_mode=mode,
+                        runtime_profile={"observed_artifact_sha256": "a" * 64},
+                    )
+                    ns = ws.init_workspace_run(
+                        root, repository_id="sample", native_run_id="lost",
+                        oracle_path=str(fix["oracle_path"]), oracle_sha256=fix["oracle_sha256"],
+                        plan_path=str(fix["plan_path"]), plan_sha256=fix["plan_sha256"],
+                    )["run_namespace"]
+                    with self.assertRaises(QAError) as err:
+                        ws.run_workspace_attempt(
+                            root, ns, allow_unverified_lineage=relaxed, fault_inject="after_export_lost_ack",
+                        )
+                    self.assertEqual(err.exception.code, "simulated_interrupt")
+                    staged = ws.inspect_workspace_run(root, ns)
+                    before = staged["attempts"][0]
+                    export = Path(before["export_path"]).read_bytes()
+                    with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
+                        if reconcile:
+                            rec = ws.reconcile_workspace_run(root, ns)
+                            self.assertEqual(rec["action"], "recovered_export_ack")
+                            self.assertEqual(rec["gate_exit_code"], expected)
+                            self.assertEqual(rec["gate_verdict"], verdict)
+                        for _ in range(2):
+                            # A different caller default must not reinterpret the original decision.
+                            result = ws.run_workspace_attempt(root, ns, allow_unverified_lineage=not relaxed)
+                            self.assertEqual(result["gate_exit_code"], expected)
+                            self.assertEqual(result["gate_verdict"], verdict)
+                            self.assertEqual(result["gate_verdict"], json.loads(export)["verdict"])
+                            self.assertEqual(result["export_sha256"], sha256_bytes(export))
+                            self.assertEqual(result["execution_count"], 1)
+                            self.assertEqual(result["checks_dispatched"], 0)
+                            self.assertEqual(result["attempt_id"], before["attempt_id"])
+                        self.assertEqual(ws.inspect_workspace_run(root, ns)["pin_count"], staged["pin_count"])
+
+    def test_real_observations_before_complete_are_held_without_repeating_either_check(self):
+        from qasensei_v2.profiles import installed_package
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            wheel, lock = _load_ledger_builder().build_ledger_wheel(root / "dist", variant="good")
+            digest = sha256_bytes(wheel.read_bytes())
+            fix = _make_fixture_oracle_and_plan(
+                root / "input", profile_id="installed-package/1",
+                allowed_effects=["offline_venv_install", "local_process_exec"],
+                expected_obs={"id": "$last_id", "text": "first entry"}, second_entry="second entry",
+                runtime_profile={
+                    "wheel_path": str(wheel), "lock_path": str(lock), "dist_name": "ledger-cli",
+                    "version": "1.0.0", "module_name": "ledger_cli", "entry_point": "ledger-cli",
+                    "expected_wheel_sha256": digest, "expected_wheel_size": wheel.stat().st_size,
+                },
+                subject_extra={"artifact": {"kind": "wheel", "platform": "any", "algorithm": "sha256",
+                                            "digest_scope": "wheel", "expected_sha256": digest}},
+            )
+            ns = ws.init_workspace_run(
+                root, repository_id="sample", native_run_id="interrupted",
+                oracle_path=str(fix["oracle_path"]), oracle_sha256=fix["oracle_sha256"],
+                plan_path=str(fix["plan_path"]), plan_sha256=fix["plan_sha256"],
+            )["run_namespace"]
+            with mock.patch.object(installed_package, "_run_subprocess", wraps=installed_package._run_subprocess) as calls:
+                with mock.patch.object(evidence, "_finalize_bundle", side_effect=SystemExit(71)) as finalize:
+                    with self.assertRaises(SystemExit):
+                        ws.run_workspace_attempt(root, ns)
+                completed = finalize.call_args.kwargs
+                self.assertEqual(completed["execution_phase"], "completed")
+                self.assertEqual([(c["id"], c["status"], c["observed"]["text"]) for c in completed["checks"]], [
+                    ("CHK-persist", "passed", "first entry"), ("CHK-second", "passed", "second entry"),
+                ])
+                bundle = Path(completed["out_bundle"])
+                self.assertFalse((bundle / "COMPLETE").exists())
+                self.assertTrue((bundle / "IN_PROGRESS").is_file())
+                before = calls.call_count
+                self.assertEqual([c.kwargs["role"] for c in calls.call_args_list if c.kwargs["role"].endswith(":show")],
+                                 ["check:CHK-persist:show", "check:CHK-second:show"])
+                for _ in range(2):
+                    rec = ws.reconcile_workspace_run(root, ns)
+                    self.assertEqual((rec["action"], rec["checks_dispatched"]), ("held", 0))
+                    with self.assertRaises(QAError) as err:
+                        ws.run_workspace_attempt(root, ns)
+                    self.assertEqual(err.exception.code, "attempt_held")
+                self.assertEqual(calls.call_count, before)
+                attempt = ws.inspect_workspace_run(root, ns)["attempts"][0]
+                self.assertEqual(attempt["execution_count"], 1)
+                self.assertIsNone(attempt["gate_exit_code"])
+                self.assertFalse(Path(attempt["export_path"]).exists())
+
+    def _stage_interrupted_v2_export(self, root, *, do_gate=True):
+        fix = _make_fixture_oracle_and_plan(root / "input")
+        ns = ws.init_workspace_run(
+            root, repository_id="sample", native_run_id="lost",
+            oracle_path=str(fix["oracle_path"]), oracle_sha256=fix["oracle_sha256"],
+            plan_path=str(fix["plan_path"]), plan_sha256=fix["plan_sha256"],
+        )["run_namespace"]
+        with self.assertRaises(QAError) as err:
+            ws.run_workspace_attempt(root, ns, do_gate=do_gate, fault_inject="after_export_lost_ack")
+        self.assertEqual(err.exception.code, "simulated_interrupt")
+        return ns, ws.run_directory(root, ns)
+
+    def _replace_fixture_pin(self, rdir, kind, raw):
+        digest = sha256_bytes(raw)
+        locator = f"artifacts/sha256/{digest}"
+        (rdir / locator).write_bytes(raw)
+        with closing(sqlite3.connect(rdir / ws.INDEX_DB_REL)) as conn, conn:
+            changed = conn.execute("UPDATE pins SET sha256=?, locator=? WHERE kind=?", (digest, locator, kind))
+            self.assertEqual(changed.rowcount, 1)
+
+    def test_recovery_binds_verified_report_bytes_to_the_independent_pin(self):
+        for matching in (False, True):
+            with self.subTest(matching=matching), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ns, rdir = self._stage_interrupted_v2_export(root)
+                attempt = ws.inspect_workspace_run(root, ns)["attempts"][0]
+                report_path = Path(attempt["report_path"])
+                export_path = Path(attempt["export_path"])
+                # Both forms parse to the same object. The export names the exact
+                # published bytes, while the separate report pin may still disagree.
+                raw = report_path.read_bytes() + b"\n"
+                report_path.write_bytes(raw)
+                exported = json.loads(export_path.read_bytes())
+                exported["report_ref"].update(sha256=sha256_bytes(raw), bytes=len(raw))
+                export_path.write_bytes(canon(exported))
+                self._replace_fixture_pin(rdir, "export_sha256", export_path.read_bytes())
+                if matching:
+                    self._replace_fixture_pin(rdir, "report_sha256", raw)
+                with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
+                    result = ws.reconcile_workspace_run(root, ns)
+                self.assertEqual(result["checks_dispatched"], 0)
+                stored = ws.inspect_workspace_run(root, ns)["attempts"][0]
+                if matching:
+                    self.assertEqual(result["action"], "recovered_export_ack")
+                    self.assertEqual(stored["report_sha256"], sha256_bytes(raw))
+                else:
+                    self.assertEqual(result["action"], "held")
+                    self.assertIsNone(stored["report_sha256"])
+
+    def test_gate_schema_must_match_the_plan_on_recovery_and_replay(self):
+        for schema, replay in ((None, False), ("sensei.qa.gate/1.0", False), ("unknown", True)):
+            with self.subTest(schema=schema, replay=replay), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ns, rdir = self._stage_interrupted_v2_export(root)
+                if replay:
+                    self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "recovered_export_ack")
+                with closing(sqlite3.connect(rdir / ws.INDEX_DB_REL)) as conn:
+                    locator, = conn.execute("SELECT locator FROM pins WHERE kind='gate_sha256'").fetchone()
+                gate = json.loads((rdir / locator).read_bytes())
+                if schema is None:
+                    del gate["schema"]
+                else:
+                    gate["schema"] = schema
+                self._replace_fixture_pin(rdir, "gate_sha256", canon(gate))
+                with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
+                    result = ws.reconcile_workspace_run(root, ns)
+                    self.assertEqual((result["action"], result["checks_dispatched"]), ("held", 0))
+                    with self.assertRaises(QAError) as err:
+                        ws.run_workspace_attempt(root, ns)
+                    self.assertEqual(err.exception.code, "attempt_held")
+
+    def test_lost_ack_missing_gate_or_replaced_files_hold_but_explicit_skip_survives(self):
+        for case in ("missing_gate", "missing_pin", "missing_report_pin", "partial", "legacy_partial",
+                     "report", "export", "skip", "after_ack", "legacy_gate", "ambiguous_ack"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ns, rdir = self._stage_interrupted_v2_export(root, do_gate=case != "skip")
+                view = ws.inspect_workspace_run(root, ns)
+                if case in ("after_ack", "legacy_gate", "ambiguous_ack"):
+                    self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "recovered_export_ack")
+                if case in ("legacy_gate", "ambiguous_ack", "legacy_partial"):
+                    conn = sqlite3.connect(rdir / ws.INDEX_DB_REL)
+                    try:
+                        conn.execute("DELETE FROM pins WHERE kind='gate_sha256'")
+                        if case != "legacy_gate":
+                            conn.execute("DELETE FROM pins WHERE kind IN ('export_sha256','report_sha256')")
+                        if case == "legacy_partial":
+                            Path(view["attempts"][0]["export_path"]).unlink()
+                        elif case == "ambiguous_ack":
+                            conn.execute("UPDATE attempts SET gate_exit_code=NULL, gate_verdict=NULL")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                elif case in ("missing_gate", "missing_pin", "missing_report_pin", "after_ack"):
+                    conn = sqlite3.connect(rdir / ws.INDEX_DB_REL)
+                    try:
+                        if case in ("missing_gate", "after_ack"):
+                            locator, = conn.execute("SELECT locator FROM pins WHERE kind='gate_sha256'").fetchone()
+                            (rdir / locator).unlink()
+                        elif case == "missing_report_pin":
+                            conn.execute("DELETE FROM pins WHERE kind='report_sha256'")
+                            conn.commit()
+                        else:
+                            conn.execute("DELETE FROM pins WHERE kind IN ('gate_sha256','gate_skipped')")
+                            conn.commit()
+                            self.assertEqual(conn.execute(
+                                "SELECT COUNT(*) FROM pins WHERE kind IN ('gate_sha256','gate_skipped')"
+                            ).fetchone()[0], 0)
+                    finally:
+                        conn.close()
+                elif case == "partial":
+                    Path(view["attempts"][0]["export_path"]).unlink()
+                elif case in ("report", "export"):
+                    path = Path(view["attempts"][0][case + "_path"])
+                    path.write_bytes(path.read_bytes() + b" ")  # Semantically identical, different bytes.
+                with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
+                    rec = ws.reconcile_workspace_run(root, ns)
+                    self.assertEqual(rec["checks_dispatched"], 0)
+                    if case == "legacy_gate":
+                        self.assertEqual(rec["action"], "verified_replayable")
+                        for _ in range(2):
+                            self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "verified_replayable")
+                            self.assertEqual(ws.run_workspace_attempt(root, ns)["gate_exit_code"], 2)
+                    elif case == "skip":
+                        self.assertEqual(rec["action"], "recovered_export_ack")
+                        self.assertIsNone(ws.run_workspace_attempt(root, ns)["gate_exit_code"])
+                    else:
+                        self.assertEqual(rec["action"], "held")
+                        with self.assertRaises(QAError) as err:
+                            ws.run_workspace_attempt(root, ns)
+                        self.assertEqual(err.exception.code, "attempt_held")
+
+    def test_workspace_rejects_replaced_inputs_before_dispatch(self):
+        with self.assertRaises(QAError):
+            ws._extract_expected_artifact_sha({"subject": {"artifact": {"expected_sha256": "bad"}}})
+        with self.assertRaises(QAError) as err:
+            ws._extract_expected_artifact_sha({"subject": {"artifact": {"expected_sha256": "a" * 64},
+                                                           "artifact_sha256": "b" * 64}})
+        self.assertEqual(err.exception.code, "artifact_pin_mismatch")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fix = _make_fixture_oracle_and_plan(
+                root / "input", subject_extra={"artifact": {"expected_sha256": "a" * 64}},
+            )
+            build = root / "build.json"
+            build.write_bytes(canon({"id": "approved"}))
+            ns = ws.init_workspace_run(
+                root, repository_id="sample", native_run_id="pins", build_receipt_path=str(build),
+                oracle_path=str(fix["oracle_path"]), oracle_sha256=fix["oracle_sha256"],
+                plan_path=str(fix["plan_path"]), plan_sha256=fix["plan_sha256"],
+            )["run_namespace"]
+            with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("dispatched")):
+                for kwargs, reason in (
+                    ({"expected_artifact_sha256": "b" * 64}, "artifact_pin_mismatch"),
+                    ({"build_receipt": {"id": "replacement"}}, "build_receipt_mismatch"),
+                ):
+                    with self.assertRaises(QAError) as err:
+                        ws.run_workspace_attempt(root, ns, **kwargs)
+                    self.assertEqual(err.exception.code, reason)
+                build.write_bytes(canon({"id": "replacement"}))
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns)
+                self.assertEqual(err.exception.code, "build_receipt_mismatch")
+                build.unlink()
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns)
+                self.assertEqual(err.exception.code, "missing_native_state")
+                build.write_bytes(canon({"id": "approved"}))
+                fix["oracle_path"].write_bytes(fix["oracle_bytes"] + b" ")
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns)
+                self.assertEqual(err.exception.code, "oracle_digest_mismatch")
+                fix["oracle_path"].unlink()
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns)
+                self.assertEqual(err.exception.code, "missing_native_state")
+                self.assertEqual(ws.inspect_workspace_run(root, ns)["attempts"][0]["execution_count"], 0)
 
     def test_adopt_non_destructive_and_rollback_preserves_original(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -103,7 +103,16 @@ qa-sensei workspace-verify-export --export export.json --export-sha256 <sha256> 
 
 - **Completed verified observations are reused:** Replaying `workspace-run` on an acknowledged attempt verifies the retained bundle and export and returns exact receipts with `checks_dispatched: 0`.
 - **Interrupted before finalize / export / lost ack:** `workspace-reconcile` detects the valid `COMPLETE` bundle or existing verified export and completes locally with `checks_dispatched: 0`.
-- **Interrupted during check (`IN_PROGRESS`, no `COMPLETE`):** Transitions to `unknown` / `hold` (never silently reruns). When a native cleanup journal is supplied, delegates cleanup to `installed-package/1` or `container-service/1` reconcilers.
+  The writer records the original gate decision (or an explicit `--no-gate`) and
+  the expected export and report digests before publishing either file. Recovery
+  verifies those pins and the native bundle. A missing decision, mismatched
+  transfer or incomplete publication holds the attempt, including ambiguous
+  interrupted exports from older writers. Replay cannot change the original
+  decision by changing lineage options or omitting formal results. A staged
+  receipt without transfer pins or published files is ready for its first export.
+  A legacy gate can be read back repeatedly from its single confirmed decision
+  event. Multiple gate events for one attempt and revision are ambiguous and hold.
+- **Interrupted during check (`IN_PROGRESS`, no `COMPLETE`):** Transitions to `unknown` / `hold` (never silently reruns). This includes observations recorded by a real runner before the bundle is finalized. When a native cleanup journal is supplied, delegates cleanup to `installed-package/1` or `container-service/1` reconcilers.
 - **Missing or corrupt native state:** Holds explicitly even if the SQLite index records a prior pass.
 - **Changed oracle, plan, subject, candidate, or artifact pin:** Refused unless explicitly rebound via `workspace-new-attempt --authorization-ref <id>`, which assigns a new `attempt_id` and `native_operation_id` while retaining the previous attempt as `superseded`.
 - **Quiescent backup / cold verification:** `workspace-backup` checkpoints WAL and uses `sqlite3.Connection.backup()` into `DELETE` journal mode (zero `-wal`/`-shm`/`-journal` sidecars), marking the replica `read_only_replica` / `inspect_only` / `offline_archive`. Read-only verification on an independent second host via `workspace-verify-export` executes zero checks.
