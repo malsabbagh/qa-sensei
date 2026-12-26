@@ -196,6 +196,14 @@ class ArchitectureDesign(unittest.TestCase):
         self.assertEqual(pre["obligation_id"], obligation(self.base, self.base["rules"][0]))
         self.assertFalse(oracle["inventory"]["criteria"][0]["waivable"])
         self.assertTrue(all(c["comparator"] == "exact_json" for c in oracle["checks"]))
+        probes = {c["check_id"]: c for c in oracle["checks"] if c["check_id"].startswith("INT-")}
+        self.assertEqual(set(probes), {"INT-Cold", "INT-Landed"})
+        mapping_id = digest([digest(self.base), self.mapping["mappings"][0]])
+        for probe in probes.values():
+            self.assertEqual([a["action"] for a in probe["actions"]], ["assert_json"])
+            self.assertEqual(len(probe["setup"]["boundary_assertions"]), 1)
+            self.assertIs(probe["setup"]["preserves_unrelated_data"], False)
+            self.assertIn("approved mapping " + mapping_id, probe["setup"]["setup_steps"])
 
     def test_drift_forces_new_approval(self):
         for change in (
