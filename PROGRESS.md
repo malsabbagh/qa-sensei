@@ -2,6 +2,13 @@
 
 This is an alpha source component.
 
+## Accounting checker qualification (#59, #78)
+
+The [offline accounting pilot](docs/staged-qa-planning.md#independent-accounting-control)
+crosses an independently encoded Z3 conservation check with installed good and
+faulty applications. It retains the native counterexample and the separate
+runtime witness. Fixture-only approvals remain distinct from independent
+review of a live project translation.
 ## Integration phase coverage (#57, #76)
 
 The stage validator and native compiler now check the required boundaries in

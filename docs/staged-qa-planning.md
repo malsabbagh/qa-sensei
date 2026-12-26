@@ -109,6 +109,43 @@ A landed-only plan is legal when its declared scope is `landed`. With
 mapping digest in frozen setup metadata. Its cold CLI probe makes one JSON
 observation per phase. The mapping identifier is never a runtime command.
 
+## Independent accounting control
+
+Use a fresh standalone QA wheel environment and an externally pinned Z3 4.13.4
+executable. Run the script from the extracted source distribution root (where
+`tests/` and `fixtures/ledger-cli-v2/` are co-located; `MANIFEST.in` includes
+both). The output directory must be new so an earlier result cannot be reused.
+The checker stays outside the QA runtime and no model or Manager process is
+needed.
+
+```sh
+python -I /path/to/source/tests/qualify_formal_accounting.py \
+  --z3 "$Z3_EXECUTABLE" --z3-sha256 "$TRUSTED_Z3_EXECUTABLE_SHA256" \
+  --out "$NEW_OUTPUT_DIRECTORY"
+```
+
+The fixture pins the ledger conservation requirement and two translations
+before building either wheel. It checks a nonzero legal transfer, then asks Z3
+for a violation over integer balances. Read the saved SMT-LIB input and solver
+output alongside each frozen plan, native result, receipt, export and gate.
+For a transfer of 4 from 10 to 5, debit and credit must produce 6 and 9.
+The missing-credit implementation returns 6 and 5 with exit zero.
+Each runtime check binds a clean local Git candidate. Its commit, tree and
+diff must match the build, and its subject and oracle must match the proof.
+The two faults must produce separate gate reasons even when both occur.
+
+| Accounting model | Installed wheel | Expected gate |
+| --- | --- | --- |
+| Conserves the total | Good | 0 |
+| Conserves the total | Missing credit | 1 for the runtime check |
+| Missing credit | Good | 1 for the checker counterexample |
+| Missing credit | Missing credit | 1 for both failures |
+
+With both the passing model and good runtime fixed, omit or swap one proof
+identity at a time. Each of those four cases must return 2 with only the
+corresponding mismatch. The test-only approval and local build fixtures do
+not establish independent human approval, CodeSensei attestation, or
+correspondence between an abstract model and an implementation.
 ## Real installed-wheel live qualification receipt (`#58`, `#76`, `#77`, `#78`)
 
 Executed on December 25, 2026 in a fresh isolated virtual environment outside
