@@ -57,12 +57,27 @@ write, restart and subsequent persisted read. A preliminary read may record
 the prior state. It cannot satisfy a named persistence assertion, even with a
 valid later read in the same scenario. A new write starts a new cycle.
 
+The restart rule matches the case-insensitive substrings `persist`, `durab`,
+`restart`, `storage` and `datastore` in a selected obligation. Include one
+of these in a durability obligation. A name like `survive_new_process` alone
+does not require a restart. A caller can also explicitly require a restart
+for every scenario through the validator API.
+
 Give each scenario a unique ID and each step a unique ID within its scenario.
-List one distinct boundary assertion per observation in step order. For more
-than one selected boundary, use the exact obligation names as the corresponding
-assertions in every phase. Each scenario criterion must appear on a read.
-Step criteria outside the scenario are refused. Native compilation separately
-checks whether the selected profile can execute the proposed actions.
+List one distinct boundary assertion per observation in step order, including
+each preliminary `assert_json`. A single selected boundary can use descriptive
+assertions. With multiple boundaries each assertion must name a selected
+obligation exactly. Scenarios can cover different subsets in the same phase.
+The validator reports missing obligations by phase and unselected names by
+scenario. Each scenario criterion must appear on a read. Step criteria outside
+the scenario are refused. Native compilation separately checks whether the
+selected profile can execute the proposed actions.
+
+A landed-only plan is legal when its declared scope is `landed`. With
+`--require-landed` an omitted pre-merge or landed phase is reported as
+`missing_landed_scenario`. The architecture fixture records the approved
+mapping digest in frozen setup metadata. Its cold CLI probe makes one JSON
+observation per phase. The mapping identifier is never a runtime command.
 
 ## Real installed-wheel live qualification receipt (`#58`, `#76`, `#77`, `#78`)
 

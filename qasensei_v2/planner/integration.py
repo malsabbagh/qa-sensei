@@ -112,7 +112,9 @@ SYSTEM_PROMPT = (
     "Use unique step IDs per scenario. Every scenario criterion must have a read step. "
     "Emit exactly one different boundary_assertion in order for each c_store_reconnect_read, "
     "ui_reopen, assert_persisted, assert_json or assert_unrelated_preserved step. "
-    "When multiple boundaries are requested, use each exact boundary_obligation as an assertion in each phase. "
+    "Include even preliminary assert_json observations. When multiple boundaries are requested, "
+    "use only exact boundary_obligation names as assertions. Scenarios may divide the obligations "
+    "within a phase, but each phase must cover all of them. "
     "For installed-package/1 persistence use write_note, restart_service and assert_persisted. "
     "Add assert_unrelated_preserved to test preservation of a separate seeded row. "
     "For persistence/restart obligations include write_note/c_store_write/ui_save BEFORE "
@@ -268,7 +270,8 @@ def validate_integration_plan(
         raise QAError("applicable integration plan requires at least one scenario", code="invalid_integration_plan")
 
     seen_scenarios = set()
-    covered = {}
+    selected = frozenset(obligations)
+    remaining: dict[str, set[str]] = {}
     stages = {"pre_merge", "landed"} if plan["stage_scope"] == "both" else {plan["stage_scope"]}
     for idx, sc in enumerate(scenarios):
         if not isinstance(sc, dict) or set(sc.keys()) != _SCENARIO_KEYS:
@@ -323,22 +326,32 @@ def validate_integration_plan(
                         code="unknown_criterion_id",
                     )
 
-        # A single boundary is unambiguous. For several, bind exact names, never guess by position.
+        # A single boundary can have several descriptive assertions. With more
+        # than one selected, each observation must name a particular obligation.
         assertions = sc["boundary_assertions"]
         if not _names(assertions):
             raise QAError("empty or duplicate boundary assertion", code="unresolved_integration_scenario")
-        assigned = obligations if len(obligations) <= 1 else set(obligations).intersection(assertions)
-        if obligations and not assigned:
-            raise QAError("scenario lacks a selected boundary", code="unresolved_integration_obligations")
+        assigned = selected if len(selected) <= 1 else frozenset(assertions)
         _validate_observations(sc, assigned, require_persistence_restart)
-        covered.setdefault(sc["stage"], set()).update(assigned)
+        if assigned - selected:
+            raise QAError(
+                f"scenario '{sc['scenario_id']}' names unselected boundaries {sorted(assigned - selected)}",
+                code="unresolved_integration_obligations",
+            )
+        remaining.setdefault(sc["stage"], set(selected)).difference_update(assigned)
 
-    if require_landed_scenario and "landed" not in covered:
-        raise QAError("missing required landed scenario", code="missing_landed_scenario")
-    if set(covered) != stages or (require_landed_scenario and "pre_merge" not in covered):
+    if require_landed_scenario:
+        absent = {"pre_merge", "landed"}.difference(remaining)
+        if absent:
+            raise QAError(f"both phases required, missing {sorted(absent)}", code="missing_landed_scenario")
+    if set(remaining) != stages:
         raise QAError("scenarios must cover the exact requested phases", code="unresolved_integration_scenario")
-    if any(set(obligations) != values for values in covered.values()):
-        raise QAError("missing mandatory boundary in a phase", code="unresolved_integration_obligations")
+    for phase, missing in remaining.items():
+        if missing:
+            raise QAError(
+                f"phase '{phase}' lacks mandatory boundaries {sorted(missing)}",
+                code="unresolved_integration_obligations",
+            )
 
     return deepcopy(plan)
 

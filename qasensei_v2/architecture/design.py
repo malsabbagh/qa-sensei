@@ -86,6 +86,8 @@ def _project(base, rule, item, catalog):
                                     "fails_when": "Adapter is required for the core operation"},
         "preserves_unrelated_data": False, "evidence_types": ["cli_json_stdout"],
     } for name, stage in (("Cold", "pre_merge"), ("Landed", "landed"))]
+    # Bind the approved mapping to frozen setup metadata. Only the allowlisted
+    # CLI JSON probe below is dispatched. The digest is never a second assertion.
     integration = validate_integration_plan({
         "schema": INTEGRATION_PLAN_SCHEMA, "story_id": oid, "applicability": "applicable",
         "not_applicable_reason": None, "parent_artifact_digest": ver["artifact_digest"],
@@ -103,7 +105,7 @@ def _project(base, rule, item, catalog):
     }
     return compile_plans_to_native(
         subject=subject, acceptance_output=acc, verification_output=ver, integration_output=integ,
-        catalog=catalog, obligation_id=oid, scope="story", stage="pre_merge",
+        catalog=catalog, obligation_id=oid, scope="story", stage="pre_merge", require_landed_scenario=True,
         check_overrides={k: override for k in ("CoreCLI", "INT-Cold", "INT-Landed")},
     )
 
