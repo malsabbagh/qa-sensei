@@ -550,38 +550,85 @@ def _verify_native_retry(directory, plan, provenance, oracle, rule, mode, reques
     trace_results = []
     for spec, check in zip(plan["checks"], receipt["checks"], strict=True):
         expected = spec["expected"]
-        stderr_ref = check.get("stderr")
+        stderr_ref = check.get("stderr") if isinstance(check, dict) else None
+        stdout_ref = check.get("stdout") if isinstance(check, dict) else None
         raw_trace = None
-        if isinstance(stderr_ref, dict) and isinstance(stderr_ref.get("path"), str):
-            raw_bytes = read_regular(bundle / stderr_ref["path"])
-            require(sha256_bytes(raw_bytes) == stderr_ref.get("sha256"), "stderr trace digest mismatch")
-            text = raw_bytes.decode("utf-8", "replace").strip()
-            if text:
-                raw_trace = loads_strict(text)
-        tr = validate_trace(
-            raw_trace,
-            expected_request_id=request_id,
-            expected_operation=rp["operation"],
-            expected_dependency=rp["dependency"],
-            expected_mode=mode,
-            expected_control_kind=mode_spec["control_kind"],
-            expected_final_status=mode_spec["expected_final_status"],
-            limit=rp["max_total_attempts"],
-        )
+        trace_error = None
+        if stderr_ref is not None:
+            if not (isinstance(stderr_ref, dict) and isinstance(stderr_ref.get("path"), str)
+                    and isinstance(stderr_ref.get("sha256"), str)):
+                trace_error = "invalid_stderr_ref"
+            else:
+                raw_bytes = read_regular(bundle / stderr_ref["path"])
+                require(sha256_bytes(raw_bytes) == stderr_ref["sha256"], "stderr trace digest mismatch")
+                try:
+                    text = raw_bytes.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    trace_error = "malformed_trace_encoding"
+                else:
+                    if text:
+                        try:
+                            raw_trace = loads_strict(text)
+                        except QAError:
+                            trace_error = "malformed_trace_json"
+        if trace_error is not None:
+            tr = {
+                "status": "incomplete",
+                "reason": trace_error,
+                "basis": "runtime_observed_count",
+                "request_id": request_id,
+                "control_kind": mode_spec["control_kind"],
+                "failure_mode": mode,
+                "observed_attempts": None,
+                "limit": rp["max_total_attempts"],
+                "reached_dependency": False,
+                "completed": False,
+                "final_status": None,
+                "trace_sha256": None,
+                "obligations": {"budget": "incomplete", "owner": "unverified", "jitter": "unverified"},
+            }
+        else:
+            tr = validate_trace(
+                raw_trace,
+                expected_request_id=request_id,
+                expected_operation=rp["operation"],
+                expected_dependency=rp["dependency"],
+                expected_mode=mode,
+                expected_control_kind=mode_spec["control_kind"],
+                expected_final_status=mode_spec["expected_final_status"],
+                limit=rp["max_total_attempts"],
+            )
         trace_results.append(tr)
-        complete_stdout = (check["exit_code"] == 0 and not check["timeout"] and not check["output_capped"]
-                           and check["reported_status"] == "passed"
-                           and set(check["observed"].keys()) == set(expected.keys()))
+        observed = check.get("observed") if isinstance(check, dict) else None
+        stdout_error = None
+        complete_stdout = (
+            isinstance(check, dict)
+            and check.get("exit_code") == 0
+            and not check.get("timeout")
+            and not check.get("output_capped")
+            and check.get("reported_status") == "passed"
+            and isinstance(observed, dict)
+            and set(observed.keys()) == set(expected.keys())
+        )
         if complete_stdout:
-            stdout_bytes = read_regular(bundle / check["stdout"]["path"])
-            stdout_obj = loads_strict(stdout_bytes)
-            complete_stdout = canon(stdout_obj) == canon(check["observed"])
+            if not (isinstance(stdout_ref, dict) and isinstance(stdout_ref.get("path"), str)):
+                complete_stdout = False
+                stdout_error = "invalid_stdout_ref"
+            else:
+                try:
+                    stdout_bytes = read_regular(bundle / stdout_ref["path"])
+                    stdout_obj = loads_strict(stdout_bytes)
+                    complete_stdout = canon(stdout_obj) == canon(observed)
+                except QAError:
+                    complete_stdout = False
+                    stdout_error = "malformed_stdout_json"
 
         if tr["status"] == "incomplete" or not complete_stdout:
-            status, reason = "incomplete", tr["reason"] or "missing_mandatory_observation"
+            status = "incomplete"
+            reason = tr["reason"] or stdout_error or "missing_mandatory_observation"
         elif tr["status"] == "failed" and is_witnessed_mismatch(check):
             status, reason = "failed", "expected_mismatch"
-        elif tr["status"] == "passed" and check["status"] == "passed" and canon(expected) == canon(check["observed"]):
+        elif tr["status"] == "passed" and check.get("status") == "passed" and canon(expected) == canon(observed):
             status, reason = "passed", None
         else:
             status, reason = "incomplete", "inconsistent_verdict"
@@ -591,7 +638,7 @@ def _verify_native_retry(directory, plan, provenance, oracle, rule, mode, reques
             "status": status,
             "reason": reason,
             "expected": expected,
-            "observed": check["observed"] if complete_stdout else None,
+            "observed": observed if complete_stdout else None,
             "trace": tr,
         })
     states = {c["status"] for c in check_results}

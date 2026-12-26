@@ -96,7 +96,7 @@ def _installed_observations(sc: dict, override: dict) -> tuple[list[dict], dict]
             limit = expected.get("limit") if isinstance(expected, dict) else None
             if (isinstance(expected, dict) and expected.get("failure_mode") == mode
                     and expected.get("basis") == "runtime_observed_count"
-                    and type(limit) is int and limit >= 1):
+                    and type(limit) is int and 1 <= limit <= 1_000_000):
                 args = ["run", "--mode", mode, "--request-id", "template", "--limit", str(limit)]
         if not args or not isinstance(expected, dict) or not expected or sc["preserves_unrelated_data"]:
             _unresolved(sc, "a registered JSON probe with exact operator expectations is required")
