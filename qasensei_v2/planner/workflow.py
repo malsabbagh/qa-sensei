@@ -1387,13 +1387,19 @@ def _persist_stage_manifest_and_artifact(
             raise reconciliation_required(sid, "returned_outcome_binding_mismatch",
                                           attempt_id=attempt.attempt_id)
         attempt.complete(art, mf_obj)
-    _mkdir_p_0700(mf_path.parent)
-    for name, path in _stage_projections(out_path, sid).items():
-        content = canon(mf_obj) if name == "manifest" else art_bytes
-        safe_path = check_path_no_symlink(str(out_path), path.relative_to(out_path).as_posix())
-        if not os.path.lexists(safe_path) or read_regular(safe_path, limit=CAP) != content:
-            write_atomic(safe_path, content, mode=0o600)
-    fsync_dir(str(mf_path.parent))
+    try:
+        _mkdir_p_0700(mf_path.parent)
+        for name, path in _stage_projections(out_path, sid).items():
+            content = canon(mf_obj) if name == "manifest" else art_bytes
+            safe_path = check_path_no_symlink(str(out_path), path.relative_to(out_path).as_posix())
+            if not os.path.lexists(safe_path) or read_regular(safe_path, limit=CAP) != content:
+                write_atomic(safe_path, content, mode=0o600)
+        fsync_dir(str(mf_path.parent))
+    except (OSError, QAError) as exc:
+        # Publication trouble cannot revoke the already committed provider
+        # outcome. Keep the native record and expose deliberate reconciliation.
+        raise reconciliation_required(sid, "projection_publication_incomplete",
+                                      attempt_id=art["attempt_id"]) from exc
     if workspace_root is not None and workspace_run_namespace is not None:
         from .. import workspace as _ws
 
@@ -1475,6 +1481,7 @@ def _load_resumable_stages(root, operation_id):
     native = is_native_run(root, operation_id)
     manifests = {}
     stages = root / "stages"
+    ids = set()
     if os.path.lexists(stages):
         if stages.is_symlink() or not stages.is_dir():
             raise QAError("Invalid planner stages directory.", code="unsafe_path")
@@ -1484,6 +1491,7 @@ def _load_resumable_stages(root, operation_id):
             if not path.is_dir():
                 continue
             sid = _safe_stage_dir_id(path.name)
+            ids.add(sid)
             latest_path, record = latest_attempt(root, sid)
             if record is None:
                 continue
@@ -1509,7 +1517,6 @@ def _load_resumable_stages(root, operation_id):
                           code="digest_mismatch", details={"stage_id": sid})
         manifests[sid] = {**entry, "projections": {k: sha256_bytes(v) for k, v in raw.items()}}
 
-    ids = {p.name for p in stages.iterdir() if p.is_dir()} if stages.is_dir() else set()
     ids.update(p.name[6:-5] for p in root.glob("stage-*.json"))
     for sid in sorted(ids - set(manifests)):
         _safe_stage_dir_id(sid)
@@ -1702,7 +1709,9 @@ def run_planning_workflow(
             raise QAError("resume=True requires out_dir or stage_dir", code="invalid_arguments")
         stage_checkpoints, native_source = _load_resumable_stages(eff_stage_dir, operation_id)
         if out_path is not None and not source_is_writer:
-            destination, _ = _load_resumable_stages(out_path, operation_id)
+            destination, native_destination = _load_resumable_stages(out_path, operation_id)
+            if native_destination:
+                raise reconciliation_required(None, "projection_destination_is_native_run")
             # A separate destination is a projection, not another writer for
             # an admitted attempt. Refuse to overwrite an independent history.
             for sid, entry in destination.items():

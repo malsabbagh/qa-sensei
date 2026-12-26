@@ -216,8 +216,12 @@ class StageAttempt:
     def attempt_id(self):
         return self.intent["attempt_id"]
 
+    @staticmethod
+    def _serialized(body):
+        return canon({**body, "record_sha256": normalized_sha(body)})
+
     def _write(self, body, *, replace):
-        data = canon({**body, "record_sha256": normalized_sha(body)})
+        data = self._serialized(body)
         if len(data) > ATTEMPT_CAP:
             raise reconciliation_required(body["binding"]["stage_id"], "attempt_record_too_large",
                                           attempt_id=self.attempt_id)
@@ -232,5 +236,21 @@ class StageAttempt:
             self.started = True
 
     def complete(self, artifact, manifest):
-        self._write({**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest},
-                    replace=self.started)
+        completed = {**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest}
+        try:
+            existing = read_regular(str(self.path), limit=ATTEMPT_CAP)
+        except FileNotFoundError:
+            # Local no-send outcomes (including explicit prior reuse) can be
+            # committed without ever manufacturing a dispatch intent.
+            if self.started or (self.intent["replay_source"] is None and artifact["route"]["calls"]):
+                raise reconciliation_required(self.intent["binding"]["stage_id"], "dispatch_intent_missing",
+                                              attempt_id=self.attempt_id) from None
+            self._write(completed, replace=False)
+            return
+        if existing == self._serialized(completed):
+            _sync_run_ancestry(self.path.parent, self.root)
+        elif existing == self._serialized(self.intent):
+            self._write(completed, replace=True)
+        else:
+            raise reconciliation_required(self.intent["binding"]["stage_id"], "attempt_completion_conflict",
+                                          attempt_id=self.attempt_id)

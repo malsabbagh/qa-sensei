@@ -176,6 +176,31 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                         if expected_before:
                             self.assertIn("acceptance", output["reused_stages"])
 
+    def test_run_directory_with_no_stages_is_a_safe_presend_resume(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "no-stage"
+            with patch.object(attempts.StageAttempt, "before_send", side_effect=OSError("before any stage write")):
+                with self.assertRaisesRegex(OSError, "before any stage write"):
+                    _run(path, _fake_transport([]))
+            self.assertTrue((path / attempts.RUN_FILE).is_file())
+            self.assertFalse((path / "stages").exists())
+            recovered = self._child(path, "none", resume=True)
+            self.assertEqual(recovered["status"], "completed")
+            self.assertEqual(self._calls(path), [ACCEPTANCE, VERIFICATION, INTEGRATION])
+
+    def test_separate_projection_cannot_populate_another_native_writer(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "original"
+            destination = source.with_name("native-destination")
+            self._child(source, "none")
+            self._child(destination, "before_intent", want=73)
+            calls = []
+            with self.assertRaises(QAError) as exc:
+                _run(destination, _fake_transport(calls), resume=True, stage_dir=source)
+            self.assertEqual(exc.exception.details["reason"], "projection_destination_is_native_run")
+            self.assertEqual(calls, [])
+            self.assertFalse((destination / "stage-acceptance.json").exists())
+
     def test_lost_response_in_other_roles_holds_before_dependent_calls(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -205,10 +230,10 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                     raise OSError("interrupted at acceptance manifest write")
                 return original(filename, *args, **kwargs)
 
-            with patch.object(workflow, "write_atomic", interrupted), self.assertRaisesRegex(
-                OSError, "interrupted at acceptance manifest write"
-            ):
+            with patch.object(workflow, "write_atomic", interrupted), self.assertRaises(QAError) as refusal:
                 _run(path, _fake_transport(calls))
+            self.assertEqual(refusal.exception.details["reason"], "projection_publication_incomplete")
+            self.assertIsInstance(refusal.exception.__cause__, OSError)
             self.assertTrue(art.is_file())
             self.assertFalse(mf.exists())
             artifact = art.read_bytes()
@@ -373,6 +398,40 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             resumed = _run(fresh, _fake_transport(calls), resume=True, operation_id="later-op")
             self.assertEqual(resumed["stage_outputs"], initial["stage_outputs"])
             self.assertEqual([row["schema"] for row in calls], [ACCEPTANCE, VERIFICATION, INTEGRATION])
+
+    def test_prior_stage_identity_mismatch_is_refused_without_dispatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            previous = Path(td) / "previous"
+            _run(previous, _fake_transport([]))
+            manifest, artifacts = workflow.load_prior_workflow_artifacts(previous / "workflow-manifest.json")
+            artifacts["acceptance"] = artifacts["verification"]
+            calls = []
+            with self.assertRaises(QAError) as exc:
+                _run(previous.with_name("new"), _fake_transport(calls), operation_id="fresh-op",
+                     prior_manifest=manifest, prior_artifacts=artifacts)
+            self.assertEqual(exc.exception.code, "stage_mismatch")
+            self.assertEqual(calls, [])
+
+    def test_completion_reentry_is_byte_idempotent_with_and_without_dispatch_intent(self):
+        original = attempts.StageAttempt.complete
+        calls = []
+        touched = []
+
+        def repeated(attempt, artifact, manifest):
+            original(attempt, artifact, manifest)
+            frozen = attempt.path.read_bytes()
+            original(attempt, artifact, manifest)
+            self.assertEqual(attempt.path.read_bytes(), frozen)
+            touched.append(attempt.started)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(attempts.StageAttempt, "complete", repeated):
+            original_out = Path(td) / "sent"
+            _run(original_out, _fake_transport(calls))
+            prior, artifacts = workflow.load_prior_workflow_artifacts(original_out / "workflow-manifest.json")
+            _run(original_out.with_name("imported"), _fake_transport(calls), operation_id="import-op",
+                 prior_manifest=prior, prior_artifacts=artifacts)
+            self.assertEqual([call["schema"] for call in calls], [ACCEPTANCE, VERIFICATION, INTEGRATION])
+            self.assertEqual(touched, [True, True, True, False, False, False])
 
     def test_profile_change_after_completed_generation_does_not_replace_history(self):
         with tempfile.TemporaryDirectory() as td:
