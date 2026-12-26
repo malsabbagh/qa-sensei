@@ -40,6 +40,7 @@ from .common import (
     write_exclusive,
 )
 from . import provenance
+from .oracle import PLAN_SCHEMA
 
 MARKER_SCHEMA = "sensei.qa.marker/2.0"
 RECEIPT_SCHEMA = "sensei.qa.receipt/2.0"
@@ -181,6 +182,13 @@ def _normalize_plan_checks(plan):
                 details={"consumer_id": cid, "missing_prerequisite_ids": missing},
             )
         seen.add(cid)
+    # Bound v2 plans declare an inventory. Legacy check-only inputs may omit it.
+    # Compare membership, since execution order can differ from inventory order.
+    if plan.get("schema") == PLAN_SCHEMA or "check_ids" in plan:
+        inventory = plan.get("check_ids")
+        if (not isinstance(inventory, list) or len(inventory) != len(seen)
+                or not all(isinstance(cid, str) for cid in inventory) or set(inventory) != seen):
+            raise QAError("check_ids must list each plan check exactly once", code="invalid_plan")
     return checks
 
 

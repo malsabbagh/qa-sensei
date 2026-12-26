@@ -10,8 +10,10 @@ both in the same obligation and declare the writer as a prerequisite. Every
 named input needs a source check and a matching output from that check.
 
 The `checks` list preserves execution order. The `check_ids` inventory stays
-sorted. Rebind and rerun a plan that reads before its prerequisite. Dispatch
-and offline verification refuse that plan without rewriting pinned evidence.
+sorted and must include each selected check exactly once. Multiple references
+to a producer require a single execution of that check. Rebind and rerun a
+plan that reads before its prerequisite or has a stale inventory. Dispatch
+and offline verification refuse those plans without rewriting pinned evidence.
 
 ## Prerequisites
 

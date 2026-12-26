@@ -227,7 +227,8 @@ class OracleV2Tests(unittest.TestCase):
         self.draft["obligations"] = [obligation]
         low, middle, high = sorted(obligation["check_ids"])
         by_id = {c["check_id"]: c for c in self.draft["checks"]}
-        by_id[low]["depends_on"] = [middle]
+        # A repeated edge is still one prerequisite, never two executions.
+        by_id[low]["depends_on"] = [middle, middle]
         for order in ((low, middle, high), (high, middle, low), (middle, high, low)):
             with self.subTest(order=order):
                 obligation["check_ids"] = list(order)
@@ -358,6 +359,46 @@ class OracleV2Tests(unittest.TestCase):
                     self.assertEqual(ctx.exception.code, "invalid_plan")
                     self.assertFalse(out.exists())
 
+    def test_stale_inventory_and_malformed_inputs_refuse_dispatch_and_replay(self):
+        from qasensei_v2.evidence import run_v2_plan, verify_v2_bundle
+
+        raw, ack = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        plan_bytes, plan, _ = bind_plan(raw, ack["oracle_sha256"], "OBL-INT-B", "integrated_feature",
+                                       "pre_merge", "index", {"source_qualified": False}, "fixture-double/1")
+        ids = plan["check_ids"]
+        self.assertEqual(len(ids), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_bytes(plan_bytes)
+            retained = Path(tmp) / "retained"
+            run_v2_plan(str(path), sha256_bytes(plan_bytes), str(retained))
+            verify_v2_bundle(str(retained))
+            mutations = []
+            for inventory in (None, [], ids[:-1], ids + ["CHK-other"], ids + [ids[0]],
+                              [ids[0], ids[0], ids[2]], [ids[0], {}, ids[2]]):
+                mutations.append((dict(plan, check_ids=inventory), "invalid_plan"))
+            mutations.append(({k: v for k, v in plan.items() if k != "check_ids"}, "invalid_plan"))
+            for entry in ({}, {"source_check_id": None}):
+                bad = copy.deepcopy(plan)
+                bad["checks"][-1]["inputs"] = [entry]
+                mutations.append((bad, "invalid_dependency"))
+            for index, (bad, code) in enumerate(mutations):
+                with self.subTest(index=index):
+                    data = json.dumps(bad).encode()
+                    path.write_bytes(data)
+                    out = Path(tmp) / f"bundle-{index}"
+                    with self.assertRaises(QAError) as ctx:
+                        run_v2_plan(str(path), sha256_bytes(data), str(out),
+                                    runner_override=lambda *_: self.fail("unexpected dispatch"))
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertFalse(out.exists())
+                    retained_plan = retained / "plan.json"
+                    retained_plan.write_bytes(data)
+                    with self.assertRaises(QAError) as ctx:
+                        verify_v2_bundle(str(retained))
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertEqual(retained_plan.read_bytes(), data)
+
     def test_observation_runs_after_its_prerequisites_even_when_it_sorts_first(self):
         from qasensei_v2.evidence import run_v2_plan
 
@@ -406,11 +447,14 @@ class OracleV2Tests(unittest.TestCase):
         self.draft["obligations"][0]["check_ids"].remove(middle)
         preview = oracle_preview(self.inv, self.draft, self.pol, self.cat)
         self.assertIn("missing_reference", {r["code"] for r in preview["refusals"]})
-        for mutation, code in (("missing", "missing_reference"), ("cycle", "dependency_cycle")):
+        for mutation, code in (("missing", "missing_reference"), ("cycle", "dependency_cycle"),
+                               ("duplicate", "duplicate_id")):
             frozen = json.loads(raw)
             if mutation == "missing":
                 frozen["obligations"][0]["check_ids"].remove(middle)
                 frozen["obligations"][0].pop("required_check_ids", None)
+            elif mutation == "duplicate":
+                frozen["obligations"][0]["check_ids"].append(first)
             else:
                 next(c for c in frozen["checks"] if c["check_id"] == first)["depends_on"] = [last]
             with self.assertRaises(QAError) as ctx:
