@@ -26,7 +26,9 @@ def string(value):
 def pinned(path, sha):
     raw = read_regular(path)
     require(sha256_bytes(raw) == sha, "file digest mismatch")
-    return loads_strict(raw)
+    value = loads_strict(raw)
+    require(isinstance(value, dict), 'pinned handoff must be a JSON object')
+    return value
 
 
 def unique(rows, key):

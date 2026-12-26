@@ -14,7 +14,7 @@ def _audit(args):
         path = getattr(args, name)
         pin = getattr(args, name + "_sha256")
         require((path is None) == (pin is None), f"{name} requires both path and independent file SHA")
-        result["wrapper" if name == "manager" else name] = pinned(path, pin) if path else None
+        result["wrapper" if name == "manager" else name] = pinned(path, pin) if path is not None else None
         if name != "manager":
             result[name + "_sha"] = pin
     return result
@@ -72,7 +72,6 @@ def _invoke(args):
     if args.operation == "inventory":
         audit = _audit(args)
         request = audit["request"]
-        require(request is None or isinstance(request, dict), "invalid request")
         base = (loads_strict(read_regular(args.baseline)) if args.baseline
                 else (request or {}).get("baseline"))
         return inventory(base, args.approved_baseline, loads_strict(read_regular(args.snapshot)), **audit)

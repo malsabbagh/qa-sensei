@@ -88,6 +88,10 @@ class ArchitectureAdmission(unittest.TestCase):
             self.assertEqual(result["rules"][0]["finding_ids"], [report["findings"][0]["finding_id"]])
             cli(*common, *inputs[:-1], "a" * 64, expected=2)
             cli(*common, *inputs[4:], expected=2)
+            null = Path(td) / "null.json"
+            null.write_bytes(b"null")
+            cli(*common, *inputs[:4], "--report", null, "--report-sha256", sha256_bytes(b"null"), expected=2)
+            cli(*common, *inputs, "--manager", null, "--manager-sha256", sha256_bytes(b"null"), expected=2)
             cli(*common, *inputs[:-2], expected=2)
             cli(*direct, "--approved-baseline", "0" * 64, expected=2)
             cli(*direct, *approved, *approved, expected=2)

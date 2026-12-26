@@ -151,7 +151,7 @@ def _check(bundle, spec, check):
             "expected": expected, "observed": observed if complete else None}
 
 
-def _verify_native(directory, plan, provenance):
+def _verify_native(directory, plan, provenance, oracle):
     bundle = directory / "bundle"
     export = directory / "export.json"
     pin = fp(export)[0]
@@ -163,7 +163,7 @@ def _verify_native(directory, plan, provenance):
     receipt = loads_strict(read_regular(bundle / "receipt.json"))
     require(receipt["source"] == plan["candidate"] and receipt["candidate_unchanged"] is True
             and len(receipt["checks"]) == len(plan["checks"]), "wrong native source or checks")
-    gate = evidence.gate_v2(exp)
+    gate = evidence.gate_v2(exp, oracle_bytes=canon(oracle))
     checks = [_check(bundle, spec, check)
               for spec, check in zip(plan["checks"], receipt["checks"], strict=True)]
     states = {c["status"] for c in checks}
@@ -235,7 +235,8 @@ def _project(ctx, frozen, root, *, execute):
             evidence.run_v2_plan(str(plan_path), sha256_bytes(canon(plan)), str(bundle))
             evidence.export_v2(str(bundle), str(directory), **prov)
         require(read_regular(directory / "plan.json") == canon(plan), "plan substitution")
-        row["status"], row["reason"], row["evidence"] = _verify_native(directory, plan, prov)
+        oracle = frozen["oracles"][row["rule_id"]]
+        row["status"], row["reason"], row["evidence"] = _verify_native(directory, plan, prov, oracle)
     counts = Counter(r["status"] for r in rules)
     return {
         "schema": INDEX, "project_id": base["project_id"], "baseline_digest": digest(base),
