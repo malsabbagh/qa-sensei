@@ -2365,7 +2365,7 @@ def init_workspace_run(
         cand_bytes = read_regular(candidate_path, limit=CAP)
         cand_obj = loads_strict(cand_bytes)
         _require(type(cand_obj) is dict, "invalid_candidate", "candidate must be a JSON object.")
-        cand_sha256 = sha256_bytes(cand_bytes)
+        cand_sha256 = sha256_bytes(canon(cand_obj))
         if plan_obj is not None and isinstance(plan_obj.get("candidate"), dict) and plan_format == 2:
             _require(
                 cand_obj == plan_obj["candidate"],
@@ -2853,21 +2853,38 @@ def rollback_workspace_run(sensei_root: str | Path, run_namespace: str) -> dict[
     root = Path(sensei_root).resolve(strict=False)
     rdir = run_directory(root, run_namespace)
     _require_regular_non_symlink(rdir, allow_missing=False, expect_dir=True)
+    resolved_root = root.resolve(strict=True)
+    resolved_rdir = rdir.resolve(strict=True)
+    expected_runs_parent = (resolved_root / PRODUCT_ID / f"v{WORKSPACE_LAYOUT_VERSION}" / "runs").resolve(strict=True)
+    _require(
+        resolved_rdir.parent == expected_runs_parent and resolved_rdir != resolved_root,
+        "unsafe_workspace_path",
+        "Rollback target escapes expected run directory layout.",
+    )
+    _require(
+        not (resolved_rdir / WORKSPACE_ROOT_FILENAME).exists(),
+        "unsafe_workspace_path",
+        "Refusing to rollback a directory containing workspace.v1.json.",
+    )
+    manifest_file = resolved_rdir / RUN_MANIFEST_FILENAME
+    _require(
+        manifest_file.is_file() and not manifest_file.is_symlink(),
+        "invalid_workspace_contract",
+        "Rollback target missing valid run manifest.json.",
+    )
     adopted_from = None
-    manifest_file = rdir / RUN_MANIFEST_FILENAME
-    if manifest_file.exists() and not manifest_file.is_symlink():
-        try:
-            man = validate_run_manifest(_load_json_no_symlink(manifest_file))
-            adopted_from = man["native_store"].get("adopted_from")
-        except QAError:
-            pass
-    shutil.rmtree(rdir)
+    try:
+        man = validate_run_manifest(_load_json_no_symlink(manifest_file))
+        adopted_from = man["native_store"].get("adopted_from")
+    except QAError:
+        pass
+    shutil.rmtree(resolved_rdir)
     original_exists = Path(adopted_from).exists() if adopted_from else None
     return {
         "schema": "sensei.qa.workspace-rollback/1.0",
         "sensei_root": str(root),
         "run_namespace": run_namespace,
-        "removed_projection_dir": str(rdir),
+        "removed_projection_dir": str(resolved_rdir),
         "adopted_from": adopted_from,
         "original_store_intact": original_exists,
         "rollback_removes_only_projection": True,
@@ -2904,17 +2921,21 @@ def _verify_attempt_inputs(
         )
     if candidate_obj is not None and meta["candidate_sha256"] is not None:
         cand_sha = sha256_bytes(canon(candidate_obj))
-        # Also accept exact JSON file digest match if original file had different whitespace.
+        # Backward compatibility: accept legacy raw-file candidate_sha256 if original file matches semantically.
+        legacy_match = False
         cand_path = meta["candidate_path"]
-        orig_file_match = False
-        if cand_path and Path(cand_path).is_file():
+        if cand_sha != meta["candidate_sha256"] and cand_path and Path(cand_path).is_file():
             try:
-                orig_cand = loads_strict(read_regular(cand_path, limit=CAP))
-                orig_file_match = orig_cand == candidate_obj
+                orig_raw = read_regular(cand_path, limit=CAP)
+                orig_cand = loads_strict(orig_raw)
+                legacy_match = (
+                    sha256_bytes(orig_raw) == meta["candidate_sha256"]
+                    and orig_cand == candidate_obj
+                )
             except QAError:
-                orig_file_match = False
+                legacy_match = False
         _require(
-            cand_sha == meta["candidate_sha256"] or orig_file_match,
+            cand_sha == meta["candidate_sha256"] or legacy_match,
             "candidate_mismatch",
             "Candidate changed; authorize a new attempt instead of reusing prior observations.",
         )
@@ -3465,11 +3486,27 @@ def run_workspace_attempt(
                                 task_id=task_id or "qa",
                                 suite=suite or "default",
                             )
-                except (QAError, FileNotFoundError) as exc:
-                    _hold_missing_native(conn, rdir, attempt, f"Replay verification failed: {exc}")
-                    if isinstance(exc, QAError):
-                        raise
+                except FileNotFoundError as exc:
+                    _hold_missing_native(conn, rdir, attempt, f"Replay native file missing: {exc}")
                     raise QAError(f"Replay native file missing: {exc}", code="missing_native_state") from exc
+                except QAError as exc:
+                    evidence_loss_codes = {
+                        "missing_native_state",
+                        "invalid_bundle",
+                        "export_sha256_mismatch",
+                        "report_mismatch",
+                        "export_report_mismatch",
+                        "corrupt_event_log",
+                        "conflicting_markers",
+                        "unfinished_bundle",
+                        "unsafe_path",
+                        "symlink_rejected",
+                        "path_escape",
+                        "integrity_failure",
+                    }
+                    if exc.code in evidence_loss_codes or exc.code.startswith("artifact_"):
+                        _hold_missing_native(conn, rdir, attempt, f"Replay verification failed: {exc}")
+                    raise
                 replayed = True
                 return {
                     "schema": "sensei.qa.workspace-run/1.0",
@@ -3710,6 +3747,7 @@ def run_workspace_attempt(
                     provenance="native_export",
                 )
                 out_refs = [exp_ref]
+                exp_sha = exp_ref["sha256"]
                 if rep_bytes is not None and rep_sha is not None:
                     rep_ref = _store_artifact_blob(
                         rdir,
@@ -3723,6 +3761,7 @@ def run_workspace_attempt(
                         provenance="native_report",
                     )
                     out_refs.append(rep_ref)
+                    rep_sha = rep_ref["sha256"]
                     _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"], kind="report_sha256", sha256=rep_sha, locator=rep_ref["relative_path"])
 
                 _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"], kind="export_sha256", sha256=exp_sha, locator=exp_ref["relative_path"])
@@ -3736,9 +3775,10 @@ def run_workspace_attempt(
                             if (meta["oracle_path"] and Path(meta["oracle_path"]).is_file())
                             else None
                         )
+                        effective_require_lineage = False if allow_unverified_lineage else bool(require_lineage)
                         gate_decision = evidence.gate_v2(
                             rep_obj_for_gate,
-                            require_lineage=require_lineage and not allow_unverified_lineage,
+                            require_lineage=effective_require_lineage,
                             allow_unverified_lineage=allow_unverified_lineage,
                             formal_results=list(formal_results) if formal_results is not None else None,
                             oracle_bytes=gate_oracle_bytes,
@@ -3961,8 +4001,9 @@ def authorize_new_attempt(
 
             if candidate_path is not None:
                 cb = read_regular(candidate_path, limit=CAP)
-                loads_strict(cb)
-                csha = sha256_bytes(cb)
+                cobj = loads_strict(cb)
+                _require(type(cobj) is dict, "invalid_candidate", "candidate must be a JSON object.")
+                csha = sha256_bytes(canon(cobj))
                 if csha != new_cand_sha:
                     revision_changed = True
                 new_cand_sha = csha
@@ -4202,10 +4243,10 @@ def verify_workspace_export(
 
     raw_export = read_regular(eff_export, limit=CAP)
     _require(sha256_bytes(raw_export) == eff_exp_sha, "export_sha256_mismatch", "Export bytes do not match expected_export_sha256.")
-    export_obj = loads_strict(raw_export)
-    _require(type(export_obj) is dict, "invalid_export", "Export must be a JSON object.")
+    unverified_export_obj = loads_strict(raw_export)
+    _require(type(unverified_export_obj) is dict, "invalid_export", "Export must be a JSON object.")
 
-    schema = export_obj.get("schema")
+    schema = unverified_export_obj.get("schema")
     if schema == evidence.EXPORT_SCHEMA:
         pins = {
             "task_id": task_id,
@@ -4219,7 +4260,7 @@ def verify_workspace_export(
             "subject_digest": expected_subject_digest,
             "expected_artifact_sha256": expected_artifact_sha256,
         }
-        raw_verified, exp_obj, rep_obj = evidence.verify_export_v2(
+        raw_verified, verified_exp_obj, rep_obj = evidence.verify_export_v2(
             eff_export,
             eff_exp_sha,
             eff_bundle,
@@ -4230,33 +4271,33 @@ def verify_workspace_export(
             expected_subject=expected_subject,
         )
         verdict = rep_obj["verdict"]
-        receipt_sha = exp_obj["receipt_ref"]["sha256"]
-        manifest_sha = exp_obj["manifest_ref"]["sha256"]
-        marker_sha = exp_obj["marker_ref"]["sha256"]
-        out_plan_sha = exp_obj["plan_sha256"]
-        out_oracle_sha = exp_obj["oracle_sha256"]
-        out_subject = exp_obj["subject_digest"]
-        out_op_id = exp_obj["operation_id"]
-        out_run_key = exp_obj["run_key"]
+        receipt_sha = verified_exp_obj["receipt_ref"]["sha256"]
+        manifest_sha = verified_exp_obj["manifest_ref"]["sha256"]
+        marker_sha = verified_exp_obj["marker_ref"]["sha256"]
+        out_plan_sha = verified_exp_obj["plan_sha256"]
+        out_oracle_sha = verified_exp_obj["oracle_sha256"]
+        out_subject = verified_exp_obj["subject_digest"]
+        out_op_id = verified_exp_obj["operation_id"]
+        out_run_key = verified_exp_obj["run_key"]
     elif schema == "sensei.qa/1.0":
         _require(candidate_obj is not None and eff_plan_sha is not None, "invalid_input", "v1 verify-export requires candidate and plan_sha256.")
         assert candidate_obj is not None and eff_plan_sha is not None
-        raw_verified, exp_obj, receipt_v1 = _verify_v1_export_local(
+        raw_verified, verified_exp_obj, receipt_v1 = _verify_v1_export_local(
             export_path=eff_export,
             export_sha256=eff_exp_sha,
             bundle_dir=eff_bundle,
             candidate_obj=candidate_obj,
             plan_sha256=eff_plan_sha,
-            task_id=task_id or exp_obj_val(export_obj, "task_id"),
-            suite=suite or exp_obj_val(export_obj, "suite"),
+            task_id=task_id or exp_obj_val(unverified_export_obj, "task_id"),
+            suite=suite or exp_obj_val(unverified_export_obj, "suite"),
         )
-        verdict = exp_obj["verdict"]
-        receipt_sha = exp_obj["native_receipt"]["sha256"]
-        manifest_sha = exp_obj["manifest"]["sha256"]
+        verdict = verified_exp_obj["verdict"]
+        receipt_sha = verified_exp_obj["native_receipt"]["sha256"]
+        manifest_sha = verified_exp_obj["manifest"]["sha256"]
         marker_sha = sha256_bytes(read_regular(str(Path(eff_bundle) / "COMPLETE"), limit=CAP))
-        out_plan_sha = exp_obj["plan_sha256"]
+        out_plan_sha = verified_exp_obj["plan_sha256"]
         out_oracle_sha = None
-        out_subject = normalized_sha(exp_obj["candidate"])
+        out_subject = normalized_sha(verified_exp_obj["candidate"])
         out_op_id = None
         out_run_key = None
     else:

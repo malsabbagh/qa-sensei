@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from qasensei_v2 import evidence, oracle, workspace as ws
 from qasensei_v2.common import QAError, canon, normalized_sha, sha256_bytes
@@ -252,7 +253,7 @@ print(json.dumps({{"version": 1, "status": "passed", "observed": {{"total": {val
                 "id": "total-check",
                 "required": True,
                 "argv": [sys.executable, "check_ok.py"],
-                "expected": {"total": 725},
+                "expected": {"total": value},
                 "fixtures": ["check_ok.py"],
                 "timeout_seconds": 10,
             }
@@ -300,11 +301,9 @@ class WorkspaceContractAlignmentTests(unittest.TestCase):
             ws_rel.mkdir()
             cfg_file.write_bytes(canon({"workspace": {"root": "../rel-ws"}}))
 
-            old_cwd = os.getcwd()
-            try:
-                other = base / "other-cwd"
-                other.mkdir()
-                os.chdir(other)
+            other = base / "other-cwd"
+            other.mkdir()
+            with mock.patch("pathlib.Path.cwd", return_value=other):
                 r_cfg = ws.resolve_sensei_root(env={}, config_path=cfg_file)
                 self.assertTrue(r_cfg["configured"])
                 self.assertEqual(r_cfg["source"], "config")
@@ -330,8 +329,6 @@ class WorkspaceContractAlignmentTests(unittest.TestCase):
                 self.assertFalse(r_unset["configured"])
                 self.assertEqual(r_unset["source"], "unset")
                 self.assertIsNone(r_unset["root"])
-            finally:
-                os.chdir(old_cwd)
 
             # Empty / whitespace / NUL / conflicting / relative-without-anchor / symlink / file
             for kwargs, code in (
@@ -517,11 +514,13 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             rebuilt_json = (rdir / "status" / ws.DERIVED_STATUS_FILENAME).read_bytes()
             self.assertEqual(rebuilt_json, status_json)
             derived = insp["derived_status"]
+            self.assertEqual(derived["workspace_id"], init["workspace_id"])
             self.assertEqual(derived["causal_order_status"], "total_causal_order")
             self.assertEqual(derived["products"]["qa-sensei"]["presence"], "present")
             self.assertEqual(derived["products"]["manager-sensei"]["presence"], "absent")
             self.assertFalse(derived["products"]["manager-sensei"]["failed_gate"])
 
+    @unittest.skipUnless(importlib.util.find_spec("qasensei") is not None, "qasensei v1 module unavailable")
     def test_v1_manual_plan_standalone_and_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -847,6 +846,7 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "copied_candidate_proof_refused")
 
+    @unittest.skipUnless((LEDGER_CLI_DIR / "builder.py").is_file(), "ledger-cli-v2 fixture unavailable")
     def test_real_installed_package_pass_fail_and_cli_smoke(self):
         builder = _load_ledger_builder()
         with tempfile.TemporaryDirectory() as tmp:
@@ -972,6 +972,46 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             with self.assertRaises(QAError) as ctx:
                 ws.run_workspace_attempt(root, ns)
             self.assertEqual(ctx.exception.code, "attempt_held")
+
+    @unittest.skipUnless(importlib.util.find_spec("qasensei") is not None, "qasensei v1 module unavailable")
+    def test_pretty_candidate_canonical_match_and_caller_error_does_not_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            v1 = _make_v1_repo_and_plan(base)
+            pretty_cand = base / "pretty_candidate.json"
+            pretty_cand.write_text(json.dumps(v1["candidate"], indent=2, sort_keys=False) + "\n", encoding="utf-8")
+            root = base / "ws-cand"
+            init = ws.init_workspace_run(
+                root,
+                repository_id="github:org/v1-pretty",
+                native_run_id="run-pretty-1",
+                plan_path=str(v1["plan_path"]),
+                plan_sha256=v1["plan_sha256"],
+                candidate_path=str(pretty_cand),
+            )
+            ns = init["run_namespace"]
+            # Delete original pretty-printed file so replay/run must rely on canonical candidate_sha256.
+            pretty_cand.unlink()
+            res = ws.run_workspace_attempt(
+                root, ns, candidate_obj=dict(v1["candidate"]), task_id="qa", suite="total"
+            )
+            self.assertEqual(res["gate_verdict"], "passed")
+            self.assertEqual(res["checks_dispatched"], 1)
+
+            # Caller-input error on replay (missing candidate) MUST NOT poison acknowledged run to hold.
+            with self.assertRaises(QAError) as ctx:
+                ws.run_workspace_attempt(root, ns, task_id="qa", suite="total")
+            self.assertEqual(ctx.exception.code, "candidate_required")
+            insp = ws.inspect_workspace_run(root, ns)
+            self.assertEqual(insp["attempts"][0]["acknowledgment_state"], "acknowledged")
+            self.assertEqual(insp["attempts"][0]["next_safe_action"], "replay")
+
+            # Valid replay still succeeds with 0 check dispatches.
+            rep = ws.run_workspace_attempt(
+                root, ns, candidate_obj=dict(v1["candidate"]), task_id="qa", suite="total"
+            )
+            self.assertEqual(rep["checks_dispatched"], 0)
+            self.assertEqual(rep["export_sha256"], res["export_sha256"])
 
 
 if __name__ == "__main__":

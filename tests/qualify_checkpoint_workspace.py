@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 from qasensei_v2 import oracle, workspace as ws
-from qasensei_v2.common import QAError, canon, normalized_sha, sha256_bytes
+from qasensei_v2.common import QAError, canon, normalized_sha, sha256_bytes, write_atomic
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LEDGER_CLI_DIR = REPO_ROOT / "fixtures" / "ledger-cli-v2"
@@ -356,7 +356,7 @@ def qualify(out_path: Path, *, keep_workspace: Path | None = None, wheel_sha256:
             "workspace_root": str(ws_root) if keep_workspace else None,
         }
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(canon(receipt))
+        write_atomic(str(out_path), canon(receipt), mode=0o600)
         return receipt
 
 
@@ -366,7 +366,19 @@ def main() -> int:
     parser.add_argument("--keep-workspace", type=Path, default=None)
     parser.add_argument("--wheel-sha256", default=None)
     args = parser.parse_args()
-    receipt = qualify(args.out, keep_workspace=args.keep_workspace, wheel_sha256=args.wheel_sha256)
+    try:
+        receipt = qualify(args.out, keep_workspace=args.keep_workspace, wheel_sha256=args.wheel_sha256)
+    except Exception as exc:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        err_receipt = {
+            "schema": "sensei.qa.checkpoint-qualification/1.0",
+            "ok": False,
+            "error": str(exc)[:512],
+            "error_type": type(exc).__name__,
+        }
+        write_atomic(str(args.out), canon(err_receipt), mode=0o600)
+        print(json.dumps({"ok": False, "out": str(args.out), "error": err_receipt["error"]}))
+        return 1
     print(json.dumps({"ok": True, "out": str(args.out), "duplicate_test_executions": receipt["duplicate_test_executions"], "cold_host_checks_dispatched": receipt["cold_host_checks_dispatched"]}))
     return 0
 
