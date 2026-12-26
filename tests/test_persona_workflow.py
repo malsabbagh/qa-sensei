@@ -707,6 +707,50 @@ class PersonaWorkflowTests(unittest.TestCase):
             self.assertEqual(res6["manifest"]["status"], "hold")
             self.assertIn("required_specialist_failed:opt-adv", res6["manifest"]["hold_reasons"])
 
+            # 6. Changing specialist feed target invalidates that specialist (no stale reuse)
+            moved_overlay = json.loads(json.dumps(overlay))
+            moved_overlay["add"][0]["feeds"] = "integration.advice"
+            calls7: list[dict] = []
+            res7 = run_planning_workflow(
+                request_id="r7",
+                operation_id="op1",
+                subject=subj,
+                story_input=story,
+                qualified_profiles=["installed-package/1"],
+                planner_config=cfg,
+                overlay=moved_overlay,
+                overlay_dir=d,
+                interface_contracts=_interface_contracts(),
+                prior_manifest=ext_m,
+                prior_artifacts=ext_a,
+                transport_fn=_fake_transport(calls7),
+            )
+            self.assertEqual(res7["manifest"]["reused_stages"], ["acceptance"])
+            self.assertIn("edge-cases", res7["manifest"]["executed_stages"])
+
+            # 7. Held workflow manifest refused by compiler
+            with self.assertRaises(QAError) as ctx:
+                compile_plans_to_native(
+                    subject=subj,
+                    acceptance_output=res3["stage_outputs"]["acceptance"],
+                    verification_output=res3["stage_outputs"]["verification"],
+                    integration_output=res3["stage_outputs"]["integration"],
+                    workflow_manifest=res6["manifest"],
+                    catalog=catalog,
+                )
+            self.assertEqual(ctx.exception.code, "invalid_workflow_manifest")
+
+            # 8. Missing upstream port field raises upstream_not_ready (RS-6C6ED8)
+            from qasensei_v2.planner.workflow import _extract_port_values
+
+            with self.assertRaises(QAError) as ctx:
+                _extract_port_values(
+                    ["verification.checks"],
+                    story_input=story,
+                    builtin_outputs={"verification": {"artifact_digest": "a" * 64, "payload": {"story_id": story["story_id"]}}},
+                )
+            self.assertEqual(ctx.exception.code, "upstream_not_ready")
+
     def test_advice_rejects_authority_escalation(self):
         with self.assertRaises(QAError) as ctx:
             validate_advice_output(

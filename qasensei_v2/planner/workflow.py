@@ -840,13 +840,19 @@ def _extract_port_values(
             allowed_cids = set(cids)
         elif field in payload:
             projected[port] = deepcopy(payload[field])
+        else:
+            raise QAError(
+                f"declared upstream port '{port}' is missing from '{src_stage}' payload",
+                code="upstream_not_ready",
+                details={"port": port, "stage": src_stage},
+            )
         if src_stage not in seen_upstream_stages:
             seen_upstream_stages.add(src_stage)
             parent_digests.append(out["artifact_digest"])
             upstream_refs.append({
-                "artifact_id": f"{src_stage}:{story_input['story_id']}",
+                "artifact_id": f"{src_stage}:{story_id}",
                 "artifact_digest": out["artifact_digest"],
-                "projection_digest": normalized_sha(projected[port]) if port in projected else normalized_sha(None),
+                "projection_digest": normalized_sha(projected[port]),
             })
     projected["parent_artifact_digests"] = sorted(parent_digests)
     return projected, upstream_refs, sorted(parent_digests), allowed_cids
@@ -946,6 +952,15 @@ def _try_reuse_prior(
         return None
     if verified["status"] not in ("completed", "not_applicable"):
         return None
+    if not stage_spec["builtin"]:
+        payload = verified.get("payload")
+        if (
+            not isinstance(payload, dict)
+            or payload.get("advisory_only") is not True
+            or payload.get("stage_id") != stage_spec["id"]
+            or payload.get("target_stage") != stage_spec["feed_target"]
+        ):
+            return None
     return verified
 
 
@@ -1059,6 +1074,7 @@ def run_planning_workflow(
             )
             inp_key = normalized_sha({
                 "stage_id": sid,
+                "target_stage": spec["feed_target"],
                 "projected_ports": projected_adv,
             })
             reused = _try_reuse_prior(
@@ -1074,18 +1090,8 @@ def run_planning_workflow(
                 reused_stages.append(sid)
             else:
                 if mode == "live":
-                    # Enforce credentials right before calling (no silent fallback).
-                    _resolve_entry_route(
-                        None if spec["route"]["provider"] == "unconfigured" else {"route": {
-                            k: spec["route"][k] for k in (
-                                "provider", "model", "base_url", "credential_env",
-                                "timeout_seconds", "max_tokens", "max_repair_attempts"
-                            )
-                        }},
-                        sid,
-                        planner_config,
-                        require_credentials=True,
-                    )
+                    # Enforce credentials consistently via the resolved stage route.
+                    _ensure_route_credentials(spec["route"], sid)
                 art = run_advice_stage(
                     stage_spec=spec,
                     request_id=f"{request_id}-{sid}",
@@ -1341,6 +1347,13 @@ def verify_workflow_manifest(
             "workflow manifest subject mismatch",
             code="cross_plan_swap",
         )
+    if any(d is not None for d in (acceptance_digest, verification_digest, integration_digest)):
+        if manifest.get("status") not in ("completed", "not_applicable"):
+            raise QAError(
+                f"workflow manifest status {manifest.get('status')!r} is not eligible for oracle compilation",
+                code="invalid_workflow_manifest",
+                details={"status": manifest.get("status")},
+            )
     by_id = {
         s["id"]: s for s in (manifest.get("stages") or []) if isinstance(s, dict) and isinstance(s.get("id"), str)
     }
