@@ -251,6 +251,44 @@ class OracleV2Tests(unittest.TestCase):
                 self.assertFalse(preview["valid_for_freeze"])
                 self.assertIn("invalid_dependency", {r["code"] for r in preview["refusals"]})
 
+    def test_frozen_check_index_rejects_malformed_or_duplicate_entries(self):
+        raw, _ = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        first = json.loads(raw)["checks"][0]
+        for checks, code in ((None, "invalid_check"), ([None], "invalid_check"),
+                             (["plain text"], "invalid_check"), ([{}], "invalid_id"),
+                             ([{"check_id": []}], "invalid_id"), ([first, first], "duplicate_id")):
+            with self.subTest(code=code, checks=checks):
+                data = json.dumps(dict(json.loads(raw), checks=checks)).encode()
+                with self.assertRaises(QAError) as ctx:
+                    bind_plan(data, sha256_bytes(data), "OBL-INT-B", "integrated_feature",
+                              "pre_merge", "index", {"source_qualified": False}, "fixture-double/1")
+                self.assertEqual(ctx.exception.code, code)
+
+    def test_malformed_selected_check_ids_are_refused_before_binding(self):
+        raw, _ = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        frozen = json.loads(raw)
+        obligation = next(o for o in frozen["obligations"] if o["obligation_id"] == "OBL-INT-B")
+        for refs in (None, "CHK-one", [{}], [[]], [42]):
+            with self.subTest(refs=refs):
+                obligation["check_ids"] = refs
+                data = json.dumps(frozen).encode()
+                with self.assertRaises(QAError) as ctx:
+                    bind_plan(data, sha256_bytes(data), "OBL-INT-B", "integrated_feature",
+                              "pre_merge", "refs", {"source_qualified": False}, "fixture-double/1")
+                self.assertEqual(ctx.exception.code, "invalid_id")
+
+    def test_invalid_dependency_reports_the_declaration_location(self):
+        from qasensei_v2.common import check_prerequisites
+
+        for check, location in ((None, "check"), ({"depends_on": ["CHK-ok", {}]}, "depends_on[1]"),
+                                ({"inputs": [None]}, "inputs[0]"),
+                                ({"inputs": [{}]}, "inputs[0].source_check_id")):
+            with self.subTest(location=location):
+                with self.assertRaises(QAError) as ctx:
+                    check_prerequisites(check)
+                self.assertEqual(ctx.exception.code, "invalid_dependency")
+                self.assertIn(location, str(ctx.exception))
+
     def test_cross_obligation_prerequisites_must_be_in_the_selected_obligation(self):
         # A different story already executes the writer. The reader still needs
         # that writer in its own run, with the same subject and temporary state.
@@ -358,6 +396,10 @@ class OracleV2Tests(unittest.TestCase):
                     run_v2_plan(str(path), sha256_bytes(path.read_bytes()), str(out),
                                 runner_override=lambda *_: self.fail("must refuse before dispatch"))
                 self.assertEqual(ctx.exception.code, "invalid_dependency_order")
+                self.assertEqual(ctx.exception.details, {
+                    "consumer_id": plan["checks"][b]["id"],
+                    "missing_prerequisite_ids": [plan["checks"][a]["id"]],
+                })
                 self.assertFalse(out.exists())
 
         # A missing producer must never be pulled into scope without approval.

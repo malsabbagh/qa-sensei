@@ -1765,18 +1765,33 @@ def _is_pre_merge_proof_ref(value) -> bool:
     return False
 
 
+def _index_checks(checks):
+    """Validate IDs before indexing frozen checks or their obligation selection."""
+    if not isinstance(checks, list):
+        raise QAError("checks must be a list", code="invalid_check")
+    by_id = {}
+    for index, check in enumerate(checks):
+        if not isinstance(check, dict):
+            raise QAError(f"checks[{index}] must be an object", code="invalid_check")
+        cid = check.get("check_id")
+        if not _is_valid_id(cid):
+            raise QAError(f"invalid checks[{index}].check_id", code="invalid_id")
+        if cid in by_id:
+            raise QAError(f"duplicate check_id at checks[{index}]", code="duplicate_id")
+        by_id[cid] = check
+    return by_id
+
+
 def _execution_order(selected):
     """Run the lexicographically smallest ready check ID at every step.
 
     Binding is capped at MAX_CHECKS (32). Scanning this bounded set keeps
     the tie-break deterministic when a newly ready ID sorts before earlier ones.
     """
-    by_id = {item["check_id"]: item for item in selected}
-    if len(by_id) != len(selected):
-        raise QAError("duplicate check in obligation", code="duplicate_id")
+    by_id = _index_checks(selected)
     pending = {cid: check_prerequisites(item) for cid, item in by_id.items()}
     for cid, deps in pending.items():
-        missing = sorted(deps - by_id.keys())
+        missing = sorted(deps.difference(by_id))
         if missing:
             # An obligation runs in isolation. Never borrow the producer's
             # state from another run or implicitly enlarge this selection.
@@ -1868,8 +1883,10 @@ def bind_plan(
         raise QAError("subject must be an object", code="invalid_subject")
     _check_finite(subject, "subject")
 
-    checks_map = {c["check_id"]: c for c in oracle.get("checks", [])}
-    obl_check_ids = list(obligation.get("check_ids", []))
+    checks_map = _index_checks(oracle.get("checks"))
+    obl_check_ids = obligation.get("check_ids", [])
+    if not isinstance(obl_check_ids, list) or not all(_is_valid_id(cid) for cid in obl_check_ids):
+        raise QAError("invalid obligation check_ids", code="invalid_id")
     limits = oracle.get("limits", {})
     max_checks = min(MAX_CHECKS, limits.get("max_checks", MAX_CHECKS))
     if not obl_check_ids:

@@ -173,8 +173,13 @@ def _normalize_plan_checks(plan):
             raise QAError("conflicting plan check IDs", code="invalid_plan")
         if not isinstance(cid, str) or not cid or cid in seen:
             raise QAError("missing or duplicate plan check ID", code="invalid_plan")
-        if not check_prerequisites(item) <= seen:
-            raise QAError(f"unsatisfied prerequisite for {cid}", code="invalid_dependency_order")
+        missing = sorted(check_prerequisites(item).difference(seen))
+        if missing:
+            raise QAError(
+                f"unsatisfied prerequisites for {cid}: {', '.join(missing)}",
+                code="invalid_dependency_order",
+                details={"consumer_id": cid, "missing_prerequisite_ids": missing},
+            )
         seen.add(cid)
     return checks
 
