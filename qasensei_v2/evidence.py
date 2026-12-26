@@ -24,6 +24,7 @@ from .common import (
     canon,
     canon_no_lf,
     check_path_no_symlink,
+    check_prerequisites,
     counts_of,
     ensure_dir_0700,
     fp,
@@ -39,6 +40,7 @@ from .common import (
     write_exclusive,
 )
 from . import provenance
+from .oracle import PLAN_SCHEMA
 
 MARKER_SCHEMA = "sensei.qa.marker/2.0"
 RECEIPT_SCHEMA = "sensei.qa.receipt/2.0"
@@ -161,6 +163,32 @@ def _normalize_plan_checks(plan):
             code="limit_exceeded",
             details={"count": len(checks), "limit": MAX_CHECKS},
         )
+    # A retained plan may predate dependency-aware binding. Do not reorder a
+    # pinned plan or treat a premature observation as evidence on replay.
+    seen = set()
+    for item in checks:
+        if not isinstance(item, dict):
+            raise QAError("invalid plan check", code="invalid_plan")
+        cid = item.get("id", item.get("check_id"))
+        if "check_id" in item and item["check_id"] != cid:
+            raise QAError("conflicting plan check IDs", code="invalid_plan")
+        if not isinstance(cid, str) or not cid or cid in seen:
+            raise QAError("missing or duplicate plan check ID", code="invalid_plan")
+        missing = sorted(check_prerequisites(item).difference(seen))
+        if missing:
+            raise QAError(
+                f"unsatisfied prerequisites for {cid}: {', '.join(missing)}",
+                code="invalid_dependency_order",
+                details={"consumer_id": cid, "missing_prerequisite_ids": missing},
+            )
+        seen.add(cid)
+    # Bound v2 plans declare an inventory. Legacy check-only inputs may omit it.
+    # Compare membership, since execution order can differ from inventory order.
+    if plan.get("schema") == PLAN_SCHEMA or "check_ids" in plan:
+        inventory = plan.get("check_ids")
+        if (not isinstance(inventory, list) or len(inventory) != len(seen)
+                or not all(isinstance(cid, str) for cid in inventory) or set(inventory) != seen):
+            raise QAError("check_ids must list each plan check exactly once", code="invalid_plan")
     return checks
 
 
