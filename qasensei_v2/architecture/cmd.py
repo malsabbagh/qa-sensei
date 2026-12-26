@@ -57,7 +57,7 @@ def dispatch(argv, parser_class):
     try:
         emit(_invoke(args))
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
-        raise QAError(f"invalid architecture handoff: {exc}", code="architecture_refused") from exc
+        raise QAError(f"architecture handoff failed ({type(exc).__name__}): {exc}", code="architecture_refused") from exc
     return 0
 
 

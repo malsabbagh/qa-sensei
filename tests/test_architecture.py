@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from qasensei_v2.architecture.design import freeze, preview, verify_frozen
-from qasensei_v2.architecture.execution import _check, _project, _subject, verify
+from qasensei_v2.architecture.execution import _check, _project, _subject, run, verify
 from qasensei_v2.architecture.intake import audit_refs, inventory, obligation, validate_baseline
 from qasensei_v2.common import QAError, canon, normalized_sha as digest, sha256_bytes
 
@@ -57,6 +57,20 @@ class ArchitectureAdmission(unittest.TestCase):
                          inventories["drift"]["rules"][0]["obligation_id"])
         self.assertNotEqual(inventories["renamed"]["rules"][0]["finding_ids"],
                             inventories["drift"]["rules"][0]["finding_ids"])
+
+    def test_inventory_request_without_baseline_still_pins_snapshot(self):
+        request, report = pair("absent")
+        vector = request["snapshot"]
+        self.assertEqual(audit_refs(None, vector, request, report), {})
+        with self.assertRaises(QAError):
+            audit_refs(None, [dict(vector[0], tree="a" * 40)], request, report)
+        with self.assertRaises(QAError):
+            audit_refs(None, vector, request, seal(dict(report, findings=pair("drift")[1]["findings"])))
+
+    def test_missing_input_preserves_exception_type(self):
+        with tempfile.TemporaryDirectory() as td:
+            error = cli("inventory", "--snapshot", Path(td) / "missing.json", expected=2)
+            self.assertIn("FileNotFoundError", json.dumps(error))
 
     def test_expiry_replay_and_stale_exception(self):
         before, old = pair("before")
@@ -152,6 +166,12 @@ class ArchitectureAdmission(unittest.TestCase):
                                                                   proposal_sha256=digest(prop)))
         args = dict(request=req, report=rep, wrapper=wrapper, request_sha=req_sha, report_sha=rep_sha)
         self.assertTrue(inventory(req["baseline"], None, req["snapshot"], **args)["inventory_only"])
+        prop["paths"].append("docs/notes.md")
+        wrapper["proposal_sha256"] = wrapper["approval"]["proposal_sha256"] = digest(prop)
+        self.assertTrue(inventory(req["baseline"], None, req["snapshot"], **args)["inventory_only"])
+        with patch("qasensei_v2.architecture.intake.MAX_PROPOSAL_PATHS", 1):
+            with self.assertRaisesRegex(QAError, "invalid proposal paths"):
+                inventory(req["baseline"], None, req["snapshot"], **args)
         prop["role"] = "code"
         wrapper["proposal_sha256"] = wrapper["approval"]["proposal_sha256"] = digest(prop)
         with self.assertRaises(QAError):
@@ -233,6 +253,25 @@ class ArchitectureDesign(unittest.TestCase):
             with self.assertRaises(QAError):
                 verify(path, sha256_bytes(path.read_bytes()), ctx["frozen_sha256"], vector, "pre_merge")
 
+    def test_source_change_after_projection_leaves_no_verifiable_index(self):
+        obj = self.frozen()
+        frozen_sha = sha256_bytes(canon(obj))
+        vector = [{"repo_id": "qa", "commit": "a" * 40, "tree": "b" * 40}]
+        subject = dict(schema="sensei.qa.architecture-subject/1.0", snapshot=vector,
+                       stage="pre_merge", repositories={"qa": "/qa"}, builds={})
+        audit = dict(request=None, report=None, report_sha=None)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proof"
+            with patch("qasensei_v2.architecture.execution._sources",
+                       side_effect=[{"qa": vector[0]}, {"qa": dict(vector[0], tree="c" * 40)}]):
+                with self.assertRaisesRegex(QAError, "source changed during run"):
+                    run(root, obj, frozen_sha, subject, sha256_bytes(canon(subject)), audit)
+            self.assertTrue((root / "context.json").is_file())
+            index = root / "index.json"
+            self.assertFalse(index.exists())
+            with self.assertRaises(FileNotFoundError):
+                verify(index, "0" * 64, frozen_sha, vector, "pre_merge")
+
     def test_absent_mandatory_observation_never_proves_drift(self):
         spec = dict(id="required", required=True, expected={"ready": True})
         check = dict(**spec, check_spec_sha256=digest(spec), status="failed", reason="expected_mismatch",
@@ -258,6 +297,9 @@ class ArchitectureDesign(unittest.TestCase):
         subject = dict(schema="sensei.qa.architecture-subject/1.0", snapshot=[pin], stage="pre_merge",
                        repositories={"qa": "/qa"}, builds={"qa": dict(wheel="/a.whl", lock="/lock", receipt=receipt)})
         _subject(self.base, subject)
+        with patch.dict(receipt, repository="other"):
+            with self.assertRaises(QAError):
+                _subject(self.base, subject)
         with self.assertRaises(QAError):
             _subject(self.base, dict(subject, stage="landed"))
         pin["commit"] = "c" * 40

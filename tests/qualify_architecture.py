@@ -117,7 +117,8 @@ def qualify(wheel, root):
             emit({**standalone(a.name), 'type': 'null'})
             return 0
 """ + marker))
-            git(repo, "commit", "-qam", "Fixture only: make candidate schema depend on Manager")
+            # This detached commit exists only in the disposable pilot clone.
+            git(repo, "commit", "-qm", "Fixture only: make candidate schema depend on Manager", "--", "qasensei.py")
         build_root = root / label
         subject = build(repo, build_root)
         subject_path = save(build_root / "subject.json", subject)

@@ -16,6 +16,12 @@ INDEX = "sensei.qa.architecture-evidence/1.0"
 
 
 def _subject(base, subject):
+    """Bind receipt identities by equality to validated pins and the allowed stage.
+
+    Every build key must be a supplied repository and a validated snapshot ID.
+    Before dispatch, _plan additionally requires the builder, producer, profile
+    and recipe to equal the independently approved mapping for that rule.
+    """
     closed(subject, "schema stage snapshot repositories builds", "sensei.qa.architecture-subject/1.0")
     pins = snapshot(subject["snapshot"], unique(base["repositories"], "repo_id"))
     repos = subject["repositories"]

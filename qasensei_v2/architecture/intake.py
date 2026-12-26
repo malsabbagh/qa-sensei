@@ -7,6 +7,9 @@ from ..common import QAError, S40, loads_strict, normalized_sha as digest, read_
 from ..contracts import InvalidV2, _validate
 
 
+MAX_PROPOSAL_PATHS = 100_000
+
+
 def require(ok, message):
     if not ok:
         raise QAError(message, code="architecture_refused")
@@ -125,7 +128,8 @@ def _wrapper(wrapper, request, report, request_sha, report_sha, findings):
             and prop["request_sha256"] == request_sha and prop["report_sha256"] == report_sha,
             "Manager proposal does not match audit")
     paths = prop["paths"]
-    require(isinstance(paths, list) and paths and all(safe_rel(p) for p in paths)
+    require(isinstance(paths, list) and 0 < len(paths) <= MAX_PROPOSAL_PATHS
+            and all(safe_rel(p) for p in paths)
             and paths == sorted(set(paths)) and match["scope"] in paths, "invalid proposal paths")
     approval = wrapper["approval"]
     if approval is not None:
@@ -136,7 +140,11 @@ def _wrapper(wrapper, request, report, request_sha, report_sha, findings):
 
 
 def audit_refs(base, vector, request, report=None, wrapper=None, *, request_sha=None, report_sha=None):
-    """Validate the whole advisory pair, retaining all leads grouped by stable rule."""
+    """Validate the advisory pair and group leads by stable rule.
+
+    A request without a baseline still pins the inventory snapshot. It can
+    describe inventory gaps but cannot supply rule findings or approval.
+    """
     rules = validate_baseline(base) if base is not None else {}
     repos = unique(base["repositories"], "repo_id") if base else None
     pins = snapshot(vector, repos)

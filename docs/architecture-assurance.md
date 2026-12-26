@@ -129,12 +129,19 @@ An approved exception is advisory and expires at the stated UTC second. It never
 removes a mandatory check. Only new producer evidence can describe a new evaluation.
 QA does not independently reproduce Review's analysis.
 
+A Manager proposal may include additional advisory paths. The sorted, unique
+list must contain the finding scope and has a limit of 100,000 paths within
+the existing 1 MiB file limit. Paths never select QA commands.
+
 ## Read an evidence transfer
 
 Exit 0 acknowledges a valid protocol result, including a behavioral failure or
 incomplete coverage. Exit 2 refuses an invalid handoff. Use a new destination
 outside every checkout. A run checks clean Git trees before and after execution.
+
 Only the final `index.json` and its separately retained SHA authorize readback.
+If the source changes during execution, the final check refuses publication.
+Earlier files may remain for diagnosis. Use a fresh directory for a new run.
 Keep the whole directory private. It includes local paths, build receipts, audit
 context and native observations. Copy it intact to relocate it.
 
