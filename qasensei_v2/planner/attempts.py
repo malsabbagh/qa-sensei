@@ -220,22 +220,44 @@ class StageAttempt:
     def _serialized(body):
         return canon({**body, "record_sha256": normalized_sha(body)})
 
+    def _require_original_run(self):
+        sid = self.intent["binding"]["stage_id"]
+        try:
+            marker = read_run(self.root, self.intent["binding"]["operation_id"])
+            matches = (marker is not None and marker["mode"] == "native_writer"
+                       and marker["owner_sha256"] == _owner_digest(self.root))
+        except FileNotFoundError:
+            matches = False
+        if not matches:
+            raise reconciliation_required(sid, "original_run_directory_unavailable",
+                                          attempt_id=self.attempt_id)
+
     def _write(self, body, *, replace):
         data = self._serialized(body)
         if len(data) > ATTEMPT_CAP:
             raise reconciliation_required(body["binding"]["stage_id"], "attempt_record_too_large",
                                           attempt_id=self.attempt_id)
-        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        writer = write_atomic if replace else write_exclusive
-        writer(str(self.path), data, mode=0o600)
-        _sync_run_ancestry(self.path.parent, self.root)
+        self._require_original_run()
+        try:
+            # Create only descendants, never recreate the admitted run root
+            # if the operator moved or removed it during execution.
+            for path in (self.root / "stages", self.path.parent.parent, self.path.parent):
+                path.mkdir(mode=0o700, exist_ok=True)
+            writer = write_atomic if replace else write_exclusive
+            writer(str(self.path), data, mode=0o600)
+            _sync_run_ancestry(self.path.parent, self.root)
+        except FileNotFoundError as exc:
+            raise reconciliation_required(body["binding"]["stage_id"], "original_run_directory_unavailable",
+                                          attempt_id=self.attempt_id) from exc
 
     def before_send(self):
         if not self.started:
             self._write(self.intent, replace=False)
             self.started = True
+        self._require_original_run()
 
     def complete(self, artifact, manifest):
+        self._require_original_run()
         completed = {**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest}
         try:
             existing = read_regular(str(self.path), limit=ATTEMPT_CAP)

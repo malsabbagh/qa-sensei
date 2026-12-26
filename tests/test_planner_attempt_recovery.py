@@ -194,6 +194,37 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertEqual(recovered["status"], "completed")
             self.assertEqual(self._calls(path), [ACCEPTANCE, VERIFICATION, INTEGRATION])
 
+    def test_moved_writer_directory_is_never_recreated_or_dispatched(self):
+        for boundary in ("inspection", "before_send"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "original"
+                moved = path.with_name("moved")
+                calls = []
+                if boundary == "inspection":
+                    with patch.object(attempts.StageAttempt, "before_send", side_effect=OSError("stop before send")):
+                        with self.assertRaisesRegex(OSError, "before send"):
+                            _run(path, _fake_transport(calls))
+                    def relocate(root, **kwargs):
+                        path.rename(moved)
+                        raise FileNotFoundError(root)
+
+                    with patch.object(workflow, "load_stage_manifests", relocate), self.assertRaises(QAError) as exc:
+                        _run(path, _fake_transport(calls), resume=True)
+                    self.assertEqual(exc.exception.details["reason"], "resume_directory_disappeared")
+                else:
+                    original = attempts.StageAttempt.before_send
+
+                    def relocate(attempt):
+                        path.rename(moved)
+                        return original(attempt)
+
+                    with patch.object(attempts.StageAttempt, "before_send", relocate), self.assertRaises(QAError) as exc:
+                        _run(path, _fake_transport(calls))
+                    self.assertEqual(exc.exception.details["reason"], "original_run_directory_unavailable")
+                self.assertEqual(calls, [])
+                self.assertFalse(path.exists())
+                self.assertTrue((moved / attempts.RUN_FILE).exists())
+
     def test_separate_projection_cannot_populate_another_native_writer(self):
         with tempfile.TemporaryDirectory() as td:
             source = Path(td) / "original"

@@ -1472,6 +1472,15 @@ def _verified_attempt_outcome(root, stage_id, record, operation_id):
 
 
 def _load_resumable_stages(root, operation_id):
+    try:
+        if not root.is_dir():
+            raise FileNotFoundError(root)
+        return _inspect_resumable_stages(root, operation_id)
+    except FileNotFoundError as exc:
+        raise reconciliation_required(None, "resume_directory_disappeared") from exc
+
+
+def _inspect_resumable_stages(root, operation_id):
     """Validate all existing authority before any stage can dispatch.
 
     A formerly committed projection can survive publication of a newer
