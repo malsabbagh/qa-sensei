@@ -2,6 +2,14 @@
 
 This is an alpha source component.
 
+## Integration phase coverage (#57, #76)
+
+The stage validator and native compiler now check the required boundaries in
+each declared phase. Regression tests remove the restart or the entire scenario
+from just one phase and substitute one assertion while leaving its sibling
+intact. These controls exercise plan admission. Runtime and cross-product
+qualification require separate evidence.
+
 ## Architecture assurance (#85–89)
 
 The [local architecture pilot](docs/architecture-assurance.md) verifies the installed

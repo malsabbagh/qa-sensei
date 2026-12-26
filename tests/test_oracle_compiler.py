@@ -308,14 +308,15 @@ class OracleCompilerTests(unittest.TestCase):
             parent_artifact_digest=acc["artifact_digest"],
         )
 
-        def make_integ(assertion_text, *, profile="fixture-double/1", sc_stage="pre_merge", action="assert_persisted"):
+        def make_integ(assertion_text, *, profile="fixture-double/1", sc_stage="pre_merge",
+                       action="assert_persisted", missing_restart=False):
             payload = {
                 "schema": "sensei.qa.integration-plan/1.0",
                 "story_id": ver_payload["story_id"],
                 "applicability": "applicable",
                 "not_applicable_reason": None,
                 "parent_artifact_digest": ver["artifact_digest"],
-                "stage_scope": "both" if sc_stage == "landed" else "pre_merge",
+                "stage_scope": sc_stage,
                 "components": ["cli", "datastore"],
                 "setup_steps": ["prepare isolated datastore"],
                 "scenarios": [{
@@ -339,6 +340,13 @@ class OracleCompilerTests(unittest.TestCase):
                 }],
                 "cleanup_steps": ["remove temp datastore"],
             }
+            if missing_restart:
+                from copy import deepcopy
+                payload["stage_scope"] = "both"
+                landed = deepcopy(payload["scenarios"][0])
+                landed.update(stage="landed", scenario_id="landed")
+                landed["steps"].pop(1)
+                payload["scenarios"].append(landed)
             return build_stage_output(
                 stage="integration",
                 request_id=f"req-i-{normalized_sha(payload)[:6]}",
@@ -384,6 +392,14 @@ class OracleCompilerTests(unittest.TestCase):
         with self.assertRaises(QAError) as ctx:
             oracle_freeze(c2["inventory"], c2["draft"], app1, policy=policy, catalog=catalog)
         self.assertEqual(ctx.exception.code, "approval_digest_mismatch")
+
+        # A correctly hashed envelope can still contain an incomplete landed scenario.
+        with self.assertRaises(QAError) as held:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=make_integ("persistence", missing_restart=True), catalog=catalog,
+            )
+        self.assertEqual(held.exception.code, "missing_restart_control")
 
         # Landed scenario produces separate landed obligation
         c_landed = compile_plans_to_native(

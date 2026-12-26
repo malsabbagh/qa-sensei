@@ -80,17 +80,17 @@ def _project(base, rule, item, catalog):
         "scenario_id": name, "criterion_ids": ["Core"], "profile": PROFILE_ID, "stage": stage,
         "steps": [{"step_id": "observe", "action": "assert_json", "target": "installed_cli",
                    "criterion_ids": ["Core"], "expected_effect": summary}],
-        "boundary_assertions": [summary, "approved mapping " + subject["content_sha256"]],
+        "boundary_assertions": [summary],
         "failure_restart_control": {"control_type": "absent_dependency",
                                     "description": "Cold process without adapter",
                                     "fails_when": "Adapter is required for the core operation"},
-        "preserves_unrelated_data": True, "evidence_types": ["cli_json_stdout"],
+        "preserves_unrelated_data": False, "evidence_types": ["cli_json_stdout"],
     } for name, stage in (("Cold", "pre_merge"), ("Landed", "landed"))]
     integration = validate_integration_plan({
         "schema": INTEGRATION_PLAN_SCHEMA, "story_id": oid, "applicability": "applicable",
         "not_applicable_reason": None, "parent_artifact_digest": ver["artifact_digest"],
         "stage_scope": "both", "components": ["core", "optional_adapter"],
-        "setup_steps": ["Install only the pinned wheel offline"], "scenarios": scenarios,
+        "setup_steps": ["Install only the pinned wheel offline", "approved mapping " + subject["content_sha256"]], "scenarios": scenarios,
         "cleanup_steps": ["Remove disposable environment"],
     }, verification, expected_parent_digest=ver["artifact_digest"],
         qualified_environments={PROFILE_ID}, require_landed_scenario=True)

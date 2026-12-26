@@ -27,7 +27,7 @@ from ..oracle import (
     oracle_preview,
 )
 from .envelope import verify_upstream_chain
-from .integration import _check_no_commands
+from .integration import _check_no_commands, validate_integration_plan
 
 COMPILE_MANIFEST_SCHEMA = "sensei.qa.compile-manifest/1.0"
 
@@ -493,19 +493,18 @@ def compile_plans_to_native(
         components = list(integ_payload.get("components") or [])
         setup_steps = list(integ_payload.get("setup_steps") or [])
         cleanup_steps = list(integ_payload.get("cleanup_steps") or [])
-        require_restart_obs = any(
-            any(tok in str(o).lower() for tok in ("persist", "durab", "restart", "storage", "datastore"))
-            for o in boundary_obs
-        )
-        has_compiled_restart_flow = False
+        # Revalidate persisted envelopes as strictly as live designer output.
+        try:
+            validate_integration_plan(
+                integ_payload, ver_payload, expected_parent_digest=ver["artifact_digest"],
+                qualified_environments=set(catalog_profiles),
+            )
+        except QAError as exc:
+            if exc.code != "unavailable_integration_environment":
+                raise
+            raise QAError(str(exc), code="unresolved_integration_scenario") from exc
         existing_ids = set(all_check_ids)
         for scenario in sorted(integ_payload["scenarios"], key=lambda s: s["scenario_id"]):
-            step_actions = [st.get("action") for st in (scenario.get("steps") or []) if isinstance(st, dict)]
-            w_idx = next((i for i, a in enumerate(step_actions) if a in ("write_note", "c_store_write", "ui_save")), None)
-            r_idx = next((i for i, a in enumerate(step_actions) if a in ("replace_service", "restart_service")), None)
-            rd_idx = next((i for i, a in enumerate(step_actions) if a in ("c_store_reconnect_read", "ui_reopen", "assert_persisted")), None)
-            if w_idx is not None and r_idx is not None and rd_idx is not None and w_idx < r_idx < rd_idx:
-                has_compiled_restart_flow = True
             sc_id = _sanitize_id(scenario["scenario_id"], "SC")
             chk_id = _sanitize_id(f"INT-{sc_id}", "INT")
             if chk_id in existing_ids:
@@ -650,11 +649,6 @@ def compile_plans_to_native(
             for norm_cid in sc_criteria:
                 crit_to_checks_map.setdefault(norm_cid, set()).add(chk_id)
 
-        if require_restart_obs and not has_compiled_restart_flow:
-            raise QAError(
-                "persistence boundary obligation requires write -> restart/replace -> read verification order",
-                code="missing_restart_control",
-            )
 
         # Rebuild mappings sorted by criterion_id including compiled integration checks.
         mappings = [

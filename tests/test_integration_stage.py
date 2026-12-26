@@ -1,4 +1,5 @@
 """Tests for Integration Designer stage (`IntegrationPlan/v1`, #57)."""
+from copy import deepcopy
 import json
 import unittest
 
@@ -119,7 +120,7 @@ def _valid_int_plan(story_id, parent_digest, *, profile="container-service/1"):
         "applicability": "applicable",
         "not_applicable_reason": None,
         "parent_artifact_digest": parent_digest,
-        "stage_scope": "both",
+        "stage_scope": "pre_merge",
         "components": ["app-service", "datastore"],
         "setup_steps": ["Seed unrelated existing note N-0"],
         "scenarios": [{
@@ -133,7 +134,7 @@ def _valid_int_plan(story_id, parent_digest, *, profile="container-service/1"):
                 {"step_id": "ST-3", "action": "c_store_reconnect_read", "target": "datastore", "criterion_ids": ["C-persist"], "expected_effect": "Note survives restart"},
                 {"step_id": "ST-4", "action": "assert_unrelated_preserved", "target": "datastore", "criterion_ids": ["C-persist"], "expected_effect": "Unrelated note N-0 preserved"},
             ],
-            "boundary_assertions": ["HTTP 200 alone does not prove durability; post-restart read must match"],
+            "boundary_assertions": ["HTTP 200 alone does not prove durability; post-restart read must match", "Existing note N-0 survives"],
             "failure_restart_control": {
                 "control_type": "memory_only_loss",
                 "description": "In-memory app returns HTTP 200 on write but loses data after replace_service",
@@ -147,6 +148,78 @@ def _valid_int_plan(story_id, parent_digest, *, profile="container-service/1"):
 
 
 class IntegrationStageTests(unittest.TestCase):
+    def test_each_declared_phase_must_supply_its_own_observations(self):
+        _, ver = _upstream_ver("restart", ["durable_store_after_restart"])
+        plan = _valid_int_plan("restart", ver["artifact_digest"])
+        plan["stage_scope"] = "both"
+        landed = deepcopy(plan["scenarios"][0])
+        landed.update(scenario_id="landed", stage="landed")
+        plan["scenarios"].append(landed)
+
+        def validate(candidate):
+            return validate_integration_plan(
+                candidate, ver["payload"], expected_parent_digest=ver["artifact_digest"],
+                qualified_environments={"container-service/1"},
+                require_persistence_restart=True, require_landed_scenario=True,
+            )
+
+        self.assertEqual(validate(plan), plan)
+        for index in (0, 1):
+            with self.subTest(phase=index, control="no restart"):
+                bad = deepcopy(plan)
+                bad["scenarios"][index]["steps"].pop(1)
+                with self.assertRaises(QAError) as caught:
+                    validate(bad)
+                self.assertEqual(caught.exception.code, "missing_restart_control")
+            with self.subTest(phase=index, control="missing phase"):
+                bad = deepcopy(plan)
+                bad["scenarios"].pop(index)
+                with self.assertRaises(QAError):
+                    validate(bad)
+        only_landed = deepcopy(plan)
+        only_landed["scenarios"].pop(0)
+        only_landed["stage_scope"] = "landed"
+        with self.assertRaises(QAError):
+            validate(only_landed)
+
+        for name, mutate in (
+            ("duplicate scenario", lambda s: s.update(scenario_id=plan["scenarios"][0]["scenario_id"])),
+            ("duplicate step", lambda s: s["steps"][2].update(step_id="ST-1")),
+            ("missing target", lambda s: s["steps"][2].update(target=" ")),
+            ("blank effect", lambda s: s["steps"][2].update(expected_effect=" ")),
+            ("orphan assertion", lambda s: s["boundary_assertions"].append("Event was delivered")),
+            ("blank control", lambda s: s["failure_restart_control"].update(fails_when=" ")),
+            ("missing observable", lambda s: s["steps"].pop()),
+            ("duplicate assertion", lambda s: s["boundary_assertions"].__setitem__(1, s["boundary_assertions"][0])),
+        ):
+            with self.subTest(control=name):
+                bad = deepcopy(plan)
+                mutate(bad["scenarios"][1])
+                with self.assertRaises(QAError):
+                    validate(bad)
+
+    def test_multiple_mandatory_boundaries_are_mapped_in_each_phase(self):
+        obligations = ["persist_across_restart", "preserve_unrelated_entries"]
+        _, ver = _upstream_ver("multi", obligations)
+        plan = _valid_int_plan("multi", ver["artifact_digest"])
+        plan["scenarios"][0]["boundary_assertions"] = obligations.copy()
+        plan["stage_scope"] = "both"
+        landed = deepcopy(plan["scenarios"][0])
+        landed.update(scenario_id="landed", stage="landed")
+        plan["scenarios"].append(landed)
+        kwargs = dict(expected_parent_digest=ver["artifact_digest"],
+                      qualified_environments={"container-service/1"}, require_landed_scenario=True)
+        self.assertEqual(validate_integration_plan(plan, ver["payload"], **kwargs), plan)
+        landed["boundary_assertions"].reverse()
+        with self.assertRaises(QAError) as swapped:
+            validate_integration_plan(plan, ver["payload"], **kwargs)
+        self.assertEqual(swapped.exception.code, "missing_restart_control")
+        landed["boundary_assertions"].reverse()
+        landed["boundary_assertions"][1] = "some different boundary"
+        with self.assertRaises(QAError) as caught:
+            validate_integration_plan(plan, ver["payload"], **kwargs)
+        self.assertEqual(caught.exception.code, "unresolved_integration_obligations")
+
     def test_single_component_story_records_not_applicable_with_zero_model_calls(self):
         subj, ver = _upstream_ver("single-comp-1", [])
         called = False
