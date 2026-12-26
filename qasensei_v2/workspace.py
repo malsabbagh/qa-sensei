@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import stat
 import sys
+import tempfile
 import uuid
 from collections import defaultdict
 from pathlib import Path
@@ -1695,6 +1696,9 @@ def _extract_expected_artifact_sha(plan_obj: dict[str, Any]) -> str | None:
         return art["expected_sha256"]
     subj = plan_obj.get("subject")
     if isinstance(subj, dict):
+        artifact = subj.get("artifact")
+        if isinstance(artifact, dict) and isinstance(artifact.get("expected_sha256"), str):
+            return artifact["expected_sha256"]
         for key in ("expected_artifact_sha256", "artifact_sha256"):
             val = subj.get(key)
             if isinstance(val, str) and S64.fullmatch(val):
@@ -2402,7 +2406,10 @@ def init_workspace_run(
 
     eff_oracle_sha = oracle_sha256 or (plan_obj.get("oracle_sha256") if plan_obj and plan_format == 2 else None)
     eff_design_sha = design_sha256 or (plan_obj.get("design_sha256") if plan_obj and plan_format == 2 else None)
-    eff_exp_art = expected_artifact_sha256 or (_extract_expected_artifact_sha(plan_obj) if plan_obj else None)
+    plan_artifact = _extract_expected_artifact_sha(plan_obj) if plan_obj else None
+    if expected_artifact_sha256 is not None and plan_artifact is not None:
+        _require(expected_artifact_sha256 == plan_artifact, "artifact_pin_mismatch", "Artifact differs from plan.")
+    eff_exp_art = expected_artifact_sha256 or plan_artifact
     if eff_exp_art is not None:
         _require_hex64(eff_exp_art, "expected_artifact_sha256")
 
@@ -3041,6 +3048,188 @@ def _record_bundle_finalization(
     return receipt, plan_obj, manifest_obj, fmt
 
 
+def _export_artifacts(rdir, meta, attempt, exp_bytes, rep_bytes, gate_decision):
+    exp_ref = _store_artifact_blob(
+        rdir,
+        exp_bytes,
+        kind="qa_export",
+        media_type="application/json",
+        producer_run_id=meta["native_run_id"],
+        schema_version=loads_strict(exp_bytes).get("schema", "sensei.qa/2.0"),
+        subject_ref=attempt["subject_ref"],
+        classification="redacted_export",
+        provenance="native_export",
+    )
+    out_refs = [exp_ref]
+    if rep_bytes is not None:
+        rep_ref = _store_artifact_blob(
+            rdir,
+            rep_bytes,
+            kind="qa_report",
+            media_type="application/json",
+            producer_run_id=meta["native_run_id"],
+            schema_version=evidence.REPORT_SCHEMA,
+            subject_ref=attempt["subject_ref"],
+            classification="redacted_export",
+            provenance="native_report",
+        )
+        out_refs.append(rep_ref)
+
+    if gate_decision is not None:
+        gate_ref = _store_artifact_blob(
+            rdir,
+            canon(gate_decision),
+            kind="gate_decision",
+            media_type="application/json",
+            producer_run_id=meta["native_run_id"],
+            schema_version=gate_decision["schema"],
+            subject_ref=attempt["subject_ref"],
+            classification="redacted_export",
+            provenance="native_gate",
+        )
+    else:
+        gate_ref = None
+
+    return out_refs, gate_ref
+
+
+def _acknowledge_export(conn, rdir, attempt, out_refs, gate_ref, gate_decision, *, recovered=False):
+    exp_sha = out_refs[0]["sha256"]
+    rep_sha = out_refs[1]["sha256"] if len(out_refs) > 1 else None
+    gate_exit_code = gate_decision["exit_code"] if gate_decision else None
+    gate_verdict = gate_decision["verdict"] if gate_decision else None
+    conn.execute(
+        """UPDATE attempts SET export_sha256=?, report_sha256=?, gate_exit_code=?, gate_verdict=?,
+           acknowledgment_state='acknowledged', next_safe_action='replay',
+           redacted_reason=?, updated_at=? WHERE attempt_id=?""",
+        (
+            exp_sha,
+            rep_sha,
+            gate_exit_code,
+            gate_verdict,
+            f"Export acknowledged ({exp_sha[:12]}); gate_exit={gate_exit_code}.",
+            now_iso(),
+            attempt["attempt_id"],
+        ),
+    )
+    conn.commit()
+    _emit_checkpoint_and_event(
+        conn,
+        rdir,
+        stage_id="qa:export",
+        event_kind="qa.export.ack_recovered.v1" if recovered else "qa.export.acknowledged.v1",
+        summary=f"Native export verified and acknowledged ({exp_sha[:12]}).",
+        execution_state="completed",
+        effect_certainty="confirmed",
+        acknowledgment_state="acknowledged",
+        next_safe_action="replay",
+        attempt_id=attempt["attempt_id"],
+        native_operation_id=attempt["native_operation_id"],
+        revision=attempt["revision"],
+        subject_ref=attempt["subject_ref"],
+        output_refs=out_refs,
+        update_derived_status=not bool(gate_ref),
+    )
+    if gate_ref is not None:
+        _emit_checkpoint_and_event(
+            conn,
+            rdir,
+            stage_id="qa:gate",
+            event_kind="qa.gate.evaluated.v1",
+            summary=f"Native gate evaluated (verdict={gate_verdict}, exit={gate_exit_code}).",
+            execution_state="completed",
+            effect_certainty="confirmed",
+            acknowledgment_state="acknowledged",
+            next_safe_action="replay",
+            attempt_id=attempt["attempt_id"],
+            native_operation_id=attempt["native_operation_id"],
+            revision=attempt["revision"],
+            subject_ref=attempt["subject_ref"],
+            output_refs=[gate_ref],
+            update_derived_status=True,
+        )
+
+
+def _transfer_pins(conn, attempt):
+    rows = conn.execute(
+        """SELECT kind, sha256 FROM pins WHERE attempt_id=? AND revision=?
+           AND kind IN ('export_sha256','report_sha256','gate_sha256','gate_skipped')""",
+        (attempt["attempt_id"], attempt["revision"]),
+    ).fetchall()
+    pins = {row["kind"]: row["sha256"] for row in rows}
+    _require(len(pins) == len(rows), "integrity_failure", "Ambiguous export pins.")
+    return pins
+
+
+def _read_pinned_gate(rdir, pins, verdict):
+    if "gate_sha256" not in pins:
+        _require("gate_skipped" in pins and pins["gate_skipped"] == pins.get("export_sha256"),
+                 "integrity_failure", "Missing gate decision.")
+        return None
+    _require("gate_skipped" not in pins, "integrity_failure", "Conflicting gate pins.")
+    digest = _require_hex64(pins["gate_sha256"], "gate_sha256", code="integrity_failure")
+    raw = read_regular(str(rdir / "artifacts" / "sha256" / digest), limit=CAP)
+    _require(sha256_bytes(raw) == digest, "integrity_failure", "Mismatched gate decision.")
+    gate = loads_strict(raw)
+    _require(isinstance(gate, dict) and is_int(gate.get("exit_code")) and gate["exit_code"] in (0, 1, 2)
+             and gate.get("verdict") == verdict, "integrity_failure", "Gate disagrees with export.")
+    return gate
+
+
+def _verify_acknowledged_gate(conn, rdir, attempt):
+    pins = _transfer_pins(conn, attempt)
+    if "gate_sha256" not in pins and "gate_skipped" not in pins:
+        # Imported native exports have no workspace gate. Older completed gates
+        # have no staged pin, but a lost acknowledgment must never imply a pass.
+        _require(not pins or attempt["gate_exit_code"] is not None, "integrity_failure",
+                 "Cannot establish whether the original gate ran.")
+        return
+    _require(pins.get("export_sha256") == attempt["export_sha256"],
+             "integrity_failure", "Staged export pin differs from acknowledgment.")
+    gate = _read_pinned_gate(rdir, pins, attempt["gate_verdict"])
+    _require(attempt["gate_exit_code"] == (gate["exit_code"] if gate else None),
+             "integrity_failure", "Acknowledgment disagrees with original gate.")
+
+
+def _recover_transfer(conn, rdir, attempt, pins):
+    """Never derive the expected digest or the original gate policy from the transfer."""
+    def pinned_bytes(path, key):
+        raw = read_regular(str(path), limit=CAP)
+        _require(sha256_bytes(raw) == pins.get(key), "integrity_failure", f"Missing or mismatched {key}.")
+        return raw
+
+    exp_bytes = pinned_bytes(attempt["export_path"], "export_sha256")
+    rep_bytes = None
+    if attempt["plan_format"] == 2:
+        rep_bytes = pinned_bytes(attempt["report_path"], "report_sha256")
+        evidence.verify_export_v2(
+            attempt["export_path"], pins["export_sha256"], attempt["bundle_path"],
+            report_path=attempt["report_path"],
+            expected_pins={
+                "plan_sha256": attempt["plan_sha256"],
+                "oracle_sha256": attempt["oracle_sha256"],
+                "subject_digest": attempt["subject_ref"],
+            },
+        )
+    gate = _read_pinned_gate(rdir, pins, loads_strict(exp_bytes)["verdict"])
+    out_refs, gate_ref = _export_artifacts(rdir, _get_meta(conn), attempt, exp_bytes, rep_bytes, gate)
+    _acknowledge_export(conn, rdir, attempt, out_refs, gate_ref, gate, recovered=True)
+    return {
+        "attempt_id": attempt["attempt_id"],
+        "native_operation_id": attempt["native_operation_id"],
+        "action": "recovered_export_ack",
+        "execution_state": "completed",
+        "effect_certainty": "confirmed",
+        "acknowledgment_state": "acknowledged",
+        "next_safe_action": "replay",
+        "export_sha256": pins["export_sha256"],
+        "report_sha256": pins.get("report_sha256"),
+        "gate_exit_code": gate["exit_code"] if gate else None,
+        "gate_verdict": gate["verdict"] if gate else None,
+        "checks_dispatched": 0,
+    }
+
+
 def _reconcile_attempt_locked(
     conn: sqlite3.Connection,
     rdir: Path,
@@ -3176,78 +3365,21 @@ def _reconcile_attempt_locked(
             return _hold_missing_native(conn, rdir, attempt, "Native bundle missing for staged receipt; holding.")
         try:
             _verify_native_bundle_any(bpath, expected_format=attempt["plan_format"])
-        except QAError as exc:
-            return _hold_missing_native(conn, rdir, attempt, f"Native bundle verification failed: {exc.code}")
+            for filename, key in (("receipt.json", "receipt_sha256"), ("manifest.json", "manifest_sha256"),
+                                  ("COMPLETE", "marker_sha256")):
+                _require(fp(str(bpath / filename))[0] == attempt[key], "integrity_failure",
+                         "Staged bundle no longer matches its confirmed observations.")
+        except (OSError, QAError) as exc:
+            code = exc.code if isinstance(exc, QAError) else "missing_native_state"
+            return _hold_missing_native(conn, rdir, attempt, f"Native bundle verification failed: {code}")
 
-        exp_path = Path(attempt["export_path"]) if attempt["export_path"] else None
-        rep_path = Path(attempt["report_path"]) if attempt["report_path"] else None
-        if exp_path and exp_path.is_file() and (attempt["plan_format"] == 1 or (rep_path and rep_path.is_file())):
-            exp_bytes = read_regular(str(exp_path), limit=CAP)
-            exp_sha = sha256_bytes(exp_bytes)
-            exp_obj = loads_strict(exp_bytes)
-            meta = _get_meta(conn)
-            if attempt["plan_format"] == 2:
-                evidence.verify_export_v2(
-                    str(exp_path),
-                    exp_sha,
-                    str(bpath),
-                    report_path=str(rep_path),
-                    expected_pins={
-                        "plan_sha256": attempt["plan_sha256"],
-                        "oracle_sha256": attempt["oracle_sha256"],
-                        "subject_digest": attempt["subject_ref"],
-                    },
-                )
-                rep_bytes = read_regular(str(rep_path), limit=CAP)
-                rep_sha = sha256_bytes(rep_bytes)
-            else:
-                rep_sha = None
-            exp_ref = _store_artifact_blob(
-                rdir,
-                exp_bytes,
-                kind="qa_export",
-                media_type="application/json",
-                producer_run_id=meta["native_run_id"],
-                schema_version=exp_obj.get("schema", "sensei.qa/2.0"),
-                subject_ref=attempt["subject_ref"],
-                classification="redacted_export",
-                provenance="reconciled_lost_export_ack",
-            )
-            ts = now_iso()
-            conn.execute(
-                """UPDATE attempts SET export_sha256=?, report_sha256=?, acknowledgment_state='acknowledged',
-                   next_safe_action='replay', redacted_reason=?, updated_at=? WHERE attempt_id=?""",
-                (exp_sha, rep_sha, "Recovered lost export acknowledgment from verified bytes.", ts, attempt["attempt_id"]),
-            )
-            _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"], kind="export_sha256", sha256=exp_sha, locator=exp_ref["relative_path"])
-            conn.commit()
-            _emit_checkpoint_and_event(
-                conn,
-                rdir,
-                stage_id="qa:export",
-                event_kind="qa.export.ack_recovered.v1",
-                summary=f"Recovered lost export ack ({exp_sha[:12]}) without re-executing checks.",
-                execution_state="completed",
-                effect_certainty="confirmed",
-                acknowledgment_state="acknowledged",
-                next_safe_action="replay",
-                attempt_id=attempt["attempt_id"],
-                native_operation_id=attempt["native_operation_id"],
-                revision=attempt["revision"],
-                subject_ref=attempt["subject_ref"],
-                output_refs=[exp_ref],
-            )
-            return {
-                "attempt_id": attempt["attempt_id"],
-                "native_operation_id": attempt["native_operation_id"],
-                "action": "recovered_export_ack",
-                "execution_state": "completed",
-                "effect_certainty": "confirmed",
-                "acknowledgment_state": "acknowledged",
-                "next_safe_action": "replay",
-                "export_sha256": exp_sha,
-                "checks_dispatched": 0,
-            }
+        try:
+            pins = _transfer_pins(conn, attempt)
+            if pins or any(attempt[key] and Path(attempt[key]).exists() for key in ("export_path", "report_path")):
+                return _recover_transfer(conn, rdir, attempt, pins)
+        except (OSError, QAError) as exc:
+            code = exc.code if isinstance(exc, QAError) else "missing_native_state"
+            return _hold_missing_native(conn, rdir, attempt, f"Cannot recover staged transfer: {code}")
         return {
             "attempt_id": attempt["attempt_id"],
             "native_operation_id": attempt["native_operation_id"],
@@ -3271,6 +3403,7 @@ def _reconcile_attempt_locked(
                 )
             exp_bytes = read_regular(attempt["export_path"], limit=CAP)
             _require(sha256_bytes(exp_bytes) == attempt["export_sha256"], "export_sha256_mismatch", "Export digest mismatch.")
+            _verify_acknowledged_gate(conn, rdir, attempt)
         except (QAError, FileNotFoundError) as exc:
             code = exc.code if isinstance(exc, QAError) else "missing_native_state"
             return _hold_missing_native(conn, rdir, attempt, f"Acknowledged native evidence unavailable or corrupt: {code}")
@@ -3278,6 +3411,8 @@ def _reconcile_attempt_locked(
             "attempt_id": attempt["attempt_id"],
             "native_operation_id": attempt["native_operation_id"],
             "action": "verified_replayable",
+            "gate_exit_code": attempt["gate_exit_code"],
+            "gate_verdict": attempt["gate_verdict"],
             "execution_state": "completed",
             "effect_certainty": "confirmed",
             "acknowledgment_state": "acknowledged",
@@ -3423,11 +3558,21 @@ def run_workspace_attempt(
             # Verify stored plan bytes still match pin before any action.
             _, plan_obj, plan_fmt = _load_and_verify_plan(eff_plan_path, eff_plan_sha, attempt["oracle_sha256"])
 
-            # Load optional build_receipt / candidate from stored metadata if not explicitly passed.
-            if build_receipt is None and meta["build_receipt_path"] and Path(meta["build_receipt_path"]).is_file():
-                build_receipt = loads_strict(read_regular(meta["build_receipt_path"], limit=CAP))
+            # Check the admitted inputs before dispatch or reuse, including implicit file inputs.
+            gate_oracle_bytes = None
+            if meta["oracle_path"]:
+                gate_oracle_bytes, _ = _load_and_verify_oracle(meta["oracle_path"], attempt["oracle_sha256"])
+            if meta["build_receipt_path"]:
+                receipt_bytes = read_regular(meta["build_receipt_path"], limit=CAP)
+                _require(sha256_bytes(receipt_bytes) == meta["build_receipt_sha256"],
+                         "build_receipt_mismatch", "Build receipt differs from admitted bytes.")
+                admitted = loads_strict(receipt_bytes)
+                _require(build_receipt is None or canon(build_receipt) == canon(admitted),
+                         "build_receipt_mismatch", "Supplied build receipt differs from admitted receipt.")
+                build_receipt = admitted
             if candidate_obj is None and meta["candidate_path"] and Path(meta["candidate_path"]).is_file():
                 candidate_obj = loads_strict(read_regular(meta["candidate_path"], limit=CAP))
+                _verify_attempt_inputs(meta, attempt, candidate_obj=candidate_obj)
 
             state = attempt["acknowledgment_state"]
             checks_dispatched = 0
@@ -3441,7 +3586,7 @@ def run_workspace_attempt(
                 )
 
             # Reconcile ambiguous in-flight execution BEFORE doing anything else
-            if state == "dispatched_unacknowledged":
+            if state in ("dispatched_unacknowledged", "receipt_staged"):
                 rec = _reconcile_attempt_locked(conn, rdir, attempt)
                 if rec["action"] == "held":
                     raise QAError(
@@ -3467,6 +3612,7 @@ def run_workspace_attempt(
                             "Acknowledged attempt is missing export_path or export_sha256; cannot replay unverified export.",
                             code="missing_native_state",
                         )
+                    _verify_acknowledged_gate(conn, rdir, attempt)
                     if plan_fmt == 2:
                         evidence.verify_export_v2(
                             exp_path,
@@ -3671,49 +3817,12 @@ def run_workspace_attempt(
                 exp_path = Path(attempt["export_path"])
                 rep_path = Path(attempt["report_path"])
 
-                if exp_path.is_file():
-                    # Lost-ack recovery: verify existing export bytes rather than overwriting.
-                    exp_bytes = read_regular(str(exp_path), limit=CAP)
-                    exp_sha = sha256_bytes(exp_bytes)
-                    if plan_fmt == 2:
-                        evidence.verify_export_v2(
-                            str(exp_path),
-                            exp_sha,
-                            str(bpath),
-                            report_path=str(rep_path),
-                            expected_pins={
-                                "plan_sha256": eff_plan_sha,
-                                "oracle_sha256": attempt["oracle_sha256"],
-                                "subject_digest": attempt["subject_ref"],
-                            },
-                            captures_dir=captures_dir,
-                            build_receipt=build_receipt,
-                            trusted_policy=trusted_policy,
-                            expected_subject=expected_subject or subject_obj or plan_obj.get("subject"),
-                        )
-                        rep_bytes = read_regular(str(rep_path), limit=CAP)
-                        rep_sha = sha256_bytes(rep_bytes)
-                    else:
-                        _require(candidate_obj is not None, "candidate_required", "v1 export verification requires candidate.")
-                        _verify_v1_export_local(
-                            export_path=str(exp_path),
-                            export_sha256=exp_sha,
-                            bundle_dir=str(bpath),
-                            candidate_obj=candidate_obj,
-                            plan_sha256=eff_plan_sha,
-                            task_id=task_id or "qa",
-                            suite=suite or "default",
-                        )
-                        rep_bytes = None
-                        rep_sha = None
-                    export_obj = loads_strict(exp_bytes)
-                else:
-                    _mkdir_p_0700(exp_dir)
-                    if plan_fmt == 2:
+                _mkdir_p_0700(exp_dir)
+                if plan_fmt == 2:
+                    with tempfile.TemporaryDirectory(dir=exp_dir) as stage:
                         exp_bytes, export_obj, rep_bytes, _ = evidence.export_v2(
                             str(bpath),
-                            str(exp_path),
-                            report_out=str(rep_path),
+                            stage,
                             task_id=task_id if task_id is not None else plan_obj.get("task_id"),
                             suite=suite if suite is not None else plan_obj.get("suite"),
                             captures_dir=captures_dir,
@@ -3723,66 +3832,22 @@ def run_workspace_attempt(
                             expected_stage=attempt["stage"],
                             expected_operation=attempt["native_operation_id"],
                         )
-                        exp_sha = sha256_bytes(exp_bytes)
-                        rep_sha = sha256_bytes(rep_bytes)
-                    else:
-                        qas = _import_v1_module()
-                        receipt_v1, plan_v1, _ = qas.verify_bundle(str(bpath))
-                        if candidate_obj is None:
-                            raise QAError("v1 export requires candidate_path/candidate_obj.", code="candidate_required")
-                        shared = qas.validate("candidate", candidate_obj)
-                        if shared != qas.common_candidate(plan_v1, shared["base_commit"]):
-                            raise QAError("shared candidate does not match QA source/fixture/environment", code="candidate_mismatch")
-                        export_obj = qas.native_export(str(bpath), receipt_v1, shared, task_id or "qa", suite or "default")
-                        exp_bytes = canon(export_obj)
-                        write_exclusive(str(exp_path), exp_bytes, mode=0o600)
-                        exp_sha = sha256_bytes(exp_bytes)
-                        rep_bytes = None
-                        rep_sha = None
-
-                if fault_inject == "after_export_lost_ack":
-                    raise QAError("Simulated lost acknowledgment after export write.", code="simulated_interrupt")
-
-                exp_ref = _store_artifact_blob(
-                    rdir,
-                    exp_bytes,
-                    kind="qa_export",
-                    media_type="application/json",
-                    producer_run_id=meta["native_run_id"],
-                    schema_version=export_obj.get("schema", "sensei.qa/2.0"),
-                    subject_ref=attempt["subject_ref"],
-                    classification="redacted_export",
-                    provenance="native_export",
-                )
-                out_refs = [exp_ref]
-                exp_sha = exp_ref["sha256"]
-                if rep_bytes is not None and rep_sha is not None:
-                    rep_ref = _store_artifact_blob(
-                        rdir,
-                        rep_bytes,
-                        kind="qa_report",
-                        media_type="application/json",
-                        producer_run_id=meta["native_run_id"],
-                        schema_version=evidence.REPORT_SCHEMA,
-                        subject_ref=attempt["subject_ref"],
-                        classification="redacted_export",
-                        provenance="native_report",
-                    )
-                    out_refs.append(rep_ref)
-                    rep_sha = rep_ref["sha256"]
-                    _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"], kind="report_sha256", sha256=rep_sha, locator=rep_ref["relative_path"])
-
-                _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"], kind="export_sha256", sha256=exp_sha, locator=exp_ref["relative_path"])
+                else:
+                    qas = _import_v1_module()
+                    receipt_v1, plan_v1, _ = qas.verify_bundle(str(bpath))
+                    if candidate_obj is None:
+                        raise QAError("v1 export requires candidate_path/candidate_obj.", code="candidate_required")
+                    shared = qas.validate("candidate", candidate_obj)
+                    if shared != qas.common_candidate(plan_v1, shared["base_commit"]):
+                        raise QAError("shared candidate does not match QA source/fixture/environment", code="candidate_mismatch")
+                    export_obj = qas.native_export(str(bpath), receipt_v1, shared, task_id or "qa", suite or "default")
+                    exp_bytes = canon(export_obj)
+                    rep_bytes = None
 
                 # Gate evaluation
                 if do_gate:
                     if plan_fmt == 2:
                         rep_obj_for_gate = loads_strict(rep_bytes) if rep_bytes else loads_strict(exp_bytes)
-                        gate_oracle_bytes = (
-                            read_regular(meta["oracle_path"], limit=CAP)
-                            if (meta["oracle_path"] and Path(meta["oracle_path"]).is_file())
-                            else None
-                        )
                         effective_require_lineage = False if allow_unverified_lineage else bool(require_lineage)
                         gate_decision = evidence.gate_v2(
                             rep_obj_for_gate,
@@ -3803,72 +3868,26 @@ def run_workspace_attempt(
                             "exit_code": gate_exit_code,
                             "verdict": gate_verdict,
                         }
-                    gate_ref = _store_artifact_blob(
-                        rdir,
-                        canon(gate_decision),
-                        kind="gate_decision",
-                        media_type="application/json",
-                        producer_run_id=meta["native_run_id"],
-                        schema_version=gate_decision["schema"],
-                        subject_ref=attempt["subject_ref"],
-                        classification="redacted_export",
-                        provenance="native_gate",
-                    )
-                else:
-                    gate_ref = None
 
-                export_sha = exp_sha
-                report_sha = rep_sha
-                conn.execute(
-                    """UPDATE attempts SET export_sha256=?, report_sha256=?, gate_exit_code=?, gate_verdict=?,
-                       acknowledgment_state='acknowledged', next_safe_action='replay',
-                       redacted_reason=?, updated_at=? WHERE attempt_id=?""",
-                    (
-                        exp_sha,
-                        rep_sha,
-                        gate_exit_code,
-                        gate_verdict,
-                        f"Export acknowledged ({exp_sha[:12]}); gate_exit={gate_exit_code}.",
-                        now_iso(),
-                        attempt["attempt_id"],
-                    ),
-                )
+                # Commit a private decision and independent digests before publishing
+                # either file. A skipped gate is explicit and bound to this export.
+                out_refs, gate_ref = _export_artifacts(rdir, meta, attempt, exp_bytes, rep_bytes, gate_decision)
+                export_sha = out_refs[0]["sha256"]
+                report_sha = out_refs[1]["sha256"] if rep_bytes is not None else None
+                pins = [("export_sha256", out_refs[0])]
+                if rep_bytes is not None:
+                    pins.append(("report_sha256", out_refs[1]))
+                pins.append(("gate_sha256", gate_ref) if gate_ref else ("gate_skipped", out_refs[0]))
+                for kind, ref in pins:
+                    _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"],
+                                kind=kind, sha256=ref["sha256"], locator=ref["relative_path"])
                 conn.commit()
-                _emit_checkpoint_and_event(
-                    conn,
-                    rdir,
-                    stage_id="qa:export",
-                    event_kind="qa.export.acknowledged.v1",
-                    summary=f"Native export verified and acknowledged ({exp_sha[:12]}).",
-                    execution_state="completed",
-                    effect_certainty="confirmed",
-                    acknowledgment_state="acknowledged",
-                    next_safe_action="replay",
-                    attempt_id=attempt["attempt_id"],
-                    native_operation_id=attempt["native_operation_id"],
-                    revision=attempt["revision"],
-                    subject_ref=attempt["subject_ref"],
-                    output_refs=out_refs,
-                    update_derived_status=not bool(gate_ref),
-                )
-                if gate_ref is not None:
-                    _emit_checkpoint_and_event(
-                        conn,
-                        rdir,
-                        stage_id="qa:gate",
-                        event_kind="qa.gate.evaluated.v1",
-                        summary=f"Native gate evaluated (verdict={gate_verdict}, exit={gate_exit_code}).",
-                        execution_state="completed",
-                        effect_certainty="confirmed",
-                        acknowledgment_state="acknowledged",
-                        next_safe_action="replay",
-                        attempt_id=attempt["attempt_id"],
-                        native_operation_id=attempt["native_operation_id"],
-                        revision=attempt["revision"],
-                        subject_ref=attempt["subject_ref"],
-                        output_refs=[gate_ref],
-                        update_derived_status=True,
-                    )
+                if rep_bytes is not None:
+                    write_exclusive(str(rep_path), rep_bytes, mode=0o600)
+                write_exclusive(str(exp_path), exp_bytes, mode=0o600)
+                if fault_inject == "after_export_lost_ack":
+                    raise QAError("Simulated lost acknowledgment after export write.", code="simulated_interrupt")
+                _acknowledge_export(conn, rdir, attempt, out_refs, gate_ref, gate_decision)
 
             updated = conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt["attempt_id"],)).fetchone()
             return {
