@@ -19,6 +19,14 @@ the observation-schema check passed both times. Missing peer and manual obligati
 remained explicit. This is local fixture evidence. Joint installed producer
 qualification, hosted CI and release status are tracked separately.
 
+## Required formal evidence (#59, #78)
+
+The frozen gate now holds a required proof that lacks the exact subject or
+oracle identity. The public CLI tests omit each identity and both, then
+supply the exact pair. Changing the claim, assumptions or variable bounds
+separately invalidates the plan, design approval and frozen oracle. Historical
+optional evidence remains readable. See [required formal evidence](docs/staged-qa-planning.md#required-formal-evidence).
+
 ## Standalone QA readback
 
 The [installed handoff test](tests/test_handoff.py) delivers the original

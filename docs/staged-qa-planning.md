@@ -43,6 +43,29 @@ to work without credentials, network access, or ManagerSensei.
 7. `qa-sensei planner-replay`:
    offline zero-call verification of any frozen `stage-output/1.0` artifact.
 
+## Required formal evidence
+
+Freeze the reviewed formal plans into the oracle before binding a candidate.
+For each required plan, run `formal-check` using the subject digest from the
+bound plan and the SHA-256 of the exact frozen oracle bytes. Supply that oracle
+and every required result to the gate. Repeat for each new subject, including
+a separate landed artifact.
+
+```sh
+qa-sensei formal-check --plan frozen-transfer.json \
+  --subject-digest "$SUBJECT_DIGEST" --oracle-sha256 "$ORACLE_SHA256" \
+  --out transfer-result.json
+qa-sensei gate --format 2 --export export.json --oracle oracle.json \
+  --formal-result transfer-result.json
+```
+
+Missing, malformed or mismatched identities on either side hold the gate
+with exit 2. Standalone checks can still emit unbound results for analysis.
+Historical optional evidence may omit these fields. A required counterexample
+fails the gate even when runtime behavior passes. A proof about an abstract
+model never upgrades failed runtime checks or establishes correspondence to
+the installed implementation.
+
 ## Mandatory boundaries in each phase
 
 Pass `--require-landed` to both `plan-integration` and `compile-oracle`

@@ -219,11 +219,9 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         route=for_route, required=True, mode="live",
     )
     formal_plans = []
-    formal_results = []
     if for_out["status"] == "completed":
         frozen_fp = freeze_formal_plan(for_out["payload"], reviewer="qa-lead")
         formal_plans.append(frozen_fp)
-        formal_results.append(verify_formal_plan(frozen_fp))
     else:
         print(f"NOTE: formal stage status={for_out['status']} hold_reasons={for_out.get('hold_reasons')}", file=sys.stderr)
 
@@ -276,6 +274,11 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
     oracle_bytes, ack = oracle_freeze(compiled["inventory"], compiled["draft"], approval, policy=policy, catalog=catalog)
     oracle_sha = ack["oracle_sha256"]
 
+    def proofs_for(export):
+        return [verify_formal_plan(plan, subject_digest=export["subject_digest"], oracle_sha256=oracle_sha)
+                for plan in formal_plans] or None
+
+
     # 6. Execute REAL installed-package/1 native flows (faulty baseline, good candidate, landed)
     with tempfile.TemporaryDirectory() as tmp:
         tpath = Path(tmp)
@@ -295,7 +298,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         bad_exp_bytes = (tpath / "bad_export.json").read_bytes()
         bad_exp_obj = json.loads(bad_exp_bytes)
         bad_rep_obj = json.loads((tpath / "bad_report.json").read_bytes())
-        bad_gate = evidence.gate_v2(bad_exp_obj, require_lineage=False, allow_unverified_lineage=True, formal_results=formal_results or None, oracle_bytes=oracle_bytes)
+        bad_gate = evidence.gate_v2(bad_exp_obj, require_lineage=False, allow_unverified_lineage=True, formal_results=proofs_for(bad_exp_obj), oracle_bytes=oracle_bytes)
 
         # 7. Live advisory Failure Analyst on verified faulty baseline report
         fa_out = run_failure_analyst(
@@ -326,6 +329,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         raw_reloc, _, rep_reloc = evidence.verify_export_v2(
             str(reloc / "export.json"), good_exp_sha, str(reloc / "bundle"), report_path=str(reloc / "report.json")
         )
+        formal_results = proofs_for(json.loads(raw_reloc)) or []
         good_gate = evidence.gate_v2(json.loads(raw_reloc), require_lineage=False, allow_unverified_lineage=True, formal_results=formal_results or None, oracle_bytes=oracle_bytes)
 
         wrong_sha_refused = False
@@ -472,7 +476,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         landed_verdict = landed_obj["verdict"]
         landed_gate_exit = evidence.gate_v2(
             landed_obj, require_lineage=False, allow_unverified_lineage=True,
-            formal_results=formal_results or None,
+            formal_results=proofs_for(landed_obj),
             oracle_bytes=oracle_bytes,
         )["exit_code"]
         assert landed_verdict == "passed" and landed_gate_exit == 0
@@ -494,7 +498,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         landed_faulty_verdict = landed_bad_obj["verdict"]
         landed_faulty_gate_exit = evidence.gate_v2(
             landed_bad_obj, require_lineage=False, allow_unverified_lineage=True,
-            formal_results=formal_results or None,
+            formal_results=proofs_for(landed_bad_obj),
             oracle_bytes=oracle_bytes,
         )["exit_code"]
         assert landed_faulty_verdict == "failed" and landed_faulty_gate_exit == 1

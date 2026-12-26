@@ -2020,17 +2020,21 @@ def gate_v2(
                         hold_reasons.append(f"formal_required_mismatch:{pid}")
                     if exp.get("representation") is not None and fres.get("representation") != exp["representation"]:
                         hold_reasons.append(f"formal_representation_mismatch:{pid}")
-                    if fres.get("subject_digest") is not None and report_or_export.get("subject_digest") and fres["subject_digest"] != report_or_export["subject_digest"]:
-                        hold_reasons.append(f"formal_subject_mismatch:{pid}")
-                    if fres.get("oracle_sha256") is not None and report_or_export.get("oracle_sha256") and fres["oracle_sha256"] != report_or_export["oracle_sha256"]:
-                        hold_reasons.append(f"formal_oracle_mismatch:{pid}")
                     effective_req = exp["required"]
                 else:
-                    if fres.get("subject_digest") is not None and report_or_export.get("subject_digest") and fres["subject_digest"] != report_or_export["subject_digest"]:
-                        hold_reasons.append(f"formal_subject_mismatch:{pid}")
-                    if fres.get("oracle_sha256") is not None and report_or_export.get("oracle_sha256") and fres["oracle_sha256"] != report_or_export["oracle_sha256"]:
-                        hold_reasons.append(f"formal_oracle_mismatch:{pid}")
                     effective_req = bool(fres.get("required", False))
+
+                # A frozen required proof must identify the same subject and oracle as
+                # this observation. Historical optional checks may omit these fields.
+                for field, label in (("subject_digest", "subject"), ("oracle_sha256", "oracle")):
+                    actual = fres.get(field)
+                    bound = report_or_export.get(field)
+                    if has_expected and effective_req:
+                        matches = isinstance(bound, str) and S64.fullmatch(bound) and actual == bound
+                    else:
+                        matches = actual is None or not bound or actual == bound
+                    if not matches:
+                        hold_reasons.append(f"formal_{label}_mismatch:{pid}")
 
                 formal_summary.append({
                     "plan_id": pid,

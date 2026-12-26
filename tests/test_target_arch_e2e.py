@@ -388,8 +388,6 @@ class TargetArchE2ETests(unittest.TestCase):
             )
             self.assertEqual(formal_out["status"], "completed")
             frozen_formal = freeze_formal_plan(formal_out["payload"], reviewer="qa-lead")
-            formal_res = verify_formal_plan(frozen_formal)
-            self.assertEqual(formal_res["status"], "proved_under_assumptions")
 
             # Compile & freeze oracle BEFORE building/exposing candidate wheels!
             compiled = compile_plans_to_native(
@@ -437,6 +435,12 @@ class TargetArchE2ETests(unittest.TestCase):
             )
             oracle_sha = ack["oracle_sha256"]
 
+            def proof_for(export):
+                result = verify_formal_plan(frozen_formal, subject_digest=export["subject_digest"],
+                                            oracle_sha256=oracle_sha)
+                self.assertEqual(result["status"], "proved_under_assumptions")
+                return result
+
             # 2. Build real installable wheels and run REAL installed-package/1 native flows.
             with tempfile.TemporaryDirectory() as tmp:
                 tpath = Path(tmp)
@@ -474,7 +478,7 @@ class TargetArchE2ETests(unittest.TestCase):
                     bad_exp_obj,
                     require_lineage=False,
                     allow_unverified_lineage=True,
-                    formal_results=[formal_res],
+                    formal_results=[proof_for(bad_exp_obj)],
                     oracle_bytes=oracle_bytes,
                 )
                 self.assertEqual(bad_gate["exit_code"], 1, bad_gate)
@@ -562,7 +566,7 @@ class TargetArchE2ETests(unittest.TestCase):
                         json.loads(raw_reloc),
                         require_lineage=False,
                         allow_unverified_lineage=True,
-                        formal_results=[formal_res],
+                        formal_results=[proof_for(json.loads(raw_reloc))],
                         oracle_bytes=oracle_bytes,
                     )["exit_code"],
                     0,
