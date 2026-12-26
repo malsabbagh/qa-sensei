@@ -79,6 +79,17 @@ def is_v2_invocation(argv):
         "formal-freeze",
         "formal-check",
         "explain-failure",
+        "workspace-capabilities",
+        "workspace-resolve",
+        "workspace-init",
+        "workspace-adopt",
+        "workspace-rollback",
+        "workspace-run",
+        "workspace-reconcile",
+        "workspace-new-attempt",
+        "workspace-inspect",
+        "workspace-verify-export",
+        "workspace-backup",
     ):
         return True
     if cmd in ("run", "report", "export", "verify-export", "gate", "reconcile"):
@@ -1009,6 +1020,300 @@ def _cmd_plan_workflow(rest):
     return 0 if res["manifest"]["status"] in ("completed", "not_applicable") else 2
 
 
+def _add_workspace_root_args(parser):
+    parser.add_argument("--sensei-dir", action="append", default=None)
+    parser.add_argument("--workspace-config", default=None)
+
+
+def _resolve_required_sensei_root(args):
+    from . import workspace
+
+    res = workspace.resolve_sensei_root(
+        explicit_roots=args.sensei_dir,
+        config_path=args.workspace_config,
+    )
+    if not res["configured"] or not res["root"]:
+        raise QAError(
+            "Workspace root not configured; pass --sensei-dir, SENSEI_DIR, or --workspace-config.",
+            code="workspace_root_unset",
+        )
+    return res["root"]
+
+
+def _cmd_workspace(cmd, rest):
+    from . import workspace
+
+    parser = _V2Parser(prog=f"qa-sensei {cmd}")
+    if cmd == "workspace-capabilities":
+        parser.parse_args(rest)
+        emit(workspace.qa_capability_matrix())
+        return 0
+
+    if cmd == "workspace-resolve":
+        _add_workspace_root_args(parser)
+        args = parser.parse_args(rest)
+        res = workspace.resolve_sensei_root(
+            explicit_roots=args.sensei_dir,
+            config_path=args.workspace_config,
+        )
+        emit({"schema": "sensei.qa.workspace-resolve/1.0", **res})
+        return 0
+
+    if cmd == "workspace-init":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--repository-id", required=True)
+        parser.add_argument("--run-id", required=True)
+        parser.add_argument("--workspace-id", default=None)
+        parser.add_argument("--story-id", default=None)
+        parser.add_argument("--initiative-id", default=None)
+        parser.add_argument("--ticket-ref", action="append", default=[])
+        parser.add_argument("--correlation-id", default=None)
+        parser.add_argument("--oracle", default=None)
+        parser.add_argument("--oracle-sha256", default=None)
+        parser.add_argument("--plan", default=None)
+        parser.add_argument("--plan-sha256", default=None)
+        parser.add_argument("--candidate", default=None)
+        parser.add_argument("--build-receipt", default=None)
+        parser.add_argument("--subject", default=None)
+        parser.add_argument("--expected-artifact-sha256", default=None)
+        parser.add_argument("--storage-backend", default=None)
+        parser.add_argument("--revision", type=int, default=1)
+        parser.add_argument("--namespace", default=None)
+        parser.add_argument("--authorization-ref", default=None)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        result = workspace.init_workspace_run(
+            root,
+            repository_id=args.repository_id,
+            native_run_id=args.run_id,
+            workspace_id=args.workspace_id,
+            story_id=args.story_id,
+            initiative_id=args.initiative_id,
+            ticket_refs=args.ticket_ref,
+            correlation_id=args.correlation_id,
+            oracle_path=args.oracle,
+            oracle_sha256=args.oracle_sha256,
+            plan_path=args.plan,
+            plan_sha256=args.plan_sha256,
+            candidate_path=args.candidate,
+            build_receipt_path=args.build_receipt,
+            subject_path=args.subject,
+            expected_artifact_sha256=args.expected_artifact_sha256,
+            storage_backend=_load_optional_json(args.storage_backend),
+            admitted_revision=args.revision,
+            explicit_namespace=args.namespace,
+            authorization_ref=args.authorization_ref,
+        )
+        emit(result)
+        return 0
+
+    if cmd == "workspace-adopt":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--bundle", required=True)
+        parser.add_argument("--repository-id", required=True)
+        parser.add_argument("--run-id", required=True)
+        parser.add_argument("--workspace-id", default=None)
+        parser.add_argument("--export", default=None)
+        parser.add_argument("--report", default=None)
+        parser.add_argument("--oracle", default=None)
+        parser.add_argument("--oracle-sha256", default=None)
+        parser.add_argument("--candidate", default=None)
+        parser.add_argument("--story-id", default=None)
+        parser.add_argument("--initiative-id", default=None)
+        parser.add_argument("--ticket-ref", action="append", default=[])
+        parser.add_argument("--correlation-id", default=None)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        result = workspace.adopt_native_bundle(
+            root,
+            bundle_dir=args.bundle,
+            repository_id=args.repository_id,
+            native_run_id=args.run_id,
+            workspace_id=args.workspace_id,
+            export_path=args.export,
+            report_path=args.report,
+            oracle_path=args.oracle,
+            oracle_sha256=args.oracle_sha256,
+            candidate_path=args.candidate,
+            story_id=args.story_id,
+            initiative_id=args.initiative_id,
+            ticket_refs=args.ticket_ref,
+            correlation_id=args.correlation_id,
+        )
+        emit(result)
+        return 0
+
+    if cmd == "workspace-rollback":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--run-namespace", required=True)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        emit(workspace.rollback_workspace_run(root, args.run_namespace))
+        return 0
+
+    if cmd == "workspace-run":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--run-namespace", required=True)
+        parser.add_argument("--plan", default=None)
+        parser.add_argument("--plan-sha256", default=None)
+        parser.add_argument("--oracle-sha256", default=None)
+        parser.add_argument("--subject", default=None)
+        parser.add_argument("--candidate", default=None)
+        parser.add_argument("--expected-artifact-sha256", default=None)
+        parser.add_argument("--captures-dir", "--captures", dest="captures", default=None)
+        parser.add_argument("--build-receipt", default=None)
+        parser.add_argument("--policy", default=None)
+        parser.add_argument("--task-id", default=None)
+        parser.add_argument("--suite", default=None)
+        parser.add_argument("--no-export", action="store_true", default=False)
+        parser.add_argument("--no-gate", action="store_true", default=False)
+        parser.add_argument("--allow-unverified-lineage", action="store_true", default=False)
+        parser.add_argument("--formal-result", action="append", default=None)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        formal_results = (
+            [loads_strict(read_regular(p, limit=CAP)) for p in args.formal_result]
+            if args.formal_result
+            else None
+        )
+        result = workspace.run_workspace_attempt(
+            root,
+            args.run_namespace,
+            plan_path=args.plan,
+            plan_sha256=args.plan_sha256,
+            oracle_sha256=args.oracle_sha256,
+            subject_obj=_load_optional_json(args.subject),
+            candidate_obj=_load_optional_json(args.candidate),
+            expected_artifact_sha256=args.expected_artifact_sha256,
+            captures_dir=args.captures,
+            build_receipt=_load_optional_json(args.build_receipt),
+            trusted_policy=_load_optional_json(args.policy),
+            task_id=args.task_id,
+            suite=args.suite,
+            do_export=not args.no_export,
+            do_gate=not args.no_gate,
+            require_lineage=not args.allow_unverified_lineage,
+            allow_unverified_lineage=args.allow_unverified_lineage,
+            formal_results=formal_results,
+        )
+        emit(result)
+        return 0
+
+    if cmd == "workspace-reconcile":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--run-namespace", required=True)
+        parser.add_argument("--journal", default=None)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        result = workspace.reconcile_workspace_run(root, args.run_namespace, journal_path=args.journal)
+        emit(result)
+        return 0
+
+    if cmd == "workspace-new-attempt":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--run-namespace", required=True)
+        parser.add_argument("--authorization-ref", required=True)
+        parser.add_argument("--oracle", default=None)
+        parser.add_argument("--oracle-sha256", default=None)
+        parser.add_argument("--plan", default=None)
+        parser.add_argument("--plan-sha256", default=None)
+        parser.add_argument("--subject", default=None)
+        parser.add_argument("--candidate", default=None)
+        parser.add_argument("--build-receipt", default=None)
+        parser.add_argument("--expected-artifact-sha256", default=None)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        result = workspace.authorize_new_attempt(
+            root,
+            args.run_namespace,
+            authorization_ref=args.authorization_ref,
+            oracle_path=args.oracle,
+            oracle_sha256=args.oracle_sha256,
+            plan_path=args.plan,
+            plan_sha256=args.plan_sha256,
+            subject_path=args.subject,
+            candidate_path=args.candidate,
+            build_receipt_path=args.build_receipt,
+            expected_artifact_sha256=args.expected_artifact_sha256,
+        )
+        emit(result)
+        return 0
+
+    if cmd == "workspace-inspect":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--run-namespace", required=True)
+        parser.add_argument("--rebuild-status", action="store_true", default=False)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        emit(workspace.inspect_workspace_run(root, args.run_namespace, rebuild_status=args.rebuild_status))
+        return 0
+
+    if cmd == "workspace-verify-export":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--run-namespace", default=None)
+        parser.add_argument("--export", default=None)
+        parser.add_argument("--bundle", default=None)
+        parser.add_argument("--report", default=None)
+        parser.add_argument("--export-sha256", default=None)
+        parser.add_argument("--plan-sha256", default=None)
+        parser.add_argument("--oracle-sha256", default=None)
+        parser.add_argument("--subject-digest", default=None)
+        parser.add_argument("--expected-artifact-sha256", default=None)
+        parser.add_argument("--subject", default=None)
+        parser.add_argument("--build-receipt", default=None)
+        parser.add_argument("--policy", default=None)
+        parser.add_argument("--candidate", default=None)
+        parser.add_argument("--task-id", default=None)
+        parser.add_argument("--suite", default=None)
+        parser.add_argument("--stage", default=None)
+        parser.add_argument("--scope", default=None)
+        parser.add_argument("--obligation-id", default=None)
+        parser.add_argument("--operation-id", default=None)
+        args = parser.parse_args(rest)
+        root = None
+        if args.sensei_dir or args.workspace_config:
+            root = _resolve_required_sensei_root(args)
+        else:
+            res = workspace.resolve_sensei_root()
+            if res["configured"]:
+                root = res["root"]
+        result = workspace.verify_workspace_export(
+            export_path=args.export,
+            bundle_dir=args.bundle,
+            report_path=args.report,
+            sensei_root=root,
+            run_namespace=args.run_namespace,
+            expected_export_sha256=args.export_sha256,
+            expected_plan_sha256=args.plan_sha256,
+            expected_oracle_sha256=args.oracle_sha256,
+            expected_subject_digest=args.subject_digest,
+            expected_artifact_sha256=args.expected_artifact_sha256,
+            expected_subject=_load_optional_json(args.subject),
+            build_receipt=_load_optional_json(args.build_receipt),
+            trusted_policy=_load_optional_json(args.policy),
+            candidate_obj=_load_optional_json(args.candidate),
+            task_id=args.task_id,
+            suite=args.suite,
+            stage=args.stage,
+            scope=args.scope,
+            obligation_id=args.obligation_id,
+            operation_id=args.operation_id,
+        )
+        emit(result)
+        return 0
+
+    if cmd == "workspace-backup":
+        _add_workspace_root_args(parser)
+        parser.add_argument("--run-namespace", required=True)
+        parser.add_argument("--out", required=True)
+        args = parser.parse_args(rest)
+        root = _resolve_required_sensei_root(args)
+        emit(workspace.backup_workspace_run(root, args.run_namespace, args.out))
+        return 0
+
+    return _blocked(f"unsupported workspace command: {cmd}", code="unsupported_command")
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     with privacy_task():
@@ -1065,6 +1370,8 @@ def _dispatch_v2(argv):
             return _cmd_gate(rest)
         if cmd == "reconcile":
             return _cmd_reconcile(rest)
+        if cmd.startswith("workspace-"):
+            return _cmd_workspace(cmd, rest)
         return _blocked(f"unsupported v2 command: {cmd}", code="unsupported_command")
     except QAError as exc:
         return _blocked(str(exc), code=exc.code, details=exc.details)

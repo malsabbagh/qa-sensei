@@ -44,3 +44,5 @@ include tests/eval_hypothesis_stateful.py
 include tests/test_local_privacy.py
 include fixtures/ledger-cli-v2/requirement.json fixtures/ledger-cli-v2/builder.py
 include tests/test_target_arch_e2e.py
+include tests/test_workspace_checkpoint.py
+include tests/qualify_checkpoint_workspace.py
