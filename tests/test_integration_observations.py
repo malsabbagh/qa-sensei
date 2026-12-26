@@ -51,8 +51,8 @@ class IntegrationObservationsTest(unittest.TestCase):
             integration_output=integration, catalog=self.catalog,
             check_overrides={"CHK-restart": {
                 "actions": [{"action": "cli_add", "op": "add", "text": "baseline"},
-                            {"action": "cli_show", "op": "show", "note_id": "$last_id"}],
-                "expected": {"id": "$last_id", "text": "baseline"},
+                            {"action": "cli_show", "op": "argv", "args": ["list", "--json"], "parse_json": True}],
+                "expected": {"count": 1, "ids": ["entry-1"], "entries": {"entry-1": "baseline"}},
             }, **extra},
         )
 
@@ -72,6 +72,84 @@ class IntegrationObservationsTest(unittest.TestCase):
         with self.assertRaises(QAError) as held:
             self.compile()
         self.assertEqual(held.exception.code, "missing_restart_control")
+
+    def test_count_mismatches_are_structured_refusals_in_both_phases(self):
+        for scenario in self.payload["scenarios"]:
+            original = scenario["boundary_assertions"]
+            for changed in (original[:-1], [*original, "extra"]):
+                with self.subTest(stage=scenario["stage"], count=len(changed)):
+                    scenario["boundary_assertions"] = changed
+                    with self.assertRaises(QAError) as held:
+                        self.compile()
+                    self.assertEqual(held.exception.code, "unresolved_integration_scenario")
+                    scenario["boundary_assertions"] = original
+
+    def test_seed_aliases_and_later_writes_are_unrepresentable(self):
+        for scenario in self.payload["scenarios"]:
+            original = scenario["steps"]
+            seed, append, *rest = original
+            for steps in ([dict(seed, expected_effect=append["expected_effect"]), append, *rest],
+                          [seed, append, dict(append, step_id="again", expected_effect=seed["expected_effect"]), *rest]):
+                with self.subTest(stage=scenario["stage"], count=len(steps)):
+                    scenario["steps"] = steps
+                    with self.assertRaises(QAError) as held:
+                        self.compile()
+                    self.assertEqual(held.exception.code, "unresolved_integration_scenario")
+                    scenario["steps"] = original
+
+    def test_implicit_preservation_has_a_unique_frozen_binding(self):
+        from qasensei_v2.profiles.installed_package import _validate_check_actions
+
+        self.split_scenarios()
+        latest = self.payload["scenarios"][0]
+        latest["preserves_unrelated_data"] = True
+        check = next(c for c in self.compile()["draft"]["checks"] if c["check_id"] == "INT-pre-new")
+        bindings = check["setup"]["assertions_by_step"]
+        self.assertEqual(bindings, {"ST-3": "persist_across_restart", "preserve_unrelated": "preserves_unrelated_data"})
+        self.assertEqual(set(bindings), set(check["expected"]["observations"]))
+        self.assertEqual(set(bindings), {a["observe_as"] for a in _validate_check_actions(check) if "observe_as" in a})
+        latest["steps"][0]["step_id"] = "preserve_unrelated"
+        with self.assertRaises(QAError) as held:
+            self.compile()
+        self.assertEqual(held.exception.code, "unresolved_integration_scenario")
+
+    def test_faults_affect_only_the_selected_read_in_a_longer_ledger(self):
+        import os
+        import subprocess
+        import sys
+
+        for variant, damaged in (("faulty_latest", 11), ("faulty_prior", 10)):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                cli = Path(tmp) / "ledger.py"
+                cli.write_text(_load_builder()._render_cli_py(variant, "1.0.0"), encoding="utf-8")
+
+                def call(*args):
+                    return json.loads(subprocess.check_output(
+                        [sys.executable, "-I", str(cli), *args, "--json"],
+                        env={**os.environ, "NOTES_DATA_DIR": tmp}, timeout=10))
+
+                for number in range(1, 12):
+                    self.assertEqual(call("add", "--text", str(number))["id"], f"entry-{number}")
+                for number in range(1, 12):
+                    row = call("show", f"entry-{number}")
+                    self.assertEqual(row["text"], "changed" if number == damaged else str(number))
+
+    def test_ledger_list_uses_the_same_ordered_writes_as_the_frozen_journeys(self):
+        from qualify_round2_cli import _build_distinct_overrides
+
+        # Put the list after the integration journey. No landed writes may enter its expected state.
+        verification = {"checks": [{"check_id": "Z-list", "independent_observable": "all entries"}]}
+        for implicit in (False, True):
+            if implicit:
+                self.split_scenarios()
+                self.payload["scenarios"][0]["preserves_unrelated_data"] = True
+            overrides = _build_distinct_overrides(verification, self.payload)
+            checks = sorted(self.compile()["draft"]["checks"], key=lambda c: c["check_id"])
+            values = [a["text"] for c in checks if c["setup"].get("integration_stage") == "pre_merge"
+                      for a in c["actions"] if a["op"] == "add"]
+            values.extend(["pre-Z-list-1", "pre-Z-list-2"])
+            self.assertEqual(overrides["Z-list"]["expected"]["entries"],
+                             {f"entry-{i}": v for i, v in enumerate(values, 1)})
 
     def test_frozen_steps_keep_their_observation_and_distinct_expectation(self):
         checks = {c["check_id"]: c for c in self.compile()["draft"]["checks"]}
@@ -178,7 +256,8 @@ class IntegrationObservationsTest(unittest.TestCase):
         for original in self.payload["scenarios"]:
             latest = deepcopy(original)
             latest["scenario_id"] += "-new"
-            latest["steps"].pop()  # Keep the seed so this is an append even in an empty store.
+            latest["steps"].pop()
+            latest["steps"].pop(0)  # The landed phase starts with one append to an empty store.
             latest["preserves_unrelated_data"] = False
             latest["boundary_assertions"] = ["persist_across_restart"]
             prior = deepcopy(original)
@@ -277,6 +356,8 @@ class IntegrationObservationsTest(unittest.TestCase):
                             actual = check["observed"]["observations"]
                             self.assertEqual(set(actual), steps)
                             self.assertEqual(set(want), steps)
+                            if split and stage == "landed" and name.endswith("-new"):
+                                self.assertEqual(actual["ST-3"]["id"], "entry-1")
                             self.assertEqual(len({row["id"] for row in actual.values()}), len(steps))
                             self.assertEqual({k for k in want if actual[k] != want[k]}, {failed_step} & steps)
                         self.assertEqual(gate["exit_code"], 1 if failed_step else 0)

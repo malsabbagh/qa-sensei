@@ -94,11 +94,13 @@ Each operation runs in a fresh process against the same isolated data directory.
 To check an append, put `seed_data` before the write. An explicit
 `assert_unrelated_preserved` reads that earlier row by its own ID. With
 `preserves_unrelated_data` enabled the compiler supplies a separate seed or read
-when omitted. Named reads must follow the append in the same check. An
-additional write, an unbound seed or an unnamed read in that group is
-refused before dispatch. Reusing a row ID fails. A registered architecture JSON
-probe instead uses a fixed argument vector and the operator's exact expected
-object.
+when omitted. The generated read binds the step ID `preserve_unrelated` to
+`preserves_unrelated_data` in the same frozen map. A declared step cannot
+reuse this ID when the extra read is needed. Named reads must follow the
+append in the same check. An additional write, an unbound seed or an unnamed
+read in that group is refused before dispatch. Reusing a row ID fails.
+A registered architecture JSON probe uses a fixed argument vector and the
+operator's exact expected object.
 
 A live service or browser journey currently reports one persisted value per
 check. The compiler holds unsupported extra assertions, including a request for
@@ -109,7 +111,8 @@ synthetic.
 Run `python -m unittest discover -s tests -p test_integration_observations.py`
 to exercise six good and faulty wheel bindings with two reads in one check,
 then six more with independent mandatory checks. The two exit-zero faults
-alter only the latest read or only the prior row. Both the pre-merge and
+alter the latest or immediately preceding read by numeric row ID. The
+single-write landed control starts in an empty store. Both the pre-merge and
 landed gates must fail on the matching observation while the other passes.
 Each case builds from its own local Git commit. The export and gate check
 the exact source, wheel, plan and oracle against a local operator receipt.

@@ -400,6 +400,10 @@ class OracleCompilerTests(unittest.TestCase):
         validate_v2("compile-manifest", c1["compile_manifest"])
         Draft202012Validator(standalone_v2("compile-manifest")).validate(c1["compile_manifest"])
         self.assertIn("INT-SC-persist", c1["compile_manifest"]["compiled_integration_check_ids"])
+        for compiled, text in ((c1, "stored_total_cents == 875 after restart"),
+                               (c2, "stored_total_cents == 875 AND unrelated_entry == preserved")):
+            check, = [c for c in compiled["draft"]["checks"] if c["check_id"] == "INT-SC-persist"]
+            self.assertEqual(check["setup"]["assertions_by_step"], {"S3": text})
         self.assertNotEqual(c1["compile_manifest"]["draft_sha256"], c2["compile_manifest"]["draft_sha256"])
         self.assertNotEqual(c1["compile_manifest"]["design_sha256"], c2["compile_manifest"]["design_sha256"])
 

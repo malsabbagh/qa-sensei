@@ -84,7 +84,7 @@ def _cli_json(cli_bin: str, args: list[str], *, expect_rc: int | None = 0) -> tu
 
 def _build_distinct_overrides(ver_payload: dict, int_payload: dict) -> dict:
     """Bind component checks without replacing the compiled integration journeys."""
-    from qasensei_v2.planner.compiler import _installed_observations, _sanitize_id
+    from qasensei_v2.planner.compiler import _sanitize_id, installed_integration_writes
 
     overrides: dict[str, dict] = {}
     pre_items: list[tuple[str, str]] = []
@@ -105,8 +105,7 @@ def _build_distinct_overrides(ver_payload: dict, int_payload: dict) -> dict:
     for sc in int_payload["scenarios"]:
         if sc["stage"] == "pre_merge":
             cid = _sanitize_id("INT-" + _sanitize_id(sc["scenario_id"], "SC"), "INT")
-            actions, _ = _installed_observations(sc, {})
-            integration_adds[cid] = [a["text"] for a in actions if a["op"] == "add"]
+            integration_adds[cid] = installed_integration_writes(sc)
             pre_items.append((cid, "integration"))
 
     # installed-package/1 shares one isolated data_dir across checks in sorted check_id order.

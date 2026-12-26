@@ -116,8 +116,6 @@ def main(argv=None):
     if args.cmd == "add":
         entries = _load_entries()
         eid = f"entry-{{len(entries) + 1}}"
-        if VARIANT == "faulty_prior":
-            entries = {{key: "changed" for key in entries}}
         entries[eid] = args.text
         _save_entries(entries)
         print(json.dumps({{"id": eid, "text": args.text}}, sort_keys=True, separators=(",", ":")))
@@ -128,8 +126,12 @@ def main(argv=None):
             # Zero-exit behavioral failure in faulty_zero_exit variant!
             print(json.dumps({{"id": args.entry_id, "text": ""}}, sort_keys=True, separators=(",", ":")))
             return 0
-        if VARIANT == "faulty_latest" and len(entries) > 1 and args.entry_id == f"entry-{{len(entries)}}":
-            entries[args.entry_id] = "changed"
+        if VARIANT in ("faulty_latest", "faulty_prior"):
+            # Damage just the chosen read, even for one append or double-digit IDs.
+            ordered = sorted(entries, key=lambda key: int(key.removeprefix("entry-")))
+            offset = 1 if VARIANT == "faulty_latest" else 2
+            if len(ordered) >= offset and args.entry_id == ordered[-offset]:
+                entries[args.entry_id] = "changed"
         print(json.dumps({{"id": args.entry_id, "text": entries[args.entry_id]}}, sort_keys=True, separators=(",", ":")))
         return 0
     if args.cmd == "list":

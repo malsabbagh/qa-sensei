@@ -397,9 +397,23 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         # Mutate one boundary assertion in a copy of int_out and verify design_sha256 invalidates
         from qasensei_v2.planner.envelope import build_stage_output
 
+        from qasensei_v2.planner.compiler import _sanitize_id
+        from qasensei_v2.planner.integration import assertions_by_step
+
         mut_int_payload = deepcopy(int_out["payload"])
-        assertions = mut_int_payload["scenarios"][0]["boundary_assertions"]
-        assertions[0] = "MUTATED_ASSERTION: " + assertions[0]
+        scenario = mut_int_payload["scenarios"][0]
+        scenario_id = _sanitize_id(scenario["scenario_id"], "SC")
+        step_id = next(iter(assertions_by_step(scenario)))
+
+        def frozen_assertion(design):
+            check, = [c for c in design["draft"]["checks"]
+                      if c["setup"].get("integration_scenario_id") == scenario_id]
+            return check["setup"]["assertions_by_step"][step_id]
+
+        original = scenario["boundary_assertions"][0]
+        assert frozen_assertion(compiled) == original
+        changed = "MUTATED_ASSERTION: " + original
+        scenario["boundary_assertions"][0] = changed
         mut_int_out = build_stage_output(
             stage="integration",
             request_id="live-req-int-mut",
@@ -429,11 +443,14 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
                 stage="pre_merge",
             )
         except QAError as exc:
-            if exc.code != "unresolved_integration_obligations":
+            selected = ver_out["payload"]["boundary_obligations"]
+            if (exc.code != "unresolved_integration_obligations" or len(selected) < 2
+                    or original not in selected or changed in selected):
                 raise
             # A selected exact boundary name disappeared, so there is no design to freeze.
             integration_assertion_mutation_invalidates_design = True
         else:
+            assert frozen_assertion(mut_compiled) == changed
             integration_assertion_mutation_invalidates_design = (
                 mut_compiled["compile_manifest"]["design_sha256"]
                 != compiled["compile_manifest"]["design_sha256"]

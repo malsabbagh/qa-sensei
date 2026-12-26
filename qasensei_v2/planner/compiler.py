@@ -27,7 +27,7 @@ from ..oracle import (
     oracle_preview,
 )
 from .envelope import verify_upstream_chain
-from .integration import _OBSERVATIONS, _check_no_commands, validate_integration_plan
+from .integration import _check_no_commands, assertions_by_step, validate_integration_plan
 
 COMPILE_MANIFEST_SCHEMA = "sensei.qa.compile-manifest/1.0"
 
@@ -114,8 +114,18 @@ def _installed_observations(sc: dict, override: dict) -> tuple[list[dict], dict]
         else:
             _unresolved(sc, f"cannot execute {step['action']!r} as an installed CLI read")
     if preserve and "$seed_id" not in seen:
+        if any(step["step_id"].strip() == "preserve_unrelated" for step in steps):
+            _unresolved(sc, "implicit preservation conflicts with a declared step ID")
         add_read("preserve_unrelated", "$seed_id", seed)
     return actions, {"observations": observations}
+
+
+def installed_integration_writes(scenario: dict) -> tuple[str, ...]:
+    """Project the ordered appends from a validated installed ledger journey for fixture setup."""
+    if scenario["profile"] != "installed-package/1":
+        _unresolved(scenario, "ledger writes require an installed package")
+    actions, _ = _installed_observations(scenario, {})
+    return tuple(action["text"] for action in actions if action["op"] == "add")
 
 
 def _compile_integration_actions(scenario: dict, prof_id: str, prof_entry: dict, override: dict) -> tuple[list[dict], dict]:
@@ -532,13 +542,14 @@ def compile_plans_to_native(
             sc_stage = scenario["stage"]
 
             # Bind each original step and assertion to its native observation before freeze.
-            reads = [step for step in scenario["steps"] if step["action"] in _OBSERVATIONS]
+            bindings = assertions_by_step(scenario)
+            if any(a.get("observe_as") == "preserve_unrelated" for a in actions):
+                bindings.setdefault("preserve_unrelated", "preserves_unrelated_data")
             setup = {
                 "integration_scenario_id": sc_id,
                 "integration_stage": sc_stage,
                 "integration_steps": deepcopy(scenario["steps"]),
-                "assertions_by_step": {step["step_id"]: assertion
-                                       for step, assertion in zip(reads, assertions, strict=True)},
+                "assertions_by_step": bindings,
                 "components": list(integ_payload["components"]),
                 "setup_steps": list(integ_payload["setup_steps"]),
                 "cleanup_steps": list(integ_payload["cleanup_steps"]),
