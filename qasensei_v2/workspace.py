@@ -1693,17 +1693,20 @@ def _extract_subject_ref(plan_obj: dict[str, Any], plan_sha256: str, explicit_su
 def _extract_expected_artifact_sha(plan_obj: dict[str, Any]) -> str | None:
     subject = plan_obj.get("subject")
     subject = subject if isinstance(subject, dict) else {}
-    pins = set()
-    for obj, key in (
-        (plan_obj.get("artifact"), "expected_sha256"),
-        (subject.get("artifact"), "expected_sha256"),
-        (subject, "expected_artifact_sha256"),
-        (subject, "artifact_sha256"),
+    digest = None
+    for obj, path in (
+        (plan_obj.get("artifact"), "artifact.expected_sha256"),
+        (subject.get("artifact"), "subject.artifact.expected_sha256"),
+        (subject, "subject.expected_artifact_sha256"),
+        (subject, "subject.artifact_sha256"),
     ):
+        key = path.rsplit(".", 1)[-1]
         if isinstance(obj, dict) and obj.get(key) is not None:
-            pins.add(_require_hex64(obj[key], key))
-    _require(len(pins) <= 1, "artifact_pin_mismatch", "Conflicting artifact digests in the same plan.")
-    return next(iter(pins), None)
+            value = _require_hex64(obj[key], path)
+            _require(digest is None or value == digest, "artifact_pin_mismatch",
+                     f"{path} conflicts with the other artifact digests in the plan.")
+            digest = value
+    return digest
 
 
 def _import_v1_module():
@@ -3419,8 +3422,11 @@ def _reconcile_attempt_locked(
 
         try:
             pins = _transfer_pins(conn, attempt)
-            if pins or any(attempt[key] and Path(attempt[key]).exists() for key in ("export_path", "report_path")):
+            if pins:
+                # A committed publication intent is the only entry to transfer recovery.
                 return _recover_transfer(conn, rdir, attempt, pins)
+            if any(attempt[key] and Path(attempt[key]).exists() for key in ("export_path", "report_path")):
+                return _hold_missing_native(conn, rdir, attempt, "Unpinned transfer files cannot be acknowledged.")
         except (OSError, QAError) as exc:
             code = exc.code if isinstance(exc, QAError) else "missing_native_state"
             return _hold_missing_native(conn, rdir, attempt, f"Cannot recover staged transfer: {code}")
@@ -3605,7 +3611,10 @@ def run_workspace_attempt(
             # Check the admitted inputs before dispatch or reuse, including implicit file inputs.
             gate_oracle_bytes = None
             if meta["oracle_path"]:
-                gate_oracle_bytes, _ = _load_and_verify_oracle(meta["oracle_path"], attempt["oracle_sha256"])
+                try:
+                    gate_oracle_bytes, _ = _load_and_verify_oracle(meta["oracle_path"], attempt["oracle_sha256"])
+                except FileNotFoundError as exc:
+                    raise QAError("Admitted oracle is missing.", code="missing_native_state") from exc
             if meta["build_receipt_path"]:
                 try:
                     receipt_bytes = read_regular(meta["build_receipt_path"], limit=CAP)
@@ -3859,6 +3868,8 @@ def run_workspace_attempt(
             gate_decision = None
 
             if state == "receipt_staged" and do_export:
+                _require(not _transfer_pins(conn, attempt), "integrity_failure",
+                         "A staged transfer already exists for this attempt.")
                 bpath = Path(attempt["bundle_path"])
                 exp_dir = Path(attempt["export_dir"])
                 exp_path = Path(attempt["export_path"])
@@ -3925,8 +3936,6 @@ def run_workspace_attempt(
                 if rep_bytes is not None:
                     pins.append(("report_sha256", out_refs[1]))
                 pins.append(("gate_sha256", gate_ref) if gate_ref else ("gate_skipped", out_refs[0]))
-                _require(not _transfer_pins(conn, attempt), "integrity_failure",
-                         "A staged transfer already exists for this attempt.")
                 for kind, ref in pins:
                     _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"],
                                 kind=kind, sha256=ref["sha256"], locator=ref["relative_path"])

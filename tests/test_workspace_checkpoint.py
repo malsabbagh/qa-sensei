@@ -686,7 +686,10 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             )
             with self.assertRaises(QAError):
                 ws.run_workspace_attempt(r4, i4["run_namespace"], fault_inject="after_finalize_before_export")
-            ok4 = ws.run_workspace_attempt(r4, i4["run_namespace"], allow_unverified_lineage=True)
+            with mock.patch.object(ws, "_recover_transfer", side_effect=AssertionError("no transfer yet")):
+                ready = ws.reconcile_workspace_run(r4, i4["run_namespace"])
+                self.assertEqual((ready["action"], ready["checks_dispatched"]), ("ready_for_export", 0))
+                ok4 = ws.run_workspace_attempt(r4, i4["run_namespace"], allow_unverified_lineage=True)
             self.assertEqual(ok4["checks_dispatched"], 0)
             self.assertEqual(ok4["execution_count"], 1)
             self.assertEqual(ok4["acknowledgment_state"], "acknowledged")
@@ -861,7 +864,9 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                     self.assertEqual(rec["checks_dispatched"], 0)
                     if case == "legacy_gate":
                         self.assertEqual(rec["action"], "verified_replayable")
-                        self.assertEqual(ws.run_workspace_attempt(root, ns)["gate_exit_code"], 2)
+                        for _ in range(2):
+                            self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "verified_replayable")
+                            self.assertEqual(ws.run_workspace_attempt(root, ns)["gate_exit_code"], 2)
                     elif case == "skip":
                         self.assertEqual(rec["action"], "recovered_export_ack")
                         self.assertIsNone(ws.run_workspace_attempt(root, ns)["gate_exit_code"])
@@ -911,6 +916,10 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 with self.assertRaises(QAError) as err:
                     ws.run_workspace_attempt(root, ns)
                 self.assertEqual(err.exception.code, "oracle_digest_mismatch")
+                fix["oracle_path"].unlink()
+                with self.assertRaises(QAError) as err:
+                    ws.run_workspace_attempt(root, ns)
+                self.assertEqual(err.exception.code, "missing_native_state")
                 self.assertEqual(ws.inspect_workspace_run(root, ns)["attempts"][0]["execution_count"], 0)
 
     def test_adopt_non_destructive_and_rollback_preserves_original(self):
