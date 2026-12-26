@@ -1,0 +1,1108 @@
+"""Tests for planner stage restart, independent per-stage manifests, and runtime observation validation."""
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+from qasensei_v2.common import QAError, canon, normalized_sha, sha256_bytes
+from qasensei_v2.planner.workflow import (
+    ADVICE_KIND,
+    ADVICE_SCHEMA,
+    STAGE_MANIFEST_SCHEMA,
+    WORKFLOW_OVERLAY_SCHEMA,
+    load_stage_manifests,
+    run_planning_workflow,
+    stage_manifest_paths,
+    verify_stage_manifest,
+)
+from qasensei_v2.profiles import validate_required_observations
+from qasensei_v2.profiles.browser_journey import (
+    FakeBrowserDriver,
+    QUALIFICATION_TARGET,
+    run_browser_journey_plan,
+)
+from qasensei_v2.profiles.container_service import (
+    ContainerLifecycleController,
+    FakeContainerEngine,
+    run_container_service_plan,
+)
+from qasensei_v2.profiles.installed_package import run_installed_package_plan
+from qasensei_v2.workspace import init_workspace_run, inspect_workspace_run
+
+ROOT = Path(__file__).resolve().parent.parent
+NOTES_CLI_BUILDER = ROOT / "fixtures" / "notes-cli-v2" / "builder.py"
+
+
+def _load_notes_builder():
+    spec = importlib.util.spec_from_file_location("notes_cli_v2_builder_obs", NOTES_CLI_BUILDER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _subject(source_id: str = "story-ckpt-1") -> dict:
+    return {
+        "repo": "malsabbagh/demo",
+        "base": "a" * 40,
+        "head": "b" * 40,
+        "source_id": source_id,
+        "content_sha256": "c" * 64,
+    }
+
+
+def _story(title: str = "Durable ledger CLI persistence") -> dict:
+    return {
+        "story_id": "ledger-ckpt",
+        "title": title,
+        "requirements": [
+            {
+                "id": "REQ-1",
+                "text": "Added ledger entries must persist across subprocess restart.",
+                "mandatory": True,
+            }
+        ],
+        "user_outcomes": ["Durable entries survive restart"],
+        "scope": "CLI with JSON store",
+        "policy_constraints": ["pure stdlib"],
+        "clarifications": [],
+    }
+
+
+def _planner_config(base_url: str = "http://127.0.0.1:11434/api") -> dict:
+    return {
+        "schema": "sensei.qa.planner-config/1.0",
+        "default_route": {
+            "provider": "local-ollama",
+            "model": "gemma4:latest",
+            "base_url": base_url,
+            "credential_env": None,
+            "timeout_seconds": 30,
+            "max_repair_attempts": 0,
+        },
+        "stage_overrides": {},
+    }
+
+
+def _stage_payload(schema: str, inp: dict, *, fail_advice: bool = False) -> str | None:
+    if schema == ADVICE_SCHEMA:
+        if fail_advice:
+            return "not json"
+        return json.dumps({
+            "schema": ADVICE_SCHEMA,
+            "stage_id": inp["stage_id"],
+            "story_id": inp["story_id"],
+            "target_stage": inp["target_stage"],
+            "advisory_only": True,
+            "parent_artifact_digests": inp["parent_artifact_digests"],
+            "advice_items": [{
+                "advice_id": "ADV-1",
+                "criterion_ids": [inp["acceptance.criteria"][0]["criterion_id"]],
+                "category": "edge_case",
+                "recommendation": "Check empty-store restart.",
+                "rationale": "Boundary restarts can drop state.",
+            }],
+            "limitations": [],
+        })
+    if schema == "sensei.qa.acceptance-plan/1.0":
+        return json.dumps({
+            "schema": schema,
+            "story_id": inp["story_id"],
+            "revision": 1,
+            "prior_revision_digest": None,
+            "ambiguity_status": "clear",
+            "independence_statement": {"isolated_from_candidate": True, "limitations": []},
+            "criteria": [{
+                "criterion_id": "C-1",
+                "requirement_ids": ["REQ-1"],
+                "origin": "owner_requirement",
+                "mandatory": True,
+                "summary": "Entries persist across restart",
+                "pass_condition": "show returns entry after restart",
+                "fail_condition": "show misses entry after restart",
+                "waivable": False,
+            }],
+            "scope_exclusions": ["GUI"],
+            "unresolved_questions": [],
+        })
+    if schema == "sensei.qa.verification-plan/1.0":
+        return json.dumps({
+            "schema": schema,
+            "story_id": inp["story_id"],
+            "acceptance_revision": inp["revision"],
+            "parent_artifact_digest": inp["parent_artifact_digest"],
+            "boundary_obligations": ["persist_across_subprocess_restart"],
+            "risk_selection": None,
+            "checks": [{
+                "check_id": "CHK-C1",
+                "criterion_ids": ["C-1"],
+                "level": "integration",
+                "profile": "installed-package/1",
+                "proof_tier": "required",
+                "fixture_ref": "fixtures/ledger-cli-v2",
+                "independent_observable": "entry persisted across restart",
+                "expected_observable": {"persisted": True},
+                "negative_control": {
+                    "description": "volatile memory drops entry",
+                    "discriminating_observable": {"persisted": False},
+                },
+                "evidence_type": "cli_json_stdout",
+                "inconclusive_disposition": "incomplete_fail_closed",
+                "clarification_owner": "qa-lead",
+            }],
+        })
+    if schema == "sensei.qa.integration-plan/1.0":
+        return json.dumps({
+            "schema": schema,
+            "story_id": inp["story_id"],
+            "applicability": "applicable",
+            "not_applicable_reason": None,
+            "parent_artifact_digest": inp["parent_artifact_digest"],
+            "stage_scope": "pre_merge",
+            "components": ["ledger-cli", "json-store"],
+            "setup_steps": ["init temp store"],
+            "scenarios": [{
+                "scenario_id": "SC-premerge",
+                "criterion_ids": ["C-1"],
+                "profile": "installed-package/1",
+                "stage": "pre_merge",
+                "steps": [
+                    {"step_id": "s1", "action": "write_note", "target": "store", "criterion_ids": ["C-1"], "expected_effect": "entry saved"},
+                    {"step_id": "s2", "action": "restart_service", "target": "cli", "criterion_ids": ["C-1"], "expected_effect": "new subprocess"},
+                    {"step_id": "s3", "action": "assert_persisted", "target": "store", "criterion_ids": ["C-1"], "expected_effect": "entry present"},
+                ],
+                "boundary_assertions": ["entry survives subprocess restart"],
+                "failure_restart_control": {
+                    "control_type": "restart_loss",
+                    "description": "faulty baseline loses entry",
+                    "fails_when": "entry missing after restart",
+                },
+                "preserves_unrelated_data": True,
+                "evidence_types": ["cli_json_stdout"],
+            }],
+            "cleanup_steps": ["remove temp store"],
+        })
+    return None
+
+
+def _fake_transport(
+    calls: list[dict],
+    *,
+    crash_schema: str | None = None,
+    crash_stage: str | None = None,
+    fail_advice_stage: str | None = None,
+):
+    def _send(route: dict, messages: list[dict[str, str]]) -> tuple[str, str, dict]:
+        user = json.loads(messages[1]["content"])
+        schema = user["payload_schema"]
+        inp = user["input"]
+        stage_label = inp.get("stage_id") or schema
+        if crash_schema == schema or (crash_stage and inp.get("stage_id") == crash_stage):
+            raise RuntimeError(f"simulated crash on {stage_label}")
+        calls.append({
+            "schema": schema,
+            "stage_id": inp.get("stage_id"),
+            "has_advice": "advisory_inputs" in inp,
+            "model": route["model"],
+        })
+        usage = {"input_tokens": 5, "output_tokens": 10, "total_tokens": 15, "cost_usd": None, "known": True}
+        out = _stage_payload(schema, inp, fail_advice=(fail_advice_stage == inp.get("stage_id")))
+        assert out is not None, f"unexpected schema {schema}"
+        return (out, route["model"], usage)
+
+    return _send
+
+
+def _contracts() -> list[dict]:
+    return [{"contract_id": "ledger-cli-store", "components": ["cli", "store"], "durability": "json-file"}]
+
+
+def _resign_manifest(mf: dict) -> dict:
+    updated = {k: v for k, v in mf.items() if k != "manifest_sha256"}
+    updated["manifest_sha256"] = normalized_sha(updated)
+    return updated
+
+
+class PlannerStageManifestTests(unittest.TestCase):
+    def test_crash_after_acceptance_verification_and_specialist_resume_zero_repeat_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            overlay = {
+                "schema": WORKFLOW_OVERLAY_SCHEMA,
+                "base": "qa-default/1",
+                "add": [{
+                    "id": "edge-cases",
+                    "kind": ADVICE_KIND,
+                    "before": "verification",
+                    "reads": ["acceptance.criteria"],
+                    "feeds": "verification.advice",
+                    "optional": True,
+                }],
+            }
+            out_dir = root / "wf"
+
+            # 1. Crash on edge-cases right after acceptance completed.
+            calls1: list[dict] = []
+            with self.assertRaisesRegex(RuntimeError, "simulated crash on edge-cases"):
+                run_planning_workflow(
+                    request_id="r1",
+                    operation_id="op1",
+                    subject=_subject(),
+                    story_input=_story(),
+                    qualified_profiles=["installed-package/1"],
+                    planner_config=_planner_config(),
+                    overlay=overlay,
+                    overlay_dir=root,
+                    interface_contracts=_contracts(),
+                    out_dir=out_dir,
+                    transport_fn=_fake_transport(calls1, crash_stage="edge-cases"),
+                )
+            self.assertEqual([c["schema"] for c in calls1], ["sensei.qa.acceptance-plan/1.0"])
+            acc_mf_path, acc_art_path, acc_rel = stage_manifest_paths(out_dir, "acceptance")
+            self.assertTrue(acc_mf_path.is_file())
+            self.assertTrue(acc_art_path.is_file())
+            acc_mf = json.loads(acc_mf_path.read_bytes())
+            self.assertEqual(acc_mf["schema"], STAGE_MANIFEST_SCHEMA)
+            self.assertEqual(acc_mf["status"], "completed")
+            self.assertEqual(acc_mf["output_artifact_path"], acc_rel)
+            self.assertEqual(acc_mf["output_sha256"], sha256_bytes(acc_art_path.read_bytes()))
+            self.assertEqual(
+                set(acc_mf.keys()),
+                {
+                    "schema",
+                    "stage_id",
+                    "kind",
+                    "role",
+                    "optional",
+                    "stage_profile_digest",
+                    "effective_recipe_sha256",
+                    "parent_artifact_digests",
+                    "input_sha256",
+                    "output_sha256",
+                    "output_artifact_path",
+                    "status",
+                    "recorded_at",
+                    "manifest_sha256",
+                },
+            )
+
+            # 2. Resume, complete edge-cases, then crash on verification!
+            calls2: list[dict] = []
+            with self.assertRaisesRegex(RuntimeError, "simulated crash on sensei.qa.verification-plan/1.0"):
+                run_planning_workflow(
+                    request_id="r2",
+                    operation_id="op1",
+                    subject=_subject(),
+                    story_input=_story(),
+                    qualified_profiles=["installed-package/1"],
+                    planner_config=_planner_config(),
+                    overlay=overlay,
+                    overlay_dir=root,
+                    interface_contracts=_contracts(),
+                    out_dir=out_dir,
+                    resume=True,
+                    transport_fn=_fake_transport(calls2, crash_schema="sensei.qa.verification-plan/1.0"),
+                )
+            # Zero repeat calls to acceptance; only edge-cases dispatched before crash.
+            self.assertEqual([c["stage_id"] or c["schema"] for c in calls2], ["edge-cases"])
+            edge_mf_path, _, _ = stage_manifest_paths(out_dir, "edge-cases")
+            self.assertTrue(edge_mf_path.is_file())
+
+            # 3. Resume, complete verification (with edge-cases advice!), then crash on integration!
+            calls3: list[dict] = []
+            with self.assertRaisesRegex(RuntimeError, "simulated crash on sensei.qa.integration-plan/1.0"):
+                run_planning_workflow(
+                    request_id="r3",
+                    operation_id="op1",
+                    subject=_subject(),
+                    story_input=_story(),
+                    qualified_profiles=["installed-package/1"],
+                    planner_config=_planner_config(),
+                    overlay=overlay,
+                    overlay_dir=root,
+                    interface_contracts=_contracts(),
+                    out_dir=out_dir,
+                    resume=True,
+                    transport_fn=_fake_transport(calls3, crash_schema="sensei.qa.integration-plan/1.0"),
+                )
+            self.assertEqual([c["schema"] for c in calls3], ["sensei.qa.verification-plan/1.0"])
+            self.assertTrue(calls3[0]["has_advice"])
+            ver_mf_path, _, _ = stage_manifest_paths(out_dir, "verification")
+            self.assertTrue(ver_mf_path.is_file())
+
+            # 4. Resume completes integration with ZERO repeat calls to acceptance, edge-cases, verification.
+            calls4: list[dict] = []
+            res = run_planning_workflow(
+                request_id="r4",
+                operation_id="op1",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=_planner_config(),
+                overlay=overlay,
+                overlay_dir=root,
+                interface_contracts=_contracts(),
+                out_dir=out_dir,
+                resume=True,
+                transport_fn=_fake_transport(calls4),
+            )
+            self.assertEqual([c["schema"] for c in calls4], ["sensei.qa.integration-plan/1.0"])
+            self.assertEqual(res["manifest"]["reused_stages"], ["acceptance", "edge-cases", "verification"])
+            self.assertEqual(res["manifest"]["executed_stages"], ["integration"])
+            self.assertEqual(res["manifest"]["total_model_calls"], 1)
+            self.assertEqual(res["manifest"]["status"], "completed")
+
+            # 5. Full replay with --resume dispatches EXACTLY zero model calls.
+            calls5: list[dict] = []
+            res_replay = run_planning_workflow(
+                request_id="r5",
+                operation_id="op1",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=_planner_config(),
+                overlay=overlay,
+                overlay_dir=root,
+                interface_contracts=_contracts(),
+                out_dir=out_dir,
+                resume=True,
+                transport_fn=_fake_transport(calls5),
+            )
+            self.assertEqual(calls5, [])
+            self.assertEqual(res_replay["manifest"]["total_model_calls"], 0)
+            self.assertEqual(
+                res_replay["manifest"]["reused_stages"],
+                ["acceptance", "edge-cases", "verification", "integration"],
+            )
+
+    def test_tamper_profile_drift_parent_mismatch_and_optional_held_controls(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "wf"
+            cfg = _planner_config()
+            calls1: list[dict] = []
+            res1 = run_planning_workflow(
+                request_id="r1",
+                operation_id="op1",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=cfg,
+                interface_contracts=_contracts(),
+                out_dir=out_dir,
+                transport_fn=_fake_transport(calls1),
+            )
+            self.assertEqual(len(calls1), 3)
+            self.assertEqual(set(res1["stage_manifests"]), {"acceptance", "verification", "integration"})
+
+            # 1. Standalone verify_stage_manifest fails closed on profile/recipe/parent/input drift.
+            acc_mf_path, acc_art_path, _ = stage_manifest_paths(out_dir, "acceptance")
+            ver_mf_path, ver_art_path, _ = stage_manifest_paths(out_dir, "verification")
+            ver_mf = json.loads(ver_mf_path.read_bytes())
+
+            with self.assertRaises(QAError) as ctx:
+                verify_stage_manifest(
+                    ver_mf,
+                    base_dir=out_dir,
+                    expected_stage_profile_digest="0" * 64,
+                )
+            self.assertEqual(ctx.exception.code, "stage_profile_drift")
+
+            with self.assertRaises(QAError) as ctx:
+                verify_stage_manifest(
+                    ver_mf,
+                    base_dir=out_dir,
+                    expected_parent_artifact_digests=["f" * 64],
+                )
+            self.assertEqual(ctx.exception.code, "parent_artifact_mismatch")
+
+            with self.assertRaises(QAError) as ctx:
+                verify_stage_manifest(
+                    ver_mf,
+                    base_dir=out_dir,
+                    expected_effective_recipe_sha256="e" * 64,
+                )
+            self.assertEqual(ctx.exception.code, "stale_digest")
+
+            # 2. Tampered manifest JSON / bad digest refused on resume.
+            orig_ver_mf_bytes = ver_mf_path.read_bytes()
+            ver_mf_path.write_text("{corrupt json", encoding="utf-8")
+            with self.assertRaises(QAError):
+                run_planning_workflow(
+                    request_id="r-corrupt",
+                    operation_id="op1",
+                    subject=_subject(),
+                    story_input=_story(),
+                    qualified_profiles=["installed-package/1"],
+                    planner_config=cfg,
+                    interface_contracts=_contracts(),
+                    out_dir=out_dir,
+                    resume=True,
+                    transport_fn=_fake_transport([]),
+                )
+
+            tampered_mf = deepcopy(ver_mf)
+            tampered_mf["status"] = "held"
+            ver_mf_path.write_bytes(canon(tampered_mf))
+            with self.assertRaises(QAError) as ctx:
+                load_stage_manifests(out_dir)
+            self.assertEqual(ctx.exception.code, "stale_digest")
+
+            # 3. Parent mismatch between manifest and output envelope refused.
+            forged_parent_mf = deepcopy(ver_mf)
+            forged_parent_mf["parent_artifact_digests"] = ["9" * 64]
+            ver_mf_path.write_bytes(canon(_resign_manifest(forged_parent_mf)))
+            with self.assertRaises(QAError) as ctx:
+                load_stage_manifests(out_dir)
+            self.assertEqual(ctx.exception.code, "parent_artifact_mismatch")
+            ver_mf_path.write_bytes(orig_ver_mf_bytes)
+
+            # 4. Swapped output bytes refused immediately.
+            orig_ver_art = ver_art_path.read_bytes()
+            ver_art_path.write_bytes(acc_art_path.read_bytes())
+            with self.assertRaises(QAError) as ctx:
+                load_stage_manifests(out_dir)
+            self.assertEqual(ctx.exception.code, "digest_mismatch")
+            ver_art_path.write_bytes(orig_ver_art)
+
+            # 5. Symlink under stages/ refused.
+            sym_dir = out_dir / "stages" / "evil-link"
+            os.symlink(acc_mf_path.parent, sym_dir)
+            try:
+                with self.assertRaises(QAError) as ctx:
+                    load_stage_manifests(out_dir)
+                self.assertEqual(ctx.exception.code, "symlink_rejected")
+            finally:
+                sym_dir.unlink()
+
+            # 6. Profile drift on verification cleanly invalidates verification + integration, reusing acceptance!
+            drift_cfg = deepcopy(cfg)
+            drift_cfg["stage_overrides"]["verification"] = {
+                "provider": "local-ollama",
+                "model": "qwen2.5-coder:14b",
+                "base_url": "http://127.0.0.1:11434/api",
+                "credential_env": None,
+                "timeout_seconds": 30,
+                "max_repair_attempts": 0,
+            }
+            calls_drift: list[dict] = []
+            res_drift = run_planning_workflow(
+                request_id="r-drift",
+                operation_id="op1",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=drift_cfg,
+                interface_contracts=_contracts(),
+                out_dir=out_dir,
+                resume=True,
+                transport_fn=_fake_transport(calls_drift),
+            )
+            self.assertEqual(res_drift["manifest"]["reused_stages"], ["acceptance"])
+            self.assertEqual(res_drift["manifest"]["executed_stages"], ["verification", "integration"])
+            self.assertEqual(res_drift["invalidated_stages"], ["verification", "integration"])
+            self.assertEqual(len(calls_drift), 2)
+
+            # 7. Optional specialist failure records skipped_optional and is reused on resume;
+            #    required specialist failure records held and is NOT reused on resume.
+            opt_dir = root / "wf-opt"
+            opt_overlay = {
+                "schema": WORKFLOW_OVERLAY_SCHEMA,
+                "base": "qa-default/1",
+                "add": [{
+                    "id": "opt-adv",
+                    "kind": ADVICE_KIND,
+                    "before": "verification",
+                    "reads": ["acceptance.criteria"],
+                    "feeds": "verification.advice",
+                    "optional": True,
+                }],
+            }
+            calls_opt1: list[dict] = []
+            res_opt1 = run_planning_workflow(
+                request_id="ro1",
+                operation_id="op2",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=cfg,
+                overlay=opt_overlay,
+                overlay_dir=root,
+                interface_contracts=_contracts(),
+                out_dir=opt_dir,
+                transport_fn=_fake_transport(calls_opt1, fail_advice_stage="opt-adv"),
+            )
+            self.assertEqual(res_opt1["stage_manifests"]["opt-adv"]["status"], "skipped_optional")
+            calls_opt2: list[dict] = []
+            run_planning_workflow(
+                request_id="ro2",
+                operation_id="op2",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=cfg,
+                overlay=opt_overlay,
+                overlay_dir=root,
+                interface_contracts=_contracts(),
+                out_dir=opt_dir,
+                resume=True,
+                transport_fn=_fake_transport(calls_opt2),
+            )
+            self.assertEqual(calls_opt2, [])
+
+            req_dir = root / "wf-req"
+            req_overlay = deepcopy(opt_overlay)
+            req_overlay["add"][0]["optional"] = False
+            res_req1 = run_planning_workflow(
+                request_id="rr1",
+                operation_id="op3",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=cfg,
+                overlay=req_overlay,
+                overlay_dir=root,
+                interface_contracts=_contracts(),
+                out_dir=req_dir,
+                transport_fn=_fake_transport([], fail_advice_stage="opt-adv"),
+            )
+            self.assertEqual(res_req1["manifest"]["status"], "hold")
+            self.assertEqual(res_req1["stage_manifests"]["opt-adv"]["status"], "held")
+            calls_req2: list[dict] = []
+            res_req2 = run_planning_workflow(
+                request_id="rr2",
+                operation_id="op3",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=cfg,
+                overlay=req_overlay,
+                overlay_dir=root,
+                interface_contracts=_contracts(),
+                out_dir=req_dir,
+                resume=True,
+                transport_fn=_fake_transport(calls_req2),
+            )
+            self.assertEqual(res_req2["manifest"]["status"], "completed")
+            self.assertEqual(res_req2["manifest"]["reused_stages"], ["acceptance"])
+            self.assertEqual(res_req2["manifest"]["executed_stages"], ["opt-adv", "verification", "integration"])
+
+    def test_workspace_checkpoint_binding(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sensei_dir = root / "sensei"
+            init_res = init_workspace_run(
+                sensei_dir,
+                repository_id="malsabbagh/demo",
+                native_run_id="wf-ckpt-1",
+                story_id="ledger-ckpt",
+            )
+            ns = init_res["run_namespace"]
+            out_dir = root / "wf"
+            res = run_planning_workflow(
+                request_id="rw1",
+                operation_id="op-ws",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=_planner_config(),
+                interface_contracts=_contracts(),
+                out_dir=out_dir,
+                workspace_root=sensei_dir,
+                workspace_run_namespace=ns,
+                transport_fn=_fake_transport([]),
+            )
+            self.assertEqual(res["manifest"]["status"], "completed")
+            insp = inspect_workspace_run(sensei_dir, ns)
+            self.assertEqual(insp["issues"], [])
+            self.assertGreaterEqual(insp["stage_count"], 3)
+            self.assertGreaterEqual(insp["pin_count"], 3)
+            import sqlite3
+            from qasensei_v2.workspace import INDEX_DB_REL, run_directory
+            rdir = run_directory(sensei_dir, ns)
+            conn = sqlite3.connect(str(rdir / INDEX_DB_REL))
+            try:
+                stage_ids = [row[0] for row in conn.execute("SELECT stage_id FROM stages ORDER BY native_sequence ASC").fetchall()]
+                pins = {row[0]: row[1] for row in conn.execute("SELECT kind, sha256 FROM pins").fetchall()}
+            finally:
+                conn.close()
+            self.assertIn("planner.acceptance", stage_ids)
+            self.assertIn("planner.verification", stage_ids)
+            self.assertIn("planner.integration", stage_ids)
+            for sid in ("acceptance", "verification", "integration"):
+                mf_path, _, _ = stage_manifest_paths(out_dir, sid)
+                expected_sha = sha256_bytes(mf_path.read_bytes())
+                self.assertEqual(pins.get(f"planner_stage_manifest:{sid}"), expected_sha)
+                self.assertTrue((rdir / "artifacts" / "sha256" / expected_sha).is_file())
+
+    def test_installed_cli_resume_replay_and_tamper_refusal(self):
+        cli = Path(sys.executable).with_name("qa-sensei")
+        if not cli.is_file():
+            self.skipTest("requires the installed QA wheel")
+
+        state = {"calls": [], "fail_schema": "sensei.qa.verification-plan/1.0"}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                user = json.loads(body["messages"][1]["content"])
+                schema = user["payload_schema"]
+                inp = user["input"]
+                state["calls"].append(schema)
+                if schema == state["fail_schema"]:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                content = _stage_payload(schema, inp)
+                resp = json.dumps({
+                    "model": body["model"],
+                    "message": {"content": content},
+                    "prompt_eval_count": 5,
+                    "eval_count": 10,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg_p = root / "config.json"
+                story_p = root / "story.json"
+                subj_p = root / "subject.json"
+                contracts_p = root / "contracts.json"
+                out_dir = root / "wf"
+                cfg_p.write_text(json.dumps(_planner_config(f"http://127.0.0.1:{port}/api")), encoding="utf-8")
+                story_p.write_text(json.dumps(_story()), encoding="utf-8")
+                subj_p.write_text(json.dumps(_subject()), encoding="utf-8")
+                contracts_p.write_text(json.dumps(_contracts()), encoding="utf-8")
+
+                base_cmd = [
+                    str(cli), "plan-workflow",
+                    "--config", str(cfg_p),
+                    "--story", str(story_p),
+                    "--subject", str(subj_p),
+                    "--profiles", "installed-package/1",
+                    "--contracts", str(contracts_p),
+                    "--out-dir", str(out_dir),
+                ]
+
+                # 1. Verification fails HTTP 500 -> acceptance already persisted, verification not persisted.
+                p1 = subprocess.run(base_cmd, capture_output=True, text=True, timeout=30)
+                self.assertEqual(p1.returncode, 2, p1.stdout + p1.stderr)
+                self.assertEqual(state["calls"], ["sensei.qa.acceptance-plan/1.0", "sensei.qa.verification-plan/1.0"])
+                acc_mf = out_dir / "stages" / "acceptance" / "stage-manifest.json"
+                ver_mf = out_dir / "stages" / "verification" / "stage-manifest.json"
+                self.assertTrue(acc_mf.is_file())
+                self.assertFalse(ver_mf.exists())
+                self.assertEqual(json.loads(acc_mf.read_bytes())["status"], "completed")
+
+                # 2. Resume completes remaining stages with ZERO repeated calls to acceptance.
+                state["calls"].clear()
+                state["fail_schema"] = None
+                p2 = subprocess.run([*base_cmd, "--resume"], capture_output=True, text=True, timeout=30)
+                self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+                m2 = json.loads(p2.stdout)
+                self.assertEqual(m2["reused_stages"], ["acceptance"])
+                self.assertEqual(m2["executed_stages"], ["verification", "integration"])
+                self.assertEqual(state["calls"], ["sensei.qa.verification-plan/1.0", "sensei.qa.integration-plan/1.0"])
+
+                # 3. Replay with --resume dispatches 0 model calls.
+                state["calls"].clear()
+                p3 = subprocess.run([*base_cmd, "--resume"], capture_output=True, text=True, timeout=30)
+                self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+                self.assertEqual(state["calls"], [])
+
+                # 4. planner-replay verifies standalone stage-manifest.json.
+                p4 = subprocess.run(
+                    [str(cli), "planner-replay", "--artifact", str(acc_mf), "--stage", "acceptance"],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(p4.returncode, 0, p4.stdout + p4.stderr)
+                self.assertTrue(json.loads(p4.stdout)["verified"])
+
+                # 5. Tampered output bytes refused by both plan-workflow --resume and planner-replay.
+                acc_art = out_dir / "stages" / "acceptance" / "stage-acceptance.json"
+                acc_art.write_text('{"tampered": true}\n', encoding="utf-8")
+                p5 = subprocess.run([*base_cmd, "--resume"], capture_output=True, text=True, timeout=20)
+                self.assertEqual(p5.returncode, 2)
+                self.assertEqual(json.loads(p5.stdout)["code"], "digest_mismatch")
+                p6 = subprocess.run(
+                    [str(cli), "planner-replay", "--artifact", str(acc_mf), "--stage", "acceptance"],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(p6.returncode, 2)
+                self.assertEqual(json.loads(p6.stdout)["code"], "digest_mismatch")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class RuntimeProfileObservationValidationTests(unittest.TestCase):
+    def test_shared_validate_required_observations_matrix(self):
+        # Missing/omitted expected key fails closed as missing_required_observation.
+        ok, status, reason = validate_required_observations(
+            {"required": True, "setup": {}},
+            {"found": True, "text": "hello"},
+            {"found": True},
+        )
+        self.assertEqual((ok, status, reason), (False, "failed", "missing_required_observation"))
+
+        # Declared required_observations missing or None fails closed.
+        ok, status, reason = validate_required_observations(
+            {"required": True, "setup": {"required_observations": ["text", "same_id"]}},
+            {},
+            {"text": "hello", "same_id": None},
+        )
+        self.assertEqual((ok, status, reason), (False, "failed", "missing_required_observation"))
+
+        # Declared boundary_assertions with empty expected fails closed as blocked (-> verdict incomplete).
+        ok, status, reason = validate_required_observations(
+            {"required": True, "setup": {"boundary_assertions": ["entry survives restart"]}},
+            {},
+            {"stdout": "ok"},
+        )
+        self.assertEqual((ok, status, reason), (False, "blocked", "missing_required_observation"))
+
+        # Present keys with wrong value reports expected_mismatch.
+        ok, status, reason = validate_required_observations(
+            {"required": True, "setup": {}},
+            {"found": True, "text": "hello"},
+            {"found": True, "text": "wrong"},
+        )
+        self.assertEqual((ok, status, reason), (False, "failed", "expected_mismatch"))
+
+        # Exact matching required observations pass.
+        ok, status, reason = validate_required_observations(
+            {"required": True, "setup": {"required_observations": ["found", "text"]}},
+            {"found": True, "text": "hello"},
+            {"found": True, "text": "hello"},
+        )
+        self.assertEqual((ok, status, reason), (True, "passed", None))
+
+    def test_installed_package_missing_and_boundary_observations_fail_closed(self):
+        builder = _load_notes_builder()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wheel_path = builder.build_notes_wheel(root / "wheels", variant="good")
+            wheel_sha = hashlib.sha256(wheel_path.read_bytes()).hexdigest()
+            lock_path = root / "requirements.lock"
+            builder.write_wheel_lock(wheel_path, lock_path)
+
+            def _make_plan(checks):
+                return {
+                    "schema": "sensei.qa.plan/2.0",
+                    "oracle_sha256": "1" * 64,
+                    "design_sha256": "2" * 64,
+                    "initiative_id": "init-obs",
+                    "obligation_id": "obl-obs",
+                    "operation_id": "op-obs",
+                    "scope": "story",
+                    "stage": "pre_merge",
+                    "run_key": "run-obs",
+                    "task_id": "task-obs",
+                    "suite": "installed-package",
+                    "phase": "obs",
+                    "profile_id": "installed-package/1",
+                    "profile_digest": "3" * 64,
+                    "expected_verdict": "passed",
+                    "expected_witness": None,
+                    "subject": {
+                        "kind": "wheel",
+                        "label": "notes-cli",
+                        "source_qualified": False,
+                        "candidate_ref": None,
+                        "artifact": {
+                            "kind": "wheel",
+                            "platform": f"{sys.platform}/test",
+                            "algorithm": "sha256",
+                            "digest_scope": "wheel_archive",
+                            "expected_sha256": wheel_sha,
+                        },
+                    },
+                    "subject_digest": "4" * 64,
+                    "candidate": None,
+                    "baseline_permission": None,
+                    "build_evidence_refs": [],
+                    "fixture_digests": {},
+                    "runtime_profile": {
+                        "wheel_path": str(wheel_path),
+                        "lock_path": str(lock_path),
+                        "dist_name": "notes-cli",
+                        "version": "1.0.0",
+                        "module_name": "notes_cli",
+                        "entry_point": "notes",
+                        "expected_wheel_sha256": wheel_sha,
+                    },
+                    "environment": {},
+                    "environment_sha256": "5" * 64,
+                    "check_ids": [c["id"] for c in checks],
+                    "checks": checks,
+                    "criterion_ids": ["C1"],
+                    "deferred_work": [],
+                    "limits": {},
+                }
+
+            # Missing required observation key in expected (CLI omits extra_field).
+            res_missing = run_installed_package_plan(
+                _make_plan([{
+                    "id": "add-missing-key",
+                    "required": True,
+                    "criterion_ids": ["C1"],
+                    "actions": [{"op": "add", "text": "hello"}],
+                    "expected": {"id": "$last_id", "text": "hello", "extra_required": True},
+                }]),
+                root / "bundle-missing",
+            )
+            self.assertEqual(res_missing["verdict"], "failed")
+            self.assertEqual(res_missing["checks"][0]["reason"], "missing_required_observation")
+
+            # boundary_assertions declared with empty expected must NOT silently pass.
+            res_empty = run_installed_package_plan(
+                _make_plan([{
+                    "id": "boundary-empty-expected",
+                    "required": True,
+                    "criterion_ids": ["C1"],
+                    "setup": {"boundary_assertions": ["entry persists across restart"]},
+                    "actions": [{"op": "version"}],
+                    "expected": {},
+                }]),
+                root / "bundle-empty",
+            )
+            self.assertEqual(res_empty["verdict"], "incomplete")
+            self.assertEqual(res_empty["checks"][0]["reason"], "missing_required_observation")
+
+            # Positive check passes.
+            res_ok = run_installed_package_plan(
+                _make_plan([{
+                    "id": "version-ok",
+                    "required": True,
+                    "criterion_ids": ["C1"],
+                    "setup": {"required_observations": ["stdout"]},
+                    "actions": [{"op": "version"}],
+                    "expected": {"stdout": "notes-cli 1.0.0"},
+                }]),
+                root / "bundle-ok",
+            )
+            self.assertEqual(res_ok["verdict"], "passed")
+
+    def test_container_service_omitted_status_failed_write_and_incomplete_c_store_fail_closed(self):
+        img_digest = "a" * 64
+
+        def _make_plan(checks, mode="B"):
+            return {
+                "schema": "sensei.qa.plan/2.0",
+                "run_key": "run-cs-obs",
+                "operation_id": "op-cs-obs",
+                "scope": "story",
+                "subject_digest": img_digest,
+                "subject": {
+                    "kind": "container_image",
+                    "label": mode,
+                    "source_qualified": False,
+                    "artifact": {
+                        "kind": "container_image",
+                        "platform": "linux/amd64",
+                        "algorithm": "sha256",
+                        "digest_scope": "oci_image",
+                        "expected_sha256": img_digest,
+                    },
+                },
+                "runtime_profile": {"mode": mode},
+                "checks": checks,
+            }
+
+        class _OmittingStatusEngine(FakeContainerEngine):
+            def probe_http(self, url, *, method="GET", payload=None, budget_seconds=10.0):
+                res = super().probe_http(url, method=method, payload=payload, budget_seconds=budget_seconds)
+                if method == "POST" and url.endswith("/api/notes") and isinstance(res.get("json"), dict):
+                    res = deepcopy(res)
+                    res["json"].pop("status", None)  # omit confirmation status!
+                return res
+
+        class _FailingWriteEngine(FakeContainerEngine):
+            def probe_http(self, url, *, method="GET", payload=None, budget_seconds=10.0):
+                if method == "POST" and url.endswith("/api/notes"):
+                    return {"status": 500, "body": b"", "json": {"error": "write_failed"}}
+                return super().probe_http(url, method=method, payload=payload, budget_seconds=budget_seconds)
+
+        class _NonAbsentCStoreEngine(FakeContainerEngine):
+            def probe_http(self, url, *, method="GET", payload=None, budget_seconds=10.0):
+                if method == "GET" and "/api/notes/" in url and not getattr(self, "_seen_first", False):
+                    self._seen_first = True
+                    return {"status": 200, "body": b"", "json": {"found": True, "text": "stale"}}
+                return super().probe_http(url, method=method, payload=payload, budget_seconds=budget_seconds)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. C-save must NOT fabricate confirmation_text="Saved" when response omits status.
+            r_save = run_container_service_plan(
+                _make_plan([{
+                    "id": "C-save",
+                    "criterion_ids": ["C1"],
+                    "required": True,
+                    "setup": {"container_check": "C-save"},
+                    "expected": {
+                        "body_after_reload": "hello",
+                        "confirmation_text": "Saved",
+                        "stable_id": True,
+                    },
+                }]),
+                root / "b-save",
+                engine=_OmittingStatusEngine(mode="B"),
+                journal_path=str(root / "j-save.json"),
+            )
+            self.assertEqual(r_save["verdict"], "failed")
+            self.assertIsNone(r_save["checks"][0]["observed"]["confirmation_text"])
+
+            # 2. C-restart with failed POST write fails closed even when expected is {"found": False, ...}.
+            r_restart = run_container_service_plan(
+                _make_plan([{
+                    "id": "C-restart",
+                    "criterion_ids": ["C1"],
+                    "required": True,
+                    "setup": {"container_check": "C-restart"},
+                    "expected": {"found": False, "same_id": False, "text": None},
+                }]),
+                root / "b-restart",
+                engine=_FailingWriteEngine(mode="B"),
+                journal_path=str(root / "j-restart.json"),
+            )
+            self.assertEqual(r_restart["verdict"], "failed")
+            self.assertEqual(r_restart["checks"][0]["reason"], "missing_required_observation")
+
+            # 3. C-store with failed absence check fails closed even when reconnect finds the note.
+            r_store = run_container_service_plan(
+                _make_plan([{
+                    "id": "C-store",
+                    "criterion_ids": ["C1"],
+                    "required": True,
+                    "setup": {"container_check": "C-store"},
+                    "expected": {"found": True, "same_id": True, "text": "durable"},
+                }]),
+                root / "b-store",
+                engine=_NonAbsentCStoreEngine(mode="B"),
+                journal_path=str(root / "j-store.json"),
+            )
+            self.assertEqual(r_store["verdict"], "failed")
+            self.assertEqual(r_store["checks"][0]["reason"], "incomplete_c_store_observation")
+
+            # 4. Positive C-save still passes.
+            r_ok = run_container_service_plan(
+                _make_plan([{
+                    "id": "C-save",
+                    "criterion_ids": ["C1"],
+                    "required": True,
+                    "setup": {"container_check": "C-save"},
+                    "expected": {
+                        "body_after_reload": "hello",
+                        "confirmation_text": "Saved",
+                        "stable_id": True,
+                    },
+                }]),
+                root / "b-ok",
+                engine=FakeContainerEngine(mode="B"),
+                journal_path=str(root / "j-ok.json"),
+            )
+            self.assertEqual(r_ok["verdict"], "passed")
+
+    def test_browser_journey_omitted_fields_and_required_observations_fail_closed(self):
+        img_digest = "b" * 64
+
+        def _make_plan(setup, expected):
+            return {
+                "schema": "sensei.qa.plan/2.0",
+                "run_key": "run-bj-obs",
+                "operation_id": "op-bj-obs",
+                "scope": "story",
+                "subject_digest": img_digest,
+                "subject": {
+                    "kind": "container_image",
+                    "label": "B",
+                    "source_qualified": False,
+                    "artifact": {
+                        "kind": "container_image",
+                        "platform": QUALIFICATION_TARGET,
+                        "algorithm": "sha256",
+                        "digest_scope": "image_config",
+                        "expected_sha256": img_digest,
+                    },
+                },
+                "checks": [{
+                    "id": "bj-obs-1",
+                    "criterion_ids": ["C1"],
+                    "required": True,
+                    "setup": setup,
+                    "expected": expected,
+                }],
+            }
+
+        class _OmittingReopenDriver(FakeBrowserDriver):
+            def reopen_and_lookup(self, context, route, note_id):
+                return {"found": True}  # omits same_id and text!
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Omitted same_id/text on reopen fails closed as missing_required_observation.
+            engine1 = FakeContainerEngine(mode="B")
+            lc1 = ContainerLifecycleController(engine1, journal_path=str(root / "j1.json"))
+            r1 = run_browser_journey_plan(
+                _make_plan({"include_replace": True, "note_text": "hello"}, {"found": True, "same_id": True, "text": "hello"}),
+                root / "b1",
+                lifecycle=lc1,
+                driver=_OmittingReopenDriver(),
+            )
+            self.assertEqual(r1["verdict"], "failed")
+            self.assertEqual(r1["checks"][0]["reason"], "missing_required_observation")
+
+            # 2. include_replace=False with declared required_observations missing key fails closed.
+            engine2 = FakeContainerEngine(mode="B")
+            lc2 = ContainerLifecycleController(engine2, journal_path=str(root / "j2.json"))
+            r2 = run_browser_journey_plan(
+                _make_plan(
+                    {"include_replace": False, "note_text": "hello", "required_observations": ["found", "same_id", "text", "missing_extra"]},
+                    {"found": True, "same_id": True, "text": "hello"},
+                ),
+                root / "b2",
+                lifecycle=lc2,
+                driver=FakeBrowserDriver(),
+            )
+            self.assertEqual(r2["verdict"], "failed")
+            self.assertEqual(r2["checks"][0]["reason"], "missing_required_observation")
+
+            # 3. Positive full journey with required_observations passes.
+            engine3 = FakeContainerEngine(mode="B")
+            lc3 = ContainerLifecycleController(engine3, journal_path=str(root / "j3.json"))
+            r3 = run_browser_journey_plan(
+                _make_plan(
+                    {"include_replace": True, "note_text": "hello", "required_observations": ["found", "same_id", "text"]},
+                    {"found": True, "same_id": True, "text": "hello"},
+                ),
+                root / "b3",
+                lifecycle=lc3,
+                driver=FakeBrowserDriver(),
+            )
+            self.assertEqual(r3["verdict"], "passed")
+
+
+if __name__ == "__main__":
+    unittest.main()

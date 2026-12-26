@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "fixtures/architecture/standalone"
 BASE = "60b5f0c2ea7472ed5a7d6ff82d26ba133d1c3696"
 APPROVED = "e31b522fcb8c9018313f5d46155b0f88749de98055d3a83cc01c2ed532bcd91e"
-APPROVAL = "433a589d94a32f2decece2584b577775ed1f48ff0809724346b00cd047c70c85"
+APPROVAL = "4b37ba1ef92f0680f1e22c028b9dfe8f1792eae7ac47be5e1f33e43909ee676f"
 
 
 def sha(data):

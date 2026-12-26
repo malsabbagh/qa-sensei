@@ -569,10 +569,29 @@ def _cmd_planner_replay(rest):
     parser = _V2Parser(prog="qa-sensei planner-replay")
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--stage", default=None)
+    parser.add_argument("--base-dir", default=None, help="Base workflow directory for verifying stage-manifest.json outputs")
     args = parser.parse_args(rest)
 
-    from .planner import replay_stage_artifact
+    from pathlib import Path
+    from .planner import STAGE_MANIFEST_SCHEMA, replay_stage_artifact, verify_stage_manifest
 
+    raw_doc = loads_strict(read_regular(args.artifact, limit=CAP))
+    if isinstance(raw_doc, dict) and raw_doc.get("schema") == STAGE_MANIFEST_SCHEMA:
+        art_path = Path(args.artifact)
+        base_dir = Path(args.base_dir) if args.base_dir else art_path.parents[2]
+        mf_obj, stage_art = verify_stage_manifest(
+            raw_doc,
+            base_dir=base_dir,
+            expected_stage_id=args.stage,
+            verify_output_bytes=True,
+        )
+        emit({
+            "schema": STAGE_MANIFEST_SCHEMA,
+            "verified": True,
+            "stage_manifest": mf_obj,
+            "artifact_digest": stage_art["artifact_digest"] if stage_art else None,
+        })
+        return 0
     emit(replay_stage_artifact(args.artifact, expected_stage=args.stage))
     return 0
 
@@ -972,6 +991,10 @@ def _cmd_plan_workflow(rest):
     parser.add_argument("--require-boundary-obligations", action="store_true", default=False)
     parser.add_argument("--require-landed", action="store_true", default=False)
     parser.add_argument("--prior-manifest", default=None, help="Prior workflow-manifest.json for selective reuse/replay")
+    parser.add_argument("--stage-dir", default=None, help="Directory containing independent stages/<id>/stage-manifest.json checkpoints")
+    parser.add_argument("--resume", action="store_true", default=False, help="Resume from verified per-stage manifests with zero repeated model calls")
+    parser.add_argument("--sensei-dir", default=None, help="Optional Sensei workspace root for binding stage manifests into checkpoints")
+    parser.add_argument("--workspace-run-namespace", default=None, help="Optional workspace run namespace for binding stage manifests into checkpoints")
     parser.add_argument("--request-id", default="req-workflow-1")
     parser.add_argument("--operation-id", default="op-workflow-1")
     parser.add_argument("--out-dir", required=True)
@@ -1018,6 +1041,10 @@ def _cmd_plan_workflow(rest):
         prior_manifest=prior_manifest,
         prior_artifacts=prior_artifacts,
         out_dir=args.out_dir,
+        stage_dir=args.stage_dir,
+        resume=bool(args.resume),
+        workspace_root=args.sensei_dir,
+        workspace_run_namespace=args.workspace_run_namespace,
         mode="live",
     )
     emit(res["manifest"])

@@ -727,6 +727,8 @@ class HttpJourneyDriver:
 
 
 def _compute_verdict(check_receipts, cleanup_status):
+    if not check_receipts:
+        return "incomplete"
     required = [c for c in check_receipts if c["required"]]
     if any(c["status"] == "failed" for c in required):
         return "failed"
@@ -906,9 +908,12 @@ def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, cap
             return
         steps_log.append({"step": "reload", "ok": True})
         if not include_replace:
+            from . import validate_required_observations
+
             observed = {"found": True, "same_id": True, "text": reload_res.get("text")}
-            if expected and canon_no_lf(observed) != canon_no_lf(expected):
-                status, reported_status, exit_code, reason = "failed", "passed", 0, "expected_mismatch"
+            obs_ok, obs_status, obs_reason = validate_required_observations(check, target_expected, observed)
+            if not obs_ok:
+                status, reported_status, exit_code, reason = obs_status, ("passed" if obs_status == "failed" else reported_status), (0 if obs_status == "failed" else exit_code), obs_reason
             else:
                 status, reported_status, exit_code, reason = "passed", "passed", 0, None
             return
@@ -946,13 +951,21 @@ def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, cap
             reason = _sanitize_text(reopen_res["error"], extra_secrets)
             steps_log.append({"step": "reopen", "ok": False, "reason": reason})
             return
+        if "found" not in reopen_res or "same_id" not in reopen_res or (reopen_res.get("found") is True and "text" not in reopen_res):
+            observed = {}
+            status, reported_status, exit_code, reason = "failed", "passed", 0, "missing_required_observation"
+            steps_log.append({"step": "reopen", "ok": False, "reason": reason})
+            return
         observed = _reopen_obs(reopen_res)
         capture("reopen_lookup", "reopen")
-        if canon_no_lf(observed) == canon_no_lf(target_expected):
+        from . import validate_required_observations
+
+        obs_ok, obs_status, obs_reason = validate_required_observations(check, target_expected, observed)
+        if obs_ok:
             status, reported_status, exit_code, reason = "passed", "passed", 0, None
             steps_log.append({"step": "reopen", "ok": True})
         else:
-            status, reported_status, exit_code, reason = "failed", "passed", 0, "expected_mismatch"
+            status, reported_status, exit_code, reason = obs_status, ("passed" if obs_status == "failed" else reported_status), (0 if obs_status == "failed" else exit_code), obs_reason
             steps_log.append({"step": "reopen", "ok": False, "reason": reason})
 
     try:

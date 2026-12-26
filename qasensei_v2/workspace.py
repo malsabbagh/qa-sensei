@@ -4534,6 +4534,93 @@ def backup_workspace_run(
     }
 
 
+def record_planner_stage_checkpoint(
+    sensei_root: str | Path,
+    run_namespace: str,
+    *,
+    stage_manifest_path: str | Path,
+    stage_id: str,
+    status: str,
+    redacted_reason: str | None = None,
+) -> dict[str, Any]:
+    """Bind an immutable `sensei.qa.planner-stage-manifest/1.0` into a workspace checkpoint."""
+    from .planner.workflow import STAGE_MANIFEST_SCHEMA, STAGE_MANIFEST_STATUSES
+
+    _require(status in STAGE_MANIFEST_STATUSES, "invalid_workspace_contract", f"Invalid planner stage status: {status!r}.")
+    root = Path(sensei_root)
+    ns = validate_run_namespace(run_namespace)
+    rdir = run_directory(root, ns)
+    _require_regular_non_symlink(rdir, allow_missing=False, expect_dir=True)
+    db_path = rdir / INDEX_DB_REL
+    mf_path = Path(stage_manifest_path)
+    raw_mf = read_regular(str(mf_path), limit=CAP)
+    mf_obj = loads_strict(raw_mf)
+    _require(
+        isinstance(mf_obj, dict) and mf_obj.get("schema") == STAGE_MANIFEST_SCHEMA,
+        "invalid_workspace_contract",
+        f"Planner stage manifest schema must be {STAGE_MANIFEST_SCHEMA}.",
+    )
+    _require(mf_obj.get("stage_id") == stage_id, "invalid_workspace_contract", "Planner stage_id mismatch.")
+    _require(mf_obj.get("status") == status, "invalid_workspace_contract", "Planner stage status mismatch.")
+    _scan_no_secrets(mf_obj, "planner_stage_manifest")
+    safe_stage = SAFE_STAGE_FILE_RE.sub("-", stage_id).strip("-") or "stage"
+
+    if status == "completed":
+        exec_state, eff_cert, ack_state, next_action = "completed", "confirmed", "acknowledged", "inspect"
+    elif status == "skipped_optional":
+        exec_state, eff_cert, ack_state, next_action = "completed", "not_requested", "not_sent", "inspect"
+    else:
+        exec_state, eff_cert, ack_state, next_action = "failed", "confirmed", "acknowledged", "hold"
+
+    with _acquire_writer_lock(rdir):
+        conn = _open_db(db_path, readonly=False)
+        try:
+            meta = _get_meta(conn)
+            _assert_writer_eligible(rdir, meta, db_path)
+            mf_ref = _store_artifact_blob(
+                rdir,
+                raw_mf,
+                kind="planner_stage_manifest",
+                media_type="application/json",
+                producer_run_id=meta["native_run_id"],
+                schema_version=STAGE_MANIFEST_SCHEMA,
+                subject_ref=meta["subject_ref"],
+                classification="immutable_snapshot",
+                provenance="planner",
+            )
+            _record_pin(
+                conn,
+                attempt_id=None,
+                revision=int(meta["admitted_revision"]),
+                kind=f"planner_stage_manifest:{safe_stage}",
+                sha256=mf_ref["sha256"],
+                locator=mf_ref["relative_path"],
+            )
+            reason = redacted_reason or f"planner stage '{stage_id}' recorded ({status})"
+            ckpt, ev = _emit_checkpoint_and_event(
+                conn,
+                rdir,
+                stage_id=f"planner.{safe_stage}",
+                event_kind="qa.planner.stage.recorded.v1",
+                summary=reason,
+                execution_state=exec_state,
+                effect_certainty=eff_cert,
+                acknowledgment_state=ack_state,
+                next_safe_action=next_action,
+                output_refs=[mf_ref],
+                redacted_reason=reason,
+            )
+            return {
+                "stage_id": stage_id,
+                "status": status,
+                "manifest_artifact_ref": mf_ref,
+                "checkpoint": ckpt,
+                "event": ev,
+            }
+        finally:
+            conn.close()
+
+
 __all__ = [
     "ACKNOWLEDGMENT_STATES",
     "ARTIFACT_CLASSIFICATIONS",
@@ -4580,6 +4667,7 @@ __all__ = [
     "order_events_causally",
     "qa_capability_matrix",
     "reconcile_workspace_run",
+    "record_planner_stage_checkpoint",
     "render_timeline_markdown",
     "resolve_sensei_root",
     "rollback_workspace_run",
