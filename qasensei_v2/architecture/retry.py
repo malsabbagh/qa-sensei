@@ -19,6 +19,8 @@ from .intake import (audit_refs, closed, extract_retry_estimates, obligation, pi
                      snapshot, string, unique, validate_baseline)
 
 TRACE_SCHEMA = "sensei.qa.retry-trace/1.0"
+MAX_TRACE_EVENTS = 10_000
+MAX_VIRTUAL_SLEEP_MS = 86_400_000
 RETRY_INDEX = "sensei.qa.retry-evidence/1.0"
 RETRY_FROZEN = "sensei.qa.retry-frozen/1.0"
 RETRY_PREVIEW = "sensei.qa.retry-preview/1.0"
@@ -55,7 +57,7 @@ MODE_SPECS = {
     "missing_trace": {
         "fixture": "retry-amplification/1",
         "control_kind": "missing_trace_control",
-        "expected_final_status": "error_503",
+        "expected_final_status": "missing_trace",
     },
 }
 
@@ -294,8 +296,10 @@ def validate_trace(trace, *, expected_request_id, expected_operation, expected_d
     require(trace.get("request_id") == expected_request_id, "unrelated request trace")
     require(trace.get("failure_mode") == expected_mode, "trace failure_mode mismatch")
     require(trace.get("control_kind") == expected_control_kind, "trace control_kind mismatch")
-    require(trace.get("real_sleep_ms") == 0, "real sleep detected in fake-clock fixture")
-    require(is_int(trace.get("virtual_sleep_ms")) and trace["virtual_sleep_ms"] >= 0,
+    require(is_int(trace.get("real_sleep_ms")) and trace["real_sleep_ms"] == 0,
+            "real sleep detected in fake-clock fixture")
+    require(is_int(trace.get("virtual_sleep_ms"))
+            and 0 <= trace["virtual_sleep_ms"] <= MAX_VIRTUAL_SLEEP_MS,
             "invalid virtual_sleep_ms")
     obligations = trace.get("obligations")
     require(isinstance(obligations, dict)
@@ -305,6 +309,7 @@ def validate_trace(trace, *, expected_request_id, expected_operation, expected_d
 
     events = trace.get("events")
     require(isinstance(events, list), "trace events must be a list")
+    require(len(events) <= MAX_TRACE_EVENTS, "trace events exceed MAX_TRACE_EVENTS")
     require(trace.get("trace_sha256") == digest(events), "trace_sha256 mismatch")
     require(is_int(trace.get("observed_attempts")) and trace["observed_attempts"] == len(events),
             "observed_attempts disagrees with raw events")
@@ -317,7 +322,7 @@ def validate_trace(trace, *, expected_request_id, expected_operation, expected_d
         require(ev.get("dependency") == expected_dependency, "wrong dependency event in trace")
         require(ev.get("failure_mode") == expected_mode, "mixed failure_mode in trace")
         vt = ev.get("virtual_time_ms")
-        require(is_int(vt) and vt >= prev_time, "reordered trace timestamps")
+        require(is_int(vt) and prev_time <= vt <= MAX_VIRTUAL_SLEEP_MS, "reordered trace timestamps")
         prev_time = vt
 
     trace_present = bool(trace.get("trace_present"))
@@ -430,7 +435,10 @@ PROBE_SOURCE_KIND = "bundled_probe"
 PROBE_RECIPE_SHA256 = digest(["qa-r6-probe", "SOURCE_DATE_EPOCH=1766707200", "python -m build --wheel --no-isolation"])
 
 
-def _make_probe_receipt(cand_rc, pin, probe_sha, mode, request_id):
+def _make_probe_receipt(cand_rc, pin, probe_sha, mode, request_id, *, probe_wheel_path=None):
+    if probe_wheel_path is not None:
+        actual_sha = fp(probe_wheel_path)[0]
+        require(actual_sha == probe_sha, "probe wheel file digest mismatch")
     probe_ref = digest([PROBE_REPOSITORY, PROBE_SOURCE_KIND, probe_sha])[:40]
     return {
         "schema": "sensei.code.build-receipt/1.0",
@@ -461,7 +469,7 @@ def _make_probe_receipt(cand_rc, pin, probe_sha, mode, request_id):
     }
 
 
-def _bind_retry_plan(ctx, frozen, rule, item, mode, request_id):
+def _bind_retry_plan(ctx, frozen, rule, item, mode, request_id, *, verify_probe_file=True):
     subject = ctx["subject"]
     repo = rule["repo_id"]
     stage = subject["stage"]
@@ -475,7 +483,10 @@ def _bind_retry_plan(ctx, frozen, rule, item, mode, request_id):
     probe = subject["probe"]
     probe_sha = ctx["probe_wheel_sha256"]
     require(probe_sha == item["probe_wheel_sha256"], "unapproved probe wheel")
-    probe_rc = _make_probe_receipt(cand_rc, pin, probe_sha, mode, request_id)
+    probe_rc = _make_probe_receipt(
+        cand_rc, pin, probe_sha, mode, request_id,
+        probe_wheel_path=probe["wheel"] if verify_probe_file else None,
+    )
     key = f"{rule['rule_id']}:{item['fixture']}"
     oracle = frozen["oracles"][key]
     obl, = [o for o in oracle["obligations"] if o["stage"] == stage]
@@ -629,7 +640,8 @@ def _execute_or_verify(ctx, frozen, root, *, execute):
     require(request_id == bind_request_id(ctx["frozen_sha256"], ctx["subject_sha256"],
                                           rule_id, mode, subject["stage"]),
             "request_id does not match run pins")
-    plan, prov, oracle = _bind_retry_plan(ctx, frozen, rule, item, mode, request_id)
+    plan, prov, oracle = _bind_retry_plan(ctx, frozen, rule, item, mode, request_id,
+                                          verify_probe_file=execute)
     directory = root / plan["obligation_id"]
     require(not directory.is_symlink(), "unexpected evidence link")
     if execute:

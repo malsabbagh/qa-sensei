@@ -15,6 +15,9 @@ from qasensei_v2.architecture.intake import (
     validate_baseline,
 )
 from qasensei_v2.architecture.retry import (
+    MAX_TRACE_EVENTS,
+    MAX_VIRTUAL_SLEEP_MS,
+    MODE_SPECS,
     PROBE_REPOSITORY,
     PROBE_SOURCE_KIND,
     TRACE_SCHEMA,
@@ -215,6 +218,71 @@ class R6SchemaAndInteropTests(unittest.TestCase):
         self.assertEqual(probe_rc["bound_candidate_tree"], cand_rc["tree"])
         self.assertEqual(probe_rc["bound_candidate_diff_sha256"], cand_rc["diff_sha256"])
         self.assertEqual(probe_rc["bound_candidate_wheel_sha256"], cand_rc["output_sha256"])
+        # RS-E483C1: verify on-disk probe wheel hash fails closed on mismatch
+        with tempfile.TemporaryDirectory() as td:
+            whl = Path(td) / "probe.whl"
+            whl.write_bytes(b"actual-probe-bytes")
+            actual_sha = sha256_bytes(b"actual-probe-bytes")
+            ok_rc = _make_probe_receipt(cand_rc, pin, actual_sha, "retryable_503", "req-1",
+                                        probe_wheel_path=str(whl))
+            self.assertEqual(ok_rc["output_sha256"], actual_sha)
+            with self.assertRaisesRegex(QAError, "probe wheel file digest mismatch"):
+                _make_probe_receipt(cand_rc, pin, "f" * 64, "retryable_503", "req-1",
+                                    probe_wheel_path=str(whl))
+
+    def test_enum_check_is_type_strict(self):
+        # RS-8E2C5A: True must not match 1 and False must not match 0
+        _validate_local({"enum": [0, 1]}, 0, "root", {})
+        _validate_local({"enum": [0, 1]}, 1, "root", {})
+        _validate_local({"enum": [True, False]}, True, "root", {})
+        with self.assertRaises(InvalidV2):
+            _validate_local({"enum": [0, 1]}, True, "root", {})
+        with self.assertRaises(InvalidV2):
+            _validate_local({"enum": [0, 1]}, False, "root", {})
+        with self.assertRaises(InvalidV2):
+            _validate_local({"enum": [True, False]}, 1, "root", {})
+        with self.assertRaises(InvalidV2):
+            _validate_local({"enum": [True, False]}, 0, "root", {})
+
+    def test_extract_retry_estimates_rejects_wrong_basis_and_duplicate_rule(self):
+        # RS-36821B: reject runtime basis and duplicate rule_id in retry_assessments
+        rep = read_json(REVIEW_R6 / "9.json")
+        bad_basis = deepcopy(rep)
+        bad_basis["retry_assessments"][0]["basis"] = "runtime_observed_count"
+        with self.assertRaises(QAError):
+            extract_retry_estimates(bad_basis)
+        dup_rule = deepcopy(rep)
+        dup_rule["retry_assessments"].append(deepcopy(dup_rule["retry_assessments"][0]))
+        with self.assertRaisesRegex(QAError, "duplicate retry_assessments"):
+            extract_retry_estimates(dup_rule)
+
+    def test_trace_bounds_and_missing_trace_mode_spec(self):
+        # RS-ECF461: enforce MAX_TRACE_EVENTS, MAX_VIRTUAL_SLEEP_MS, and strict int real_sleep_ms
+        rid = "req-" + "1" * 24
+        kw = dict(
+            expected_request_id=rid,
+            expected_operation="checkout.read",
+            expected_dependency="inventory.read",
+            expected_mode="retryable_503",
+            expected_control_kind="retryable_amplification",
+            expected_final_status="error_503",
+            limit=3,
+        )
+        bad_sleep = make_trace(rid, 1)
+        bad_sleep["virtual_sleep_ms"] = MAX_VIRTUAL_SLEEP_MS + 1
+        with self.assertRaisesRegex(QAError, "invalid virtual_sleep_ms"):
+            validate_trace(bad_sleep, **kw)
+        bool_sleep = make_trace(rid, 1)
+        bool_sleep["real_sleep_ms"] = False
+        with self.assertRaisesRegex(QAError, "real sleep"):
+            validate_trace(bool_sleep, **kw)
+        too_many = make_trace(rid, 1)
+        too_many["events"] = [dict(too_many["events"][0], seq=i) for i in range(1, MAX_TRACE_EVENTS + 2)]
+        too_many["observed_attempts"] = len(too_many["events"])
+        with self.assertRaisesRegex(QAError, "MAX_TRACE_EVENTS"):
+            validate_trace(too_many, **kw)
+        # RS-03E037: MODE_SPECS['missing_trace'] matches qa_r6_probe.cli.MODES
+        self.assertEqual(MODE_SPECS["missing_trace"]["expected_final_status"], "missing_trace")
 
 
 class R6OracleAndTraceTests(unittest.TestCase):

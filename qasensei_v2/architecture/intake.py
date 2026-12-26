@@ -84,7 +84,9 @@ def _validate_local(schema, value, path, defs):
         literal = schema["const"]
         if type(value) is not type(literal) or value != literal:
             raise InvalidV2(f"{path} has an invalid constant")
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(
+        type(value) is type(item) and value == item for item in schema["enum"]
+    ):
         raise InvalidV2(f"{path} has an unsupported value")
     if type(value) in (int, float):
         if (
