@@ -1404,7 +1404,7 @@ def run_installed_package_plan(plan, bundle_dir, captures_dir=None):
                         for spec, actions in zip(checks, cfg["check_actions"]):
                             c_started = now_iso()
                             expected_raw = spec.get("expected") if isinstance(spec.get("expected"), dict) else {}
-                            expected = _resolve_expected(expected_raw, last_id)
+                            expected = deepcopy(_resolve_expected(expected_raw, last_id))
                             observations = {}
                             seed_id = None
                             collect_reads = any("observe_as" in action for action in actions)

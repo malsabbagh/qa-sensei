@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import venv
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "fixtures/architecture/standalone"
@@ -37,7 +38,48 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, "-c", "core.hooksPath=/dev/null", *args], env=env)
 
 
-def build(repo, root):
+def revisions(repo):
+    """Create a linked local history, leaving the current revision checked out for each run."""
+    path = repo / "qasensei.py"
+    marker = "    emit(standalone(a.name))"
+    clean = path.read_text()
+    assert clean.count(marker) == 1
+    git(repo, "switch", "-qc", "pilot-original")
+    path.write_text(clean.replace(marker, """    if a.name == 'candidate':
+        try:
+            import manager_sensei
+        except ImportError:
+            emit({**standalone(a.name), 'type': 'null'})
+            return 0
+""" + marker))
+    git(repo, "commit", "-qm", "Require Manager for the candidate schema", "--", path.name)
+    yield "original", "pre_merge", "null"
+
+    git(repo, "switch", "-qc", "pilot-corrected")
+    path.write_text(clean)
+    git(repo, "commit", "-qm", "Restore independent schema lookup", "--", path.name)
+    yield "conforming", "pre_merge", "object"
+
+    git(repo, "switch", "-qc", "pilot-fault")
+    path.write_text(clean.replace(marker, """    if a.name == 'candidate':
+        emit({**standalone(a.name), 'type': 'array'})
+        return 0
+""" + marker))
+    git(repo, "commit", "-qm", "Independent exit-zero schema regression", "--", path.name)
+    yield "faulted", "pre_merge", "array"
+
+    git(repo, "switch", "-q", "pilot-original")
+    git(repo, "merge", "-q", "--no-ff", "pilot-corrected", "-m", "Land corrected schema locally")
+    yield "landed", "landed", "object"
+
+
+def payload_sha(wheel):
+    # Compare uncompressed members while retaining each independent archive pin.
+    with ZipFile(wheel) as archive:
+        return digest(sorted((member.filename, sha(archive.read(member))) for member in archive.infolist()))
+
+
+def build(repo, root, stage):
     root.mkdir()
     src = root / "src"
     src.mkdir()
@@ -62,14 +104,16 @@ def build(repo, root):
         "digest_algorithm": "sha256", "digest_scope": "wheel_archive", "builder_id": "local",
         "recipe_sha256": digest(["git archive HEAD", "python -m build --wheel --no-isolation"]),
         "builder_profile": "offline-wheel", "producer": "operator",
-        "stage": "pre_merge", "operation_id": "pilot-" + pin["commit"],
+        "stage": stage, "operation_id": "pilot-" + pin["commit"],
     }
-    return {"schema": "sensei.qa.architecture-subject/1.0", "stage": "pre_merge",
+    return {"schema": "sensei.qa.architecture-subject/1.0", "stage": stage,
             "snapshot": [pin], "repositories": {"qa": str(repo)},
             "builds": {"qa": {"wheel": str(wheel), "lock": str(lock), "receipt": rc}}}
 
 
 def qualify(wheel, root):
+    if not __debug__:
+        raise RuntimeError("Architecture qualification requires enabled assertions")
     root.mkdir(mode=0o700)
     venv.create(root / "env", with_pip=True)
     bin_dir = root / "env/bin"
@@ -98,30 +142,16 @@ def qualify(wheel, root):
                       "--approval-sha256", APPROVAL, "--out", frozen)["frozen_sha256"]
     assert frozen_sha == sha(frozen.read_bytes())
 
-    # The operator-approved test vector is frozen before constructing either target.
+    # The operator-approved test vector is frozen before constructing any target.
     repo = root / "candidate"
     git(root, "clone", "--quiet", "--no-checkout", "--no-hardlinks", str(ROOT), str(repo))
     git(repo, "checkout", "-q", "--detach", BASE)
     results = {"qa_wheel_sha256": sha(wheel.read_bytes()), "frozen_sha256": frozen_sha,
                "approved_baseline": APPROVED, "python": sys.version, "runs": {}}
-    for label in ("conforming", "faulted"):
-        assert git(repo, "rev-parse", "HEAD").decode().strip() == BASE
-        if label == "faulted":
-            path = repo / "qasensei.py"
-            src = path.read_text()
-            marker = "    emit(standalone(a.name))"
-            assert src.count(marker) == 1
-            path.write_text(src.replace(marker, """    if a.name == 'candidate':
-        try:
-            import manager_sensei
-        except ImportError:
-            emit({**standalone(a.name), 'type': 'null'})
-            return 0
-""" + marker))
-            # This detached commit exists only in the disposable pilot clone.
-            git(repo, "commit", "-qm", "Fixture only: make candidate schema depend on Manager", "--", "qasensei.py")
+    assert git(repo, "rev-parse", "HEAD").decode().strip() == BASE
+    for label, stage, observed in revisions(repo):
         build_root = root / label
-        subject = build(repo, build_root)
+        subject = build(repo, build_root, stage)
         subject_path = save(build_root / "subject.json", subject)
         vector = save(build_root / "snapshot.json", subject["snapshot"])
         out = build_root / "evidence"
@@ -138,6 +168,14 @@ def qualify(wheel, root):
             stale["builds"]["qa"]["wheel"] = prior["builds"]["qa"]["wheel"]
             run(save(build_root / "stale.json", stale), root / "old-wheel", code=2)
             assert not (root / "old-wheel").exists()
+        if label == "landed":
+            # Keep the landed source while substituting a pre-merge receipt.
+            wrong = json.loads(subject_path.read_bytes())
+            wrong["builds"]["qa"]["receipt"]["stage"] = "pre_merge"
+            run(save(build_root / "wrong-stage.json", wrong), root / "wrong-stage", code=2)
+            assert not (root / "wrong-stage").exists()
+            run(root / "conforming/subject.json", root / "pre-merge", code=2)
+            assert not (root / "pre-merge").exists()
         run(subject_path, repo / "inside-source", code=2)
         assert not (repo / "inside-source").exists()
         for key in ("recipe_sha256", "builder_id", "builder_profile", "producer"):
@@ -160,13 +198,14 @@ def qualify(wheel, root):
         assert sha(index.read_bytes()) == pin
         verify = ["architecture", "verify", "--index", index, "--index-sha256", pin,
                   "--frozen-sha256", frozen_sha, "--snapshot", vector, "--stage"]
-        call(*verify, "landed", code=2)
-        checked = call(*verify, "pre_merge")
+        call(*verify, "landed" if stage == "pre_merge" else "pre_merge", code=2)
+        checked = call(*verify, stage)
+        assert checked["stage"] == stage and checked["snapshot"] == subject["snapshot"]
         rows = {r["rule_id"]: r for r in checked["rules"]}
         assert rows["manual"]["status"] == "manual"
         assert rows["boundary"]["reason"] == "missing_peer"
         assert rows["observation"]["status"] == "passed"
-        expected = "passed" if label == "conforming" else "failed"
+        expected = "passed" if observed == "object" else "failed"
         assert rows["candidate"]["status"] == expected
         rc = subject["builds"]["qa"]["receipt"]
         receipt = save(build_root / "build-receipt.json", rc)
@@ -176,6 +215,8 @@ def qualify(wheel, root):
         for row in (rows["candidate"], rows["observation"]):
             ev = row["evidence"]
             export = relocated / ev["export"]
+            assert ev["artifact_sha256"] == rc["output_sha256"]
+            assert ev["gate"]["exit_code"] == (0 if row["status"] == "passed" else 1)
             native = call("verify-export", "--format", "2", "--export", export,
                           "--export-sha256", ev["export_sha256"], "--bundle", export.parent / "bundle",
                           "--oracle-sha256", ev["oracle_sha256"], "--plan-sha256", ev["plan_sha256"],
@@ -183,8 +224,8 @@ def qualify(wheel, root):
                           "--subject", receipt, "--policy", trust)
             assert native["source_qualified"] and native["verdict"] == row["status"]
         ev = rows["candidate"]["evidence"]
-        assert all(c["status"] == expected and c["observed"]["type"] ==
-                   ("object" if expected == "passed" else "null") for c in ev["checks"])
+        assert ev["checks"] and all(c["status"] == expected and c["observed"]["type"] == observed
+                                    for c in ev["checks"])
         export = relocated / ev["export"]
         # Even a link to the original, intact proof cannot substitute for the rule directory.
         proof = export.parent
@@ -192,32 +233,59 @@ def qualify(wheel, root):
         proof.rename(moved)
         proof.symlink_to(moved, target_is_directory=True)
         try:
-            call(*verify, "pre_merge", code=2)
+            call(*verify, stage, code=2)
         finally:
             proof.unlink()
             moved.rename(proof)
         original = export.read_bytes()
         export.write_bytes(original + b" ")
-        call(*verify, "pre_merge", code=2)
+        call(*verify, stage, code=2)
         export.write_bytes(original)
-        assert call(*verify, "pre_merge") == checked
-        results["runs"][label] = {"index_sha256": pin, **checked}
+        assert call(*verify, stage) == checked
+        results["runs"][label] = {
+            "index_sha256": pin, "archive_sha256": rc["output_sha256"],
+            "payload_sha256": payload_sha(subject["builds"]["qa"]["wheel"]),
+            "parents": git(repo, "show", "-s", "--format=%P", "HEAD").decode().split(),
+            **checked,
+        }
 
-    first, second = results["runs"].values()
-    assert first["snapshot"] != second["snapshot"]
-    assert [r["evidence"]["oracle_sha256"] for r in first["rules"] if r["evidence"]] == [
-        r["evidence"]["oracle_sha256"] for r in second["rules"] if r["evidence"]]
-    # No source, build or wheel may be needed by offline replay.
+    runs = results["runs"]
+    fixed, landed = runs["conforming"], runs["landed"]
+    commits = {k: v["snapshot"][0]["commit"] for k, v in runs.items()}
+    assert len(set(commits.values())) == 4
+    assert runs["original"]["parents"] == [BASE]
+    assert fixed["parents"] == [commits["original"]]
+    assert runs["faulted"]["parents"] == [commits["conforming"]]
+    assert landed["parents"] == [commits["original"], commits["conforming"]]
+    assert landed["snapshot"][0]["tree"] == fixed["snapshot"][0]["tree"]
+    assert landed["payload_sha256"] == fixed["payload_sha256"]
+    assert len({r["payload_sha256"] for r in runs.values()}) == 3
+    for rule in ("candidate", "observation"):
+        proofs = [next(row["evidence"] for row in result["rules"] if row["rule_id"] == rule)
+                  for result in runs.values()]
+        assert len({proof["oracle_sha256"] for proof in proofs}) == 1
+        for key in ("plan_sha256", "receipt_sha256", "export_sha256"):
+            assert len({proof[key] for proof in proofs}) == 4
+    # Make all producer locations unavailable before any replay.
     repo.rename(root / "offline")
-    for label in results["runs"]:
+    for label in runs:
         build_root = root / label
-        wheel, = build_root.glob("*.whl")
-        wheel.rename(wheel.with_suffix(".offline"))
-        replay = call("architecture", "verify", "--index", build_root / "relocated/index.json",
-                      "--index-sha256", results["runs"][label]["index_sha256"],
-                      "--frozen-sha256", frozen_sha, "--snapshot", build_root / "snapshot.json",
-                      "--stage", "pre_merge")
-        assert replay["rules"] == results["runs"][label]["rules"]
+        built, = build_root.glob("*.whl")
+        built.rename(built.with_suffix(".offline"))
+        (build_root / "src").rename(build_root / "src.offline")
+        (build_root / "requirements.txt").rename(build_root / "requirements.offline")
+    for label, result in runs.items():
+        build_root = root / label
+        check = ["architecture", "verify", "--index", build_root / "relocated/index.json",
+                 "--index-sha256", result["index_sha256"], "--frozen-sha256", frozen_sha,
+                 "--stage", result["stage"], "--snapshot"]
+        other = "landed" if label == "conforming" else "conforming"
+        call(*check, root / other / "snapshot.json", code=2)
+        for _ in range(2):
+            replay = call(*check, build_root / "snapshot.json")
+            assert replay == json.loads((build_root / "relocated/index.json").read_bytes())
+            assert replay["rules"] == result["rules"]
+        result["offline_replays"] = 2
     print(save(root / "qualification.json", results))
 
 

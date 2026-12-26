@@ -43,6 +43,36 @@ to work without credentials, network access, or ManagerSensei.
 7. `qa-sensei planner-replay`:
    offline zero-call verification of any frozen `stage-output/1.0` artifact.
 
+## Required formal evidence
+
+Freeze the reviewed formal plans into the oracle before binding a candidate.
+For each required plan, run `formal-check` using the subject digest from the
+bound plan and the SHA-256 of the exact frozen oracle bytes. Supply that oracle
+and every required result to the gate. Repeat for each new subject, including
+a separate landed artifact.
+
+```sh
+qa-sensei formal-check --plan frozen-transfer.json \
+  --subject-digest "$SUBJECT_DIGEST" --oracle-sha256 "$ORACLE_SHA256" \
+  --out transfer-result.json
+qa-sensei gate --format 2 --export export.json --oracle oracle.json \
+  --formal-result transfer-result.json
+```
+
+A standalone checker can analyze a plan without a subject or oracle. Its
+result alone cannot qualify an observation. The gate evaluates a report
+or export against the required plans selected by the frozen oracle or a
+caller-supplied expected set. For each required plan, the result and
+observation must carry matching subject and oracle digests. A missing,
+malformed or different value produces the corresponding
+`formal_subject_mismatch` or `formal_oracle_mismatch` reason and exit 2.
+These reasons identify the field and plan. Historical optional results may
+omit the pins. Any pin supplied by the observation or result must be a
+64-character lowercase hexadecimal digest. When both supply a pin, the
+values must match. A required counterexample fails even if runtime behavior
+passes. A proof about an abstract model cannot upgrade failed runtime checks
+or establish correspondence to the installed implementation.
+
 ## Mandatory boundaries in each phase
 
 Pass `--require-landed` to both `plan-integration` and `compile-oracle`
@@ -117,6 +147,44 @@ landed gates must fail on the matching observation while the other passes.
 Each case builds from its own local Git commit. The export and gate check
 the exact source, wheel, plan and oracle against a local operator receipt.
 These isolated builds carry no CodeSensei attestation or hosted merge.
+
+## Independent accounting control
+
+Use a fresh standalone QA wheel environment and an externally pinned Z3 4.13.4
+executable. Run the script from the extracted source distribution root (where
+`tests/` and `fixtures/ledger-cli-v2/` are co-located; `MANIFEST.in` includes
+both). The output directory must be new so an earlier result cannot be reused.
+The checker stays outside the QA runtime and no model or Manager process is
+needed.
+
+```sh
+python -I /path/to/source/tests/qualify_formal_accounting.py \
+  --z3 "$Z3_EXECUTABLE" --z3-sha256 "$TRUSTED_Z3_EXECUTABLE_SHA256" \
+  --out "$NEW_OUTPUT_DIRECTORY"
+```
+
+The fixture pins the ledger conservation requirement and two translations
+before building either wheel. It checks a nonzero legal transfer, then asks Z3
+for a violation over integer balances. Read the saved SMT-LIB input and solver
+output alongside each frozen plan, native result, receipt, export and gate.
+For a transfer of 4 from 10 to 5, debit and credit must produce 6 and 9.
+The missing-credit implementation returns 6 and 5 with exit zero.
+Each runtime check binds a clean local Git candidate. Its commit, tree and
+diff must match the build, and its subject and oracle must match the proof.
+The two faults must produce separate gate reasons even when both occur.
+
+| Accounting model | Installed wheel | Expected gate |
+| --- | --- | --- |
+| Conserves the total | Good | 0 |
+| Conserves the total | Missing credit | 1 for the runtime check |
+| Missing credit | Good | 1 for the checker counterexample |
+| Missing credit | Missing credit | 1 for both failures |
+
+With both the passing model and good runtime fixed, omit or swap one proof
+identity at a time. Each of those four cases must return 2 with only the
+corresponding mismatch. The test-only approval and local build fixtures do
+not establish independent human approval, CodeSensei attestation, or
+correspondence between an abstract model and an implementation.
 
 ## Real installed-wheel live qualification receipt (`#58`, `#76`, `#77`, `#78`)
 

@@ -12,6 +12,14 @@ processes using synthetic ledger wheels and test-only planning inputs.
 [Reproduction and limits](docs/staged-qa-planning.md#native-integration-observations)
 include the separate host qualification requirements.
 
+## Accounting checker qualification (#59, #78)
+
+The [offline accounting pilot](docs/staged-qa-planning.md#independent-accounting-control)
+crosses an independently encoded Z3 conservation check with installed good and
+faulty applications. It retains the native counterexample and the separate
+runtime witness. Fixture-only approvals remain distinct from independent
+review of a live project translation.
+
 ## Integration phase coverage (#57, #76)
 
 The stage validator and native compiler now check the required boundaries in
@@ -19,6 +27,15 @@ each declared phase. Regression tests remove the restart or the entire scenario
 from just one phase and substitute one assertion while leaving its sibling
 intact. These controls exercise plan admission. Runtime and cross-product
 qualification require separate evidence.
+
+## Checkpoint recovery (#65)
+
+Workspace export recovery now retains the original gate outcome and checks the
+published files against the digests recorded before publication. Local tests
+interrupt two real installed-package checks after they return observations and
+before the bundle is complete. Recovery holds that attempt without dispatching
+either check again. A separate-host handoff and hosted writer recovery require
+their own qualification.
 
 ## Architecture assurance (#85–89)
 
@@ -28,6 +45,14 @@ The same frozen candidate-schema oracle discriminated an exit-zero fault while
 the observation-schema check passed both times. Missing peer and manual obligations
 remained explicit. This is local fixture evidence. Joint installed producer
 qualification, hosted CI and release status are tracked separately.
+
+## Required formal evidence (#59, #78)
+
+The frozen gate now holds a required proof that lacks the exact subject or
+oracle identity. The public CLI tests omit each identity and both, then
+supply the exact pair. Changing the claim, assumptions or variable bounds
+separately invalidates the plan, design approval and frozen oracle. Historical
+optional evidence remains readable. See [required formal evidence](docs/staged-qa-planning.md#required-formal-evidence).
 
 ## Standalone QA readback
 
@@ -168,7 +193,7 @@ Implemented over the existing native `oracle-preview` / `oracle-freeze` / `bind`
 | `#76`, `#77`, `#78` | [PR #84](https://github.com/malsabbagh/qa-sensei/pull/84) | `2ed28da` | Target architecture gaps: executable `IntegrationPlan/v1` oracle compilation (`#76`), opt-in `FormalPlan/v1` stage & oracle/gate binding (`#78`), Daybreak outbound evaluator seam, `project_fields` wildcard merge fix, `ledger-cli-v2` real 5-stage live installed-wheel qualification (`#77`) |
 | `#58`–`#63` live follow-up | [PR #90](https://github.com/malsabbagh/qa-sensei/pull/90) | `60b5f0c` | Opt-in `require_landed_scenario` (`pre_merge` + `landed`), live `good` + `faulty_zero_exit` `landed` executions, live `#60` optional risk selection, `#59` formal gate negative controls, `#62` `oracle_sha256` pin check, `#63` live synthetic-secret wire-capture probe |
 | Round-2 P0-1, P0-2, P1-1 | [PR #91](https://github.com/malsabbagh/qa-sensei/pull/91) | `663d417` | Refuse missing `IntegrationPlan` when `boundary_obligations` exist (`missing_integration_plan`), flow `#60` `risk_selection` into compiler decisions, strictly reconcile frozen required `FormalPlan/v1` obligations in `gate_v2` & public CLI (`compile-oracle --formal-plan`, `formal-freeze`, `formal-check --subject-digest/--oracle-sha256`, `gate --oracle`), fix `explain-failure` sanitizer bug, qualify installed CLI with selective P-Stack pins, distinct per-criterion checks, verified lineage (`bad`/`good`/`landed`), and ManagerSensei `#120` `delivery_ledger` consumption |
-| Epic `#79` (`#80`–`#83`) | This PR | pending merge | Packaged `qa-default/1` recipe & `workflow-explain`, closed `sensei.qa.workflow-overlay/1.0` with trusted relative prompt/model overrides & typed `qa-advice/1` specialist insertion, `plan-workflow` provenance & selective descendant invalidation, optional `workflow_provenance` on `compile-manifest`, live `#83` installed-CLI default/extended/replay qualification on `ledger-cli-v2` (wheel `2e99df50...`) |
+| Epic `#79` (`#80`–`#83`) | [PR #92](https://github.com/malsabbagh/qa-sensei/pull/92) | [af676ae](https://github.com/malsabbagh/qa-sensei/commit/af676aebe5084ce75e12a699ed875236e47c05dc) | The installed `workflow-explain` command displays the default recipe and optional specialist without dispatching a model. The [planning guide](docs/staged-qa-planning.md) records the earlier installed ledger pilot, workflow provenance and selective replay. That fixture covers the recorded wheel. A live four-tool delivery remains separate. |
 
 - **Area A before/after reproduction (`#76`):** on audited `origin/main` `012993d`, two valid `IntegrationPlan/v1` envelopes differing solely in `boundary_assertions` produced identical `draft_sha256` (`594d33826cfe3939ca541a4c541cb5c86382c8d98949dddca2971e137b6647f2`) and `design_sha256` (`509b089401ab78bb6da6e76c81e5d974b4f96568f651ac579a6a1c258747677e`) with only `['CHK-C1']`. After compiling applicable scenarios into required `INT-<scenario_id>` native checks and stage-separated `pre_merge`/`landed` obligations, assertion mutations invalidate `draft_sha256`/`design_sha256` and reject prior approvals (`approval_digest_mismatch`).
 - **Real 5-stage installed-wheel live qualification (`#58`, `#76`, `#77`, `#78`):** executed in a fresh venv outside the checkout (`manager-sensei` absent, wheel SHA-256 `01a61509711f75873e6cb3bb40e54dda2a5dab461cb885a0ac940e74d16427df`) over `ledger-cli-v2` and real `installed-package/1`:
@@ -179,6 +204,14 @@ Implemented over the existing native `oracle-preview` / `oracle-freeze` / `bind`
 - **Optional Hypothesis stateful evaluation (`#62`):** `hypothesis_installed: false`, ran `stdlib_seeded_fallback` (`seed: 20261225`, `sequences: 50`, `max_steps: 8`, `violations: []`). Does not replace fixed behavioral controls.
 - **Local installed-wheel + unpacked-sdist verification (CPython 3.14, macOS arm64, `manager-sensei` absent, `jsonschema>=4.18,<5`):** `tools/test_verify_merge_approvals.py` 10 OK; `test_qasensei.py` 27 OK; `tests/test_*.py` 175 total (`skipped=3` opt-in real Docker/Browser checks; `test_formal_lane.py` isolated-mode import fixed after run and re-verified separately).
 - **Known limits:** `cost_usd` is `null` (unknown) for local Ollama inference; `container-service/1` and `browser-journey/1` remain qualified on `linux/amd64` only (skipped on macOS arm64, not claimed passed); `#63` remains open for live authorized Daybreak binary/service execution and external hosted provider boundary qualification.
+
+## Delivery integrity (#62)
+
+The [standalone title pilot](docs/delivery-integrity.md) uses the same frozen
+expectations for an original build, faulty candidates, a clean candidate and a
+separate local landing. It records an observed side effect, a real untracked
+file outside runtime coverage, a skipped check, unavailable evidence and
+independent offline replay. Joint acceptance remains with the other products.
 
 ## Recording future progress
 

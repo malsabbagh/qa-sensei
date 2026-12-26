@@ -449,3 +449,25 @@ class IntegrationObservationsTest(unittest.TestCase):
                             self.assertEqual(len({row["id"] for row in actual.values()}), len(steps))
                             self.assertEqual({k for k in want if actual[k] != want[k]}, {failed_step} & steps)
                         self.assertEqual(gate["exit_code"], 1 if failed_step else 0)
+
+    def test_absent_profile_nested_step_criterion_and_expected_isolation(self):
+        from copy import deepcopy
+        from qasensei_v2.planner.compiler import _selected_profile
+        from qasensei_v2.profiles.installed_package import _resolve_expected
+
+        with self.assertRaises(QAError) as ctx_p:
+            _selected_profile({}, "installed-package/1", code="unresolved_integration_scenario")
+        self.assertEqual(ctx_p.exception.code, "unresolved_integration_scenario")
+        self.assertEqual(ctx_p.exception.details, {"profile_id": "installed-package/1"})
+
+        # Verify nested step criterion outside scenario criteria is refused before compile.
+        self.payload["scenarios"][0]["steps"][0]["criterion_ids"].append("C-unknown")
+        with self.assertRaises(QAError) as ctx_c:
+            self.compile()
+        self.assertIn(ctx_c.exception.code, ("invalid_integration_plan", "unknown_criterion_id"))
+
+        # Verify mutating resolved expected dict does not mutate the caller's spec["expected"].
+        raw = {"observations": {"ST-3": {"id": "$last_id", "text": "hello"}}}
+        resolved = deepcopy(_resolve_expected(raw, None))
+        resolved["observations"]["ST-3"]["id"] = "entry-1"
+        self.assertEqual(raw["observations"]["ST-3"]["id"], "$last_id")

@@ -61,9 +61,15 @@ def _unresolved(scenario: dict, message: str):
 
 def _selected_profile(profiles: dict, profile_id: str, *, code: str) -> dict:
     """Validate fields used by the compiler before building either kind of check."""
-    entry = profiles.get(profile_id)
+    if not isinstance(profiles, dict) or profile_id not in profiles:
+        raise QAError(
+            f"profile {profile_id!r} missing from native catalog",
+            code=code,
+            details={"profile_id": profile_id},
+        )
+    entry = profiles[profile_id]
     if not isinstance(entry, dict):
-        raise QAError(f"profile {profile_id!r} missing or malformed in native catalog", code=code)
+        raise QAError(f"profile {profile_id!r} malformed in native catalog", code=code)
     digest = entry.get("profile_digest")
     actions = entry.get("allowed_actions", [])
     timeout = entry.get("max_timeout_seconds", 60)
@@ -546,6 +552,10 @@ def compile_plans_to_native(
             sc_criteria = [_sanitize_id(cid, "C") for cid in scenario["criterion_ids"]]
             if any(cid not in crit_to_checks for cid in sc_criteria):
                 raise QAError("scenario criterion missing from inventory", code="unknown_criterion_id")
+            for step in scenario["steps"]:
+                step_criteria = [_sanitize_id(cid, "C") for cid in step.get("criterion_ids", ())]
+                if any(cid not in crit_to_checks for cid in step_criteria):
+                    raise QAError("step criterion missing from inventory", code="unknown_criterion_id")
             assertions = list(scenario["boundary_assertions"])
             ctrl = deepcopy(scenario["failure_restart_control"])
             assertions_sha = normalized_sha(assertions)

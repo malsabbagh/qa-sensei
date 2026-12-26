@@ -24,6 +24,7 @@ from .common import (
     canon,
     canon_no_lf,
     check_path_no_symlink,
+    check_prerequisites,
     counts_of,
     ensure_dir_0700,
     fp,
@@ -39,6 +40,7 @@ from .common import (
     write_exclusive,
 )
 from . import provenance
+from .oracle import PLAN_SCHEMA
 
 MARKER_SCHEMA = "sensei.qa.marker/2.0"
 RECEIPT_SCHEMA = "sensei.qa.receipt/2.0"
@@ -161,6 +163,32 @@ def _normalize_plan_checks(plan):
             code="limit_exceeded",
             details={"count": len(checks), "limit": MAX_CHECKS},
         )
+    # A retained plan may predate dependency-aware binding. Do not reorder a
+    # pinned plan or treat a premature observation as evidence on replay.
+    seen = set()
+    for item in checks:
+        if not isinstance(item, dict):
+            raise QAError("invalid plan check", code="invalid_plan")
+        cid = item.get("id", item.get("check_id"))
+        if "check_id" in item and item["check_id"] != cid:
+            raise QAError("conflicting plan check IDs", code="invalid_plan")
+        if not isinstance(cid, str) or not cid or cid in seen:
+            raise QAError("missing or duplicate plan check ID", code="invalid_plan")
+        missing = sorted(check_prerequisites(item).difference(seen))
+        if missing:
+            raise QAError(
+                f"unsatisfied prerequisites for {cid}: {', '.join(missing)}",
+                code="invalid_dependency_order",
+                details={"consumer_id": cid, "missing_prerequisite_ids": missing},
+            )
+        seen.add(cid)
+    # Bound v2 plans declare an inventory. Legacy check-only inputs may omit it.
+    # Compare membership, since execution order can differ from inventory order.
+    if plan.get("schema") == PLAN_SCHEMA or "check_ids" in plan:
+        inventory = plan.get("check_ids")
+        if (not isinstance(inventory, list) or len(inventory) != len(seen)
+                or not all(isinstance(cid, str) for cid in inventory) or set(inventory) != seen):
+            raise QAError("check_ids must list each plan check exactly once", code="invalid_plan")
     return checks
 
 
@@ -1564,8 +1592,13 @@ def verify_export_v2(
     build_receipt=None,
     trusted_policy=None,
     expected_subject=None,
+    return_report_bytes=False,
 ):
-    """Verify export bytes, bundle, report, handoff pins, captures, and optional linked verification."""
+    """Verify export bytes, bundle, report, handoff pins, captures, and optional linked verification.
+
+    The third result defaults to the parsed report. For checkpoint retention,
+    return_report_bytes yields the exact bytes checked against the export instead.
+    """
     if not isinstance(export_sha256, str) or not S64.fullmatch(export_sha256):
         raise QAError("export_sha256 must be a 64-hex sha256", code="invalid_export_sha256")
 
@@ -1725,7 +1758,7 @@ def verify_export_v2(
                 details={"field": field},
             )
 
-    return raw_export, export_obj, report_obj
+    return raw_export, export_obj, raw_report if return_report_bytes else report_obj
 
 
 def _extract_expected_formal_obligations(
@@ -1992,17 +2025,26 @@ def gate_v2(
                         hold_reasons.append(f"formal_required_mismatch:{pid}")
                     if exp.get("representation") is not None and fres.get("representation") != exp["representation"]:
                         hold_reasons.append(f"formal_representation_mismatch:{pid}")
-                    if fres.get("subject_digest") is not None and report_or_export.get("subject_digest") and fres["subject_digest"] != report_or_export["subject_digest"]:
-                        hold_reasons.append(f"formal_subject_mismatch:{pid}")
-                    if fres.get("oracle_sha256") is not None and report_or_export.get("oracle_sha256") and fres["oracle_sha256"] != report_or_export["oracle_sha256"]:
-                        hold_reasons.append(f"formal_oracle_mismatch:{pid}")
                     effective_req = exp["required"]
                 else:
-                    if fres.get("subject_digest") is not None and report_or_export.get("subject_digest") and fres["subject_digest"] != report_or_export["subject_digest"]:
-                        hold_reasons.append(f"formal_subject_mismatch:{pid}")
-                    if fres.get("oracle_sha256") is not None and report_or_export.get("oracle_sha256") and fres["oracle_sha256"] != report_or_export["oracle_sha256"]:
-                        hold_reasons.append(f"formal_oracle_mismatch:{pid}")
                     effective_req = bool(fres.get("required", False))
+
+                # A frozen required proof must identify the same subject and oracle as
+                # this observation. Historical optional checks may omit these fields.
+                for field, label in (("subject_digest", "subject"), ("oracle_sha256", "oracle")):
+                    actual = fres.get(field)
+                    bound = report_or_export.get(field)
+                    must_bind = has_expected and effective_req
+                    result_present = field in fres
+                    observation_present = field in report_or_export
+                    result_valid = isinstance(actual, str) and S64.fullmatch(actual)
+                    observation_valid = isinstance(bound, str) and S64.fullmatch(bound)
+                    if (
+                        ((must_bind or result_present) and not result_valid)
+                        or ((must_bind or observation_present) and not observation_valid)
+                        or (result_present and observation_present and actual != bound)
+                    ):
+                        hold_reasons.append(f"formal_{label}_mismatch:{pid}")
 
                 formal_summary.append({
                     "plan_id": pid,
