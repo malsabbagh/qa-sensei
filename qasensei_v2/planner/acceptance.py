@@ -373,6 +373,10 @@ def run_acceptance_stage(
     mode: str = "live",
     approved_methods: list[dict] | None = None,
     qualified_skill_texts: list[str] | None = None,
+    system_prompt_override: str | None = None,
+    prompt_version_override: str | None = None,
+    advisory_inputs: list[dict] | None = None,
+    extra_upstream: list[dict] | None = None,
 ) -> dict:
     """Execute the Acceptance Analyst stage and gate downstream work on ambiguities."""
     projected, intake_limitations = _validate_story_input(story_input)
@@ -385,15 +389,23 @@ def run_acceptance_stage(
         min_rev = prev_rev + 1
         projected["prior_plan_digest"] = prior_digest
 
+    eff_allowlist = list(ACCEPTANCE_ALLOWLIST)
+    if advisory_inputs:
+        projected["advisory_inputs"] = deepcopy(advisory_inputs)
+        eff_allowlist.append("advisory_inputs")
+    eff_prompt = system_prompt_override or SYSTEM_PROMPT
+    eff_prompt_ver = prompt_version_override or ACCEPTANCE_PROMPT_VERSION
+
     # Build formal stage input envelope for digest/audit traceability
     stage_inp = build_stage_input(
         stage="acceptance",
         request_id=request_id,
         subject=subject,
         payload=projected,
-        allowlist=ACCEPTANCE_ALLOWLIST,
+        allowlist=eff_allowlist,
         source_schema="sensei.qa.story/1.0",
-        prompt_version=ACCEPTANCE_PROMPT_VERSION,
+        prompt_version=eff_prompt_ver,
+        upstream=extra_upstream,
         qualified_methods=approved_methods,
         schema_name=ACCEPTANCE_INPUT_SCHEMA,
     )
@@ -413,11 +425,12 @@ def run_acceptance_stage(
         attempt_id=attempt_id,
         subject=subject,
         route=route,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=eff_prompt,
         projected_input=stage_inp["payload"],
         payload_schema=ACCEPTANCE_PLAN_SCHEMA,
-        prompt_version=ACCEPTANCE_PROMPT_VERSION,
+        prompt_version=eff_prompt_ver,
         validator=_validator,
+        upstream=extra_upstream,
         parent_artifact_digest=prior_digest,
         approved_methods=approved_methods,
         qualified_skill_texts=qualified_skill_texts,

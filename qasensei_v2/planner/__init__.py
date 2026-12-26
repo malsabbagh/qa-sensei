@@ -50,6 +50,22 @@ from .transport import (
     call_stage_model,
     replay_stage_artifact,
 )
+from .workflow import (
+    ADVICE_KIND,
+    ADVICE_SCHEMA,
+    DEFAULT_RECIPE_ID,
+    WORKFLOW_MANIFEST_SCHEMA,
+    WORKFLOW_OVERLAY_SCHEMA,
+    WORKFLOW_PLAN_SCHEMA,
+    explain_workflow_recipe,
+    load_prior_workflow_artifacts,
+    load_workflow_overlay,
+    resolve_workflow_recipe,
+    run_advice_stage,
+    run_planning_workflow,
+    validate_advice_output,
+    verify_workflow_manifest,
+)
 
 __all__ = [
     "BUILTIN_SANITIZER_ID",
@@ -87,4 +103,18 @@ __all__ = [
     "verify_formal_plan",
     "verify_stage_output",
     "verify_upstream_chain",
+    "ADVICE_KIND",
+    "ADVICE_SCHEMA",
+    "DEFAULT_RECIPE_ID",
+    "WORKFLOW_MANIFEST_SCHEMA",
+    "WORKFLOW_OVERLAY_SCHEMA",
+    "WORKFLOW_PLAN_SCHEMA",
+    "explain_workflow_recipe",
+    "load_prior_workflow_artifacts",
+    "load_workflow_overlay",
+    "resolve_workflow_recipe",
+    "run_advice_stage",
+    "run_planning_workflow",
+    "validate_advice_output",
+    "verify_workflow_manifest",
 ]

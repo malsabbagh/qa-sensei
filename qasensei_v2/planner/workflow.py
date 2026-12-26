@@ -1,0 +1,1360 @@
+"""Configurable QA persona workflow recipe, overlays, and typed advice stage (#79-#83).
+
+Implements:
+- #80: Packaged built-in `qa-default/1` recipe wrapping Acceptance -> Verification
+  -> applicable Integration with zero workflow file required and no-call inspect.
+- #81: Minimal trusted closed overlay (`sensei.qa.workflow-overlay/1.0`) for
+  relative prompt/model overrides and typed `qa-advice/1` specialist insertion
+  with strict preflight validation (no forward/cyclic/unknown ports, no collisions,
+  no role escalation, no executable commands, optional typed absence only on
+  accepting `.advice` ports).
+- #82: Effective recipe provenance digests (`stage_profile_digest`,
+  `overlay_sha256`, `effective_recipe_sha256`) and selective descendant
+  invalidation reusing the existing stateless transport, local sanitizer,
+  validators, and native compiler (zero second framework).
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+import re
+import stat
+from typing import Any, Callable
+
+from ..common import (
+    CAP,
+    QAError,
+    canon,
+    ensure_dir_0700,
+    loads_strict,
+    normalized_sha,
+    sha256_bytes,
+    write_exclusive,
+)
+from .acceptance import (
+    ACCEPTANCE_PROMPT_VERSION,
+    SYSTEM_PROMPT as ACCEPTANCE_SYSTEM_PROMPT,
+    run_acceptance_stage,
+)
+from .envelope import (
+    GENERIC_STAGE_INPUT_SCHEMA,
+    build_stage_input,
+    build_stage_output,
+    normalize_subject,
+    project_fields,
+    verify_stage_output,
+    verify_upstream_chain,
+)
+from .integration import (
+    INTEGRATION_PROMPT_VERSION,
+    SYSTEM_PROMPT as INTEGRATION_SYSTEM_PROMPT,
+    _check_no_commands,
+    run_integration_stage,
+)
+from .routing import (
+    _MODEL_RE,
+    _normalize_route,
+    resolve_stage_route,
+    validate_planner_config,
+)
+from .transport import call_stage_model
+from .verification import (
+    VERIFICATION_PROMPT_VERSION,
+    SYSTEM_PROMPT as VERIFICATION_SYSTEM_PROMPT,
+    run_verification_stage,
+)
+
+DEFAULT_RECIPE_ID = "qa-default/1"
+WORKFLOW_OVERLAY_SCHEMA = "sensei.qa.workflow-overlay/1.0"
+WORKFLOW_PLAN_SCHEMA = "sensei.qa.workflow-plan/1.0"
+WORKFLOW_MANIFEST_SCHEMA = "sensei.qa.workflow-manifest/1.0"
+ADVICE_SCHEMA = "sensei.qa.advice/1.0"
+ADVICE_KIND = "qa-advice/1"
+ADVICE_PROMPT_VERSION = "qa-advice/1.0"
+
+BUILTIN_RECIPE_STAGES = ("acceptance", "verification", "integration")
+SEPARATE_OPT_IN_ROLES = ("formal", "failure-analysis")
+ALLOWED_SPECIALIST_ROLES = ("qa-specialist", "qa-advisor")
+MAX_PROMPT_BYTES = 65536
+
+_STAGE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
+
+_OVERLAY_KEYS = frozenset({"schema", "base", "override", "add"})
+_OVERRIDE_KEYS = frozenset({"prompt", "prompt_mode", "model", "route"})
+_ADD_KEYS = frozenset({
+    "id",
+    "kind",
+    "role",
+    "before",
+    "reads",
+    "feeds",
+    "prompt",
+    "model",
+    "route",
+    "optional",
+})
+_ADVICE_KEYS = frozenset({
+    "schema",
+    "stage_id",
+    "story_id",
+    "target_stage",
+    "advisory_only",
+    "parent_artifact_digests",
+    "advice_items",
+    "limitations",
+})
+_ADVICE_ITEM_KEYS = frozenset({
+    "advice_id",
+    "criterion_ids",
+    "category",
+    "recommendation",
+    "rationale",
+})
+_FORBIDDEN_ADVICE_AUTHORITY_KEYS = frozenset({
+    "verdict",
+    "pass",
+    "passed",
+    "failed",
+    "waive",
+    "waive_criteria",
+    "approve",
+    "approved",
+    "override_oracle",
+    "skip_mandatory",
+    "gate_override",
+    "command",
+    "shell_command",
+    "script",
+    "bash",
+    "cmd",
+})
+
+SOURCE_PORTS = frozenset({
+    "story.requirements",
+    "story.user_outcomes",
+    "story.scope",
+    "story.policy_constraints",
+    "story.clarifications",
+})
+STAGE_EXPORT_PORTS: dict[str, frozenset[str]] = {
+    "acceptance": frozenset({
+        "acceptance.criteria",
+        "acceptance.scope_exclusions",
+        "acceptance.revision",
+    }),
+    "verification": frozenset({
+        "verification.checks",
+        "verification.boundary_obligations",
+        "verification.criteria",
+    }),
+    "integration": frozenset({
+        "integration.scenarios",
+        "integration.stage_scope",
+    }),
+}
+ALL_READABLE_PORTS = SOURCE_PORTS | frozenset().union(*STAGE_EXPORT_PORTS.values())
+ADVICE_CONSUMER_PORTS: dict[str, str] = {
+    "acceptance.advice": "acceptance",
+    "verification.advice": "verification",
+    "integration.advice": "integration",
+}
+
+_BUILTIN_PROMPTS = {
+    "acceptance": (ACCEPTANCE_SYSTEM_PROMPT, ACCEPTANCE_PROMPT_VERSION),
+    "verification": (VERIFICATION_SYSTEM_PROMPT, VERIFICATION_PROMPT_VERSION),
+    "integration": (INTEGRATION_SYSTEM_PROMPT, INTEGRATION_PROMPT_VERSION),
+}
+
+ADVICE_SYSTEM_PROMPT = (
+    "You are an advisory QA specialist (role: qa-advice/1). "
+    "You may NEVER approve, waive mandatory criteria, change pass/fail verdicts, "
+    "override the oracle, or emit shell commands. "
+    "From ONLY the projected upstream fields provided in input, return ONLY a single "
+    "valid JSON object (no markdown prose) matching exact schema sensei.qa.advice/1.0 "
+    "with EXACT top-level keys:\n"
+    "{\n"
+    '  "schema": "sensei.qa.advice/1.0",\n'
+    '  "stage_id": "<exact stage_id from input>",\n'
+    '  "story_id": "<exact story_id from input>",\n'
+    '  "target_stage": "<exact target_stage from input>",\n'
+    '  "advisory_only": true,\n'
+    '  "parent_artifact_digests": ["<exact digest(s) from input.parent_artifact_digests>"],\n'
+    '  "advice_items": [\n'
+    '    {"advice_id": "ADV-1", "criterion_ids": ["<valid criterion_id from input>"], '
+    '"category": "<short category>", "recommendation": "<concrete test/edge-case suggestion>", '
+    '"rationale": "<why it matters>"}\n'
+    "  ],\n"
+    '  "limitations": []\n'
+    "}\n"
+    "Rules: advisory_only MUST be literal true. Every advice_item MUST reference valid "
+    "criterion_ids from input when criteria are present. No extra keys."
+)
+
+
+def _load_relative_prompt(base_dir: Path, raw_rel: object, *, field_name: str) -> tuple[str, str, str]:
+    """Load a trusted UTF-8 prompt file strictly contained inside `base_dir`."""
+    if not isinstance(raw_rel, str) or not raw_rel.strip():
+        raise QAError(f"{field_name} must be a nonempty relative path string", code="invalid_prompt_path")
+    if "\x00" in raw_rel:
+        raise QAError(f"{field_name} contains NUL byte", code="invalid_prompt_path")
+    rel = Path(raw_rel)
+    if rel.is_absolute() or raw_rel.startswith(("/", "\\")):
+        raise QAError(f"{field_name} must be relative to the workflow file, not absolute", code="invalid_prompt_path")
+    parts = rel.parts
+    if not parts or any(p in ("", "..") for p in parts):
+        raise QAError(f"{field_name} must not contain '..' traversal segments", code="invalid_prompt_path")
+
+    # Resolve base_dir once, then verify every component below it is not a symlink.
+    base_resolved = base_dir.resolve()
+    cur = base_resolved
+    for part in parts:
+        cur = cur / part
+        try:
+            st = cur.lstat()
+        except OSError as exc:
+            raise QAError(
+                f"{field_name} does not exist or is unreadable: {raw_rel}",
+                code="invalid_prompt_path",
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise QAError(
+                f"{field_name} must not traverse or target a symlink: {raw_rel}",
+                code="invalid_prompt_path",
+            )
+    if not stat.S_ISREG(st.st_mode):
+        raise QAError(f"{field_name} must be a regular file: {raw_rel}", code="invalid_prompt_path")
+    if st.st_size > MAX_PROMPT_BYTES:
+        raise QAError(
+            f"{field_name} exceeds {MAX_PROMPT_BYTES} byte limit ({st.st_size})",
+            code="invalid_prompt_path",
+        )
+    data = cur.read_bytes()
+    if not data.strip():
+        raise QAError(f"{field_name} prompt file is empty: {raw_rel}", code="invalid_prompt_path")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise QAError(f"{field_name} must be valid UTF-8: {raw_rel}", code="invalid_prompt_path") from exc
+    return text, sha256_bytes(data), "/".join(parts)
+
+
+def _validate_model_and_route(entry: dict, path: str) -> dict | None:
+    """Validate optional `model` and/or `route` override fields and reject conflicts."""
+    has_model = "model" in entry and entry["model"] is not None
+    has_route = "route" in entry and entry["route"] is not None
+    if not has_model and not has_route:
+        return None
+    if has_model:
+        model = entry["model"]
+        if not isinstance(model, str) or not _MODEL_RE.fullmatch(model):
+            raise QAError(f"{path}.model must be a valid nonempty model identifier", code="invalid_routing_config")
+    if has_route:
+        norm_route = _normalize_route(entry["route"], f"{path}.route")
+        if has_model and norm_route["model"] != entry["model"]:
+            raise QAError(
+                f"{path} has conflicting model ({entry['model']!r}) and route.model ({norm_route['model']!r})",
+                code="workflow_config_conflict",
+                details={"model": entry["model"], "route_model": norm_route["model"]},
+            )
+        return {"model": None, "route": norm_route}
+    return {"model": entry["model"], "route": None}
+
+
+def _resolve_entry_route(
+    route_spec: dict | None,
+    stage_name: str,
+    planner_config: dict | None,
+    *,
+    require_credentials: bool,
+) -> dict:
+    """Resolve an effective route without silent fallback."""
+    if route_spec and route_spec.get("route") is not None:
+        r = dict(route_spec["route"])
+        from urllib.parse import urlsplit
+        import os
+
+        cred_env = r["credential_env"]
+        has_cred = bool(cred_env and os.environ.get(cred_env))
+        if require_credentials and cred_env and not has_cred:
+            raise QAError(
+                f"missing required credential env var '{cred_env}' for stage '{stage_name}'",
+                code="missing_credentials",
+                details={"stage": stage_name, "credential_env": cred_env},
+            )
+        return {
+            **r,
+            "stage": stage_name,
+            "override_applied": True,
+            "base_url_host": urlsplit(r["base_url"]).hostname or "",
+            "credential_present": has_cred if cred_env else None,
+        }
+
+    if planner_config is None:
+        return {
+            "provider": "unconfigured",
+            "model": route_spec["model"] if (route_spec and route_spec.get("model")) else "unconfigured",
+            "base_url": "",
+            "base_url_host": "",
+            "credential_env": None,
+            "credential_present": None,
+            "timeout_seconds": None,
+            "max_tokens": None,
+            "max_repair_attempts": None,
+            "stage": stage_name,
+            "override_applied": bool(route_spec and route_spec.get("model")),
+        }
+
+    base_stage = stage_name if stage_name in BUILTIN_RECIPE_STAGES else "verification"
+    resolved = resolve_stage_route(
+        planner_config,
+        base_stage,
+        require_credentials=require_credentials,
+    )
+    if route_spec and route_spec.get("model"):
+        model = route_spec["model"]
+        if resolved["provider"] == "local-ollama" and model.endswith(":cloud"):
+            raise QAError(
+                f"stage '{stage_name}' model '{model}' uses ':cloud' suffix disallowed for local-ollama",
+                code="invalid_routing_config",
+            )
+        resolved["model"] = model
+        resolved["override_applied"] = True
+    resolved["stage"] = stage_name
+    return resolved
+
+
+def _available_ports_before(builtin_stage: str) -> frozenset[str]:
+    idx = BUILTIN_RECIPE_STAGES.index(builtin_stage)
+    ports = set(SOURCE_PORTS)
+    for earlier in BUILTIN_RECIPE_STAGES[:idx]:
+        ports.update(STAGE_EXPORT_PORTS[earlier])
+    return frozenset(ports)
+
+
+def _compute_stage_profile_digest(stage_spec: dict) -> str:
+    return normalized_sha({
+        "stage_id": stage_spec["id"],
+        "kind": stage_spec["kind"],
+        "role": stage_spec["role"],
+        "prompt_version": stage_spec["prompt_version"],
+        "prompt_sha256": stage_spec["prompt_sha256"],
+        "route_identity": {
+            "provider": stage_spec["route"]["provider"],
+            "model": stage_spec["route"]["model"],
+            "base_url_host": stage_spec["route"]["base_url_host"],
+        },
+        "reads": list(stage_spec["reads"]),
+        "feeds": list(stage_spec["feeds"]),
+        "optional": bool(stage_spec["optional"]),
+    })
+
+
+def load_workflow_overlay(path: str | Path) -> tuple[dict, Path, str]:
+    """Load an overlay JSON file, returning `(obj, parent_dir, overlay_sha256)`."""
+    p = Path(path)
+    from ..common import read_regular
+
+    raw = read_regular(str(p), limit=CAP)
+    obj = loads_strict(raw)
+    if not isinstance(obj, dict):
+        raise QAError("workflow overlay must be a JSON object", code="invalid_workflow_overlay")
+    return obj, p.parent.resolve(), sha256_bytes(raw)
+
+
+def resolve_workflow_recipe(
+    *,
+    overlay: dict | None = None,
+    overlay_dir: Path | None = None,
+    overlay_sha256: str | None = None,
+    planner_config: dict | None = None,
+    require_credentials: bool = False,
+) -> dict:
+    """Resolve and preflight-validate `qa-default/1` plus optional overlay."""
+    norm_cfg = validate_planner_config(planner_config) if planner_config is not None else None
+    overrides: dict[str, dict] = {}
+    additions: list[dict] = []
+    eff_overlay_sha: str | None = None
+
+    if overlay is not None:
+        if not isinstance(overlay, dict):
+            raise QAError("workflow overlay must be a JSON object", code="invalid_workflow_overlay")
+        extra = sorted(set(overlay.keys()) - _OVERLAY_KEYS)
+        if extra:
+            raise QAError(
+                f"workflow overlay has unexpected keys: {extra}",
+                code="invalid_workflow_overlay",
+                details={"unexpected_keys": extra},
+            )
+        if overlay.get("schema") != WORKFLOW_OVERLAY_SCHEMA:
+            raise QAError(
+                f"workflow overlay schema must be {WORKFLOW_OVERLAY_SCHEMA}",
+                code="invalid_workflow_overlay",
+            )
+        if overlay.get("base") != DEFAULT_RECIPE_ID:
+            raise QAError(
+                f"workflow overlay base must be {DEFAULT_RECIPE_ID!r}",
+                code="invalid_workflow_overlay",
+            )
+        eff_overlay_sha = overlay_sha256 or normalized_sha(overlay)
+        raw_ovr = overlay.get("override", {})
+        if not isinstance(raw_ovr, dict):
+            raise QAError("workflow overlay 'override' must be an object", code="invalid_workflow_overlay")
+        for s_name, s_ovr in raw_ovr.items():
+            if s_name not in BUILTIN_RECIPE_STAGES:
+                raise QAError(
+                    f"unknown or non-overridable stage in workflow overlay: {s_name!r} "
+                    f"(allowed: {list(BUILTIN_RECIPE_STAGES)})",
+                    code="unknown_stage",
+                    details={"stage": s_name},
+                )
+            if not isinstance(s_ovr, dict):
+                raise QAError(f"override.{s_name} must be an object", code="invalid_workflow_overlay")
+            o_extra = sorted(set(s_ovr.keys()) - _OVERRIDE_KEYS)
+            if o_extra:
+                raise QAError(
+                    f"override.{s_name} has unexpected keys: {o_extra}",
+                    code="invalid_workflow_overlay",
+                )
+            prompt_info = None
+            if "prompt" in s_ovr and s_ovr["prompt"] is not None:
+                if overlay_dir is None:
+                    raise QAError(
+                        f"override.{s_name}.prompt requires a workflow file directory",
+                        code="invalid_prompt_path",
+                    )
+                prompt_info = _load_relative_prompt(
+                    overlay_dir, s_ovr["prompt"], field_name=f"override.{s_name}.prompt"
+                )
+            prompt_mode = s_ovr.get("prompt_mode", "append")
+            if prompt_mode not in ("append", "replace"):
+                raise QAError(
+                    f"override.{s_name}.prompt_mode must be 'append' or 'replace'",
+                    code="invalid_workflow_overlay",
+                )
+            route_spec = _validate_model_and_route(s_ovr, f"override.{s_name}")
+            overrides[s_name] = {
+                "prompt_info": prompt_info,
+                "prompt_mode": prompt_mode,
+                "route_spec": route_spec,
+            }
+
+        raw_add = overlay.get("add", [])
+        if not isinstance(raw_add, list):
+            raise QAError("workflow overlay 'add' must be a list", code="invalid_workflow_overlay")
+        seen_ids = set(BUILTIN_RECIPE_STAGES) | set(SEPARATE_OPT_IN_ROLES)
+        for idx, entry in enumerate(raw_add):
+            path = f"add[{idx}]"
+            if not isinstance(entry, dict):
+                raise QAError(f"{path} must be an object", code="invalid_workflow_overlay")
+            a_extra = sorted(set(entry.keys()) - _ADD_KEYS)
+            if a_extra:
+                raise QAError(f"{path} has unexpected keys: {a_extra}", code="invalid_workflow_overlay")
+            sid = entry.get("id")
+            if not isinstance(sid, str) or not _STAGE_ID_RE.fullmatch(sid):
+                raise QAError(
+                    f"{path}.id must match {_STAGE_ID_RE.pattern}",
+                    code="invalid_workflow_overlay",
+                )
+            if sid in seen_ids:
+                raise QAError(
+                    f"stage id collision: {sid!r}",
+                    code="stage_id_collision",
+                    details={"stage_id": sid},
+                )
+            seen_ids.add(sid)
+
+            kind = entry.get("kind")
+            if kind != ADVICE_KIND:
+                raise QAError(
+                    f"{path}.kind {kind!r} is unsupported (only {ADVICE_KIND!r} allowed)",
+                    code="unsupported_stage_kind",
+                    details={"stage_id": sid, "kind": kind},
+                )
+            role = entry.get("role", "qa-specialist")
+            if role not in ALLOWED_SPECIALIST_ROLES:
+                raise QAError(
+                    f"{path}.role {role!r} is not permitted for specialist stages "
+                    f"(allowed: {list(ALLOWED_SPECIALIST_ROLES)})",
+                    code="invalid_stage_role",
+                    details={"stage_id": sid, "role": role},
+                )
+            before = entry.get("before")
+            if before not in BUILTIN_RECIPE_STAGES:
+                raise QAError(
+                    f"{path}.before {before!r} is not a known built-in stage "
+                    f"(allowed: {list(BUILTIN_RECIPE_STAGES)})",
+                    code="unknown_stage",
+                    details={"stage_id": sid, "before": before},
+                )
+            reads = entry.get("reads")
+            if not isinstance(reads, list) or not reads or not all(isinstance(r, str) and r for r in reads):
+                raise QAError(f"{path}.reads must be a nonempty list of port names", code="unknown_port")
+            avail = _available_ports_before(before)
+            for port in reads:
+                if port not in ALL_READABLE_PORTS:
+                    raise QAError(
+                        f"{path}.reads references unknown port {port!r}",
+                        code="unknown_port",
+                        details={"stage_id": sid, "port": port},
+                    )
+                if port not in avail:
+                    raise QAError(
+                        f"{path}.reads references forward or cyclic port {port!r} before stage {before!r}",
+                        code="forward_or_cyclic_port",
+                        details={"stage_id": sid, "port": port, "before": before},
+                    )
+            feeds = entry.get("feeds")
+            if not isinstance(feeds, str) or feeds not in ADVICE_CONSUMER_PORTS:
+                raise QAError(
+                    f"{path}.feeds {feeds!r} must be one of {sorted(ADVICE_CONSUMER_PORTS)}",
+                    code="invalid_feed_port",
+                    details={"stage_id": sid, "feeds": feeds},
+                )
+            feed_target = ADVICE_CONSUMER_PORTS[feeds]
+            if BUILTIN_RECIPE_STAGES.index(feed_target) < BUILTIN_RECIPE_STAGES.index(before):
+                raise QAError(
+                    f"{path}.feeds target {feeds!r} precedes specialist placement before {before!r}",
+                    code="invalid_feed_port",
+                    details={"stage_id": sid, "feeds": feeds, "before": before},
+                )
+            prompt_info = None
+            if "prompt" in entry and entry["prompt"] is not None:
+                if overlay_dir is None:
+                    raise QAError(
+                        f"{path}.prompt requires a workflow file directory",
+                        code="invalid_prompt_path",
+                    )
+                prompt_info = _load_relative_prompt(
+                    overlay_dir, entry["prompt"], field_name=f"{path}.prompt"
+                )
+            route_spec = _validate_model_and_route(entry, path)
+            optional = entry.get("optional", True)
+            if type(optional) is not bool:
+                raise QAError(f"{path}.optional must be a boolean", code="invalid_workflow_overlay")
+            additions.append({
+                "id": sid,
+                "kind": kind,
+                "role": role,
+                "before": before,
+                "reads": sorted(set(reads)),
+                "feeds": [feeds],
+                "feed_target": feed_target,
+                "prompt_info": prompt_info,
+                "route_spec": route_spec,
+                "optional": optional,
+            })
+
+    # Assemble ordered stages with specialists placed directly before their `before` target.
+    stages: list[dict] = []
+    for builtin in BUILTIN_RECIPE_STAGES:
+        for spec in additions:
+            if spec["before"] == builtin:
+                p_info = spec["prompt_info"]
+                if p_info is not None:
+                    p_text = ADVICE_SYSTEM_PROMPT + "\n\nSpecialist instructions:\n" + p_info[0]
+                    p_ver = f"{ADVICE_PROMPT_VERSION}+{spec['id']}:{p_info[1][:12]}"
+                    p_ref = p_info[2]
+                else:
+                    p_text = ADVICE_SYSTEM_PROMPT
+                    p_ver = f"{ADVICE_PROMPT_VERSION}+{spec['id']}"
+                    p_ref = "builtin"
+                p_sha = sha256_bytes(p_text.encode("utf-8"))
+                route = _resolve_entry_route(
+                    spec["route_spec"], spec["id"], norm_cfg, require_credentials=require_credentials
+                )
+                entry_obj = {
+                    "id": spec["id"],
+                    "kind": ADVICE_KIND,
+                    "role": spec["role"],
+                    "builtin": False,
+                    "before": spec["before"],
+                    "reads": spec["reads"],
+                    "feeds": spec["feeds"],
+                    "feed_target": spec["feed_target"],
+                    "optional": spec["optional"],
+                    "accepts_optional_absence": True,
+                    "prompt_text": p_text,
+                    "prompt_version": p_ver,
+                    "prompt_sha256": p_sha,
+                    "prompt_ref": p_ref,
+                    "route": route,
+                }
+                entry_obj["stage_profile_digest"] = _compute_stage_profile_digest(entry_obj)
+                stages.append(entry_obj)
+
+        base_prompt, base_ver = _BUILTIN_PROMPTS[builtin]
+        ovr = overrides.get(builtin)
+        if ovr and ovr["prompt_info"] is not None:
+            o_text, o_sha, o_rel = ovr["prompt_info"]
+            if ovr["prompt_mode"] == "replace":
+                p_text = o_text
+            else:
+                p_text = base_prompt + "\n\nTeam instructions:\n" + o_text
+            p_ver = f"{base_ver}+overlay:{o_sha[:12]}"
+            p_ref = f"{ovr['prompt_mode']}:{o_rel}"
+        else:
+            p_text = base_prompt
+            p_ver = base_ver
+            p_ref = "builtin"
+        p_sha = sha256_bytes(p_text.encode("utf-8"))
+        route = _resolve_entry_route(
+            ovr["route_spec"] if ovr else None, builtin, norm_cfg, require_credentials=require_credentials
+        )
+        default_reads = (
+            sorted(SOURCE_PORTS)
+            if builtin == "acceptance"
+            else sorted(STAGE_EXPORT_PORTS["acceptance"])
+            if builtin == "verification"
+            else sorted(STAGE_EXPORT_PORTS["verification"])
+        )
+        feeds_spec = sorted(STAGE_EXPORT_PORTS[builtin])
+        entry_obj = {
+            "id": builtin,
+            "kind": f"qa-builtin/{builtin}",
+            "role": "qa-builtin",
+            "builtin": True,
+            "before": None,
+            "reads": default_reads,
+            "feeds": feeds_spec,
+            "feed_target": None,
+            "optional": builtin == "integration",
+            "accepts_optional_absence": False,
+            "prompt_text": p_text,
+            "prompt_version": p_ver,
+            "prompt_sha256": p_sha,
+            "prompt_ref": p_ref,
+            "route": route,
+        }
+        entry_obj["stage_profile_digest"] = _compute_stage_profile_digest(entry_obj)
+        stages.append(entry_obj)
+
+    effective_recipe_sha = normalized_sha({
+        "recipe_id": DEFAULT_RECIPE_ID,
+        "overlay_sha256": eff_overlay_sha,
+        "stages": [
+            {
+                "id": s["id"],
+                "kind": s["kind"],
+                "role": s["role"],
+                "reads": s["reads"],
+                "feeds": s["feeds"],
+                "feed_target": s["feed_target"],
+                "optional": s["optional"],
+                "stage_profile_digest": s["stage_profile_digest"],
+            }
+            for s in stages
+        ],
+    })
+    return {
+        "recipe_id": DEFAULT_RECIPE_ID,
+        "overlay_applied": overlay is not None,
+        "overlay_sha256": eff_overlay_sha,
+        "effective_recipe_sha256": effective_recipe_sha,
+        "separate_opt_in_roles": list(SEPARATE_OPT_IN_ROLES),
+        "stages": stages,
+    }
+
+
+def explain_workflow_recipe(
+    *,
+    overlay: dict | None = None,
+    overlay_dir: Path | None = None,
+    overlay_sha256: str | None = None,
+    planner_config: dict | None = None,
+    qualified_profiles: list[str] | None = None,
+) -> dict:
+    """Zero-call preflight and explain view (`sensei.qa.workflow-plan/1.0`)."""
+    resolved = resolve_workflow_recipe(
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        overlay_sha256=overlay_sha256,
+        planner_config=planner_config,
+        require_credentials=False,
+    )
+    return {
+        "schema": WORKFLOW_PLAN_SCHEMA,
+        "recipe_id": resolved["recipe_id"],
+        "overlay_applied": resolved["overlay_applied"],
+        "overlay_sha256": resolved["overlay_sha256"],
+        "effective_recipe_sha256": resolved["effective_recipe_sha256"],
+        "model_calls_dispatched": 0,
+        "separate_opt_in_roles": resolved["separate_opt_in_roles"],
+        "qualified_profiles": sorted(set(qualified_profiles or [])),
+        "authority_invariants": {
+            "specialist_advisory_only": True,
+            "specialist_cannot_waive_mandatory": True,
+            "oracle_freeze_independent": True,
+            "native_gate_authoritative": True,
+        },
+        "stages": [
+            {
+                "id": s["id"],
+                "kind": s["kind"],
+                "role": s["role"],
+                "builtin": s["builtin"],
+                "optional": s["optional"],
+                "reads": s["reads"],
+                "feeds": s["feeds"],
+                "feed_target": s["feed_target"],
+                "prompt_version": s["prompt_version"],
+                "prompt_ref": s["prompt_ref"],
+                "prompt_sha256": s["prompt_sha256"],
+                "stage_profile_digest": s["stage_profile_digest"],
+                "route": {
+                    "provider": s["route"]["provider"],
+                    "model": s["route"]["model"],
+                    "base_url_host": s["route"]["base_url_host"],
+                    "override_applied": s["route"]["override_applied"],
+                },
+            }
+            for s in resolved["stages"]
+        ],
+    }
+
+
+def _scan_no_authority_keys(obj: Any, path: str) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() in _FORBIDDEN_ADVICE_AUTHORITY_KEYS:
+                raise QAError(
+                    f"forbidden authority/verdict/command field '{k}' at {path}.{k}",
+                    code="forbidden_authority_escalation",
+                    details={"path": f"{path}.{k}"},
+                )
+            _scan_no_authority_keys(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _scan_no_authority_keys(item, f"{path}[{idx}]")
+
+
+def validate_advice_output(
+    payload: dict,
+    *,
+    stage_id: str,
+    story_id: str,
+    target_stage: str,
+    expected_parent_digests: list[str],
+    allowed_criterion_ids: set[str] | None = None,
+) -> dict:
+    """Strictly validate a closed `sensei.qa.advice/1.0` specialist payload."""
+    if not isinstance(payload, dict):
+        raise QAError("advice payload must be an object", code="invalid_advice_output")
+    _scan_no_authority_keys(payload, "advice")
+    _check_no_commands(payload, "advice")
+    missing = sorted(_ADVICE_KEYS - set(payload.keys()))
+    extra = sorted(set(payload.keys()) - _ADVICE_KEYS)
+    if missing or extra:
+        raise QAError(
+            f"advice payload keys mismatch (missing={missing}, extra={extra})",
+            code="invalid_advice_output",
+        )
+    if payload["schema"] != ADVICE_SCHEMA:
+        raise QAError(f"advice schema must be {ADVICE_SCHEMA}", code="invalid_advice_output")
+    if payload["stage_id"] != stage_id:
+        raise QAError("advice stage_id mismatch", code="invalid_advice_output")
+    if payload["story_id"] != story_id:
+        raise QAError("advice story_id mismatch", code="cross_plan_swap")
+    if payload["target_stage"] != target_stage:
+        raise QAError("advice target_stage mismatch", code="invalid_advice_output")
+    if payload["advisory_only"] is not True:
+        raise QAError("advice advisory_only must be literal true", code="forbidden_authority_escalation")
+    got_parents = payload["parent_artifact_digests"]
+    if not isinstance(got_parents, list) or sorted(got_parents) != sorted(expected_parent_digests):
+        raise QAError("advice parent_artifact_digests mismatch", code="stale_digest")
+    items = payload["advice_items"]
+    if not isinstance(items, list) or not items:
+        raise QAError("advice_items must be a nonempty list", code="invalid_advice_output")
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict) or set(item.keys()) != _ADVICE_ITEM_KEYS:
+            raise QAError(f"advice_items[{idx}] invalid shape", code="invalid_advice_output")
+        aid = item["advice_id"]
+        if not isinstance(aid, str) or not aid.strip() or aid in seen_ids:
+            raise QAError(f"advice_items[{idx}].advice_id invalid or duplicate", code="invalid_advice_output")
+        seen_ids.add(aid)
+        cids = item["criterion_ids"]
+        if not isinstance(cids, list) or not cids or not all(isinstance(c, str) and c for c in cids):
+            raise QAError(f"advice_items[{idx}].criterion_ids must be a nonempty list", code="invalid_advice_output")
+        if allowed_criterion_ids is not None:
+            for cid in cids:
+                if cid not in allowed_criterion_ids:
+                    raise QAError(
+                        f"advice_item '{aid}' references unknown criterion_id '{cid}'",
+                        code="unknown_criterion_id",
+                    )
+        for field in ("category", "recommendation", "rationale"):
+            if not isinstance(item[field], str) or not item[field].strip():
+                raise QAError(f"advice_items[{idx}].{field} must be nonempty", code="invalid_advice_output")
+    if not isinstance(payload["limitations"], list) or not all(isinstance(x, str) for x in payload["limitations"]):
+        raise QAError("advice limitations must be a list of strings", code="invalid_advice_output")
+    return deepcopy(payload)
+
+
+def _extract_port_values(
+    reads: list[str],
+    *,
+    story_input: dict,
+    builtin_outputs: dict[str, dict],
+) -> tuple[dict[str, Any], list[dict], list[str], set[str] | None]:
+    """Project ONLY the declared `reads` ports for a specialist stage."""
+    story_id = story_input.get("story_id")
+    if not isinstance(story_id, str) or not story_id.strip():
+        raise QAError("story_input.story_id must be a nonempty string", code="invalid_input")
+    projected: dict[str, Any] = {
+        "story_id": story_id,
+    }
+    upstream_refs: list[dict] = []
+    parent_digests: list[str] = []
+    allowed_cids: set[str] | None = None
+    seen_upstream_stages: set[str] = set()
+
+    for port in sorted(set(reads)):
+        if port.startswith("story."):
+            key = port.split(".", 1)[1]
+            if key in story_input:
+                projected[port] = deepcopy(story_input[key])
+            continue
+        src_stage, field = port.split(".", 1)
+        out = builtin_outputs.get(src_stage)
+        if out is None or out.get("payload") is None:
+            raise QAError(
+                f"required upstream port '{port}' from stage '{src_stage}' is missing",
+                code="upstream_not_ready",
+            )
+        payload = out["payload"]
+        if src_stage == "acceptance" and field == "criteria":
+            projected[port] = [
+                {
+                    "criterion_id": c["criterion_id"],
+                    "mandatory": c["mandatory"],
+                    "summary": c["summary"],
+                    "pass_condition": c["pass_condition"],
+                    "fail_condition": c["fail_condition"],
+                }
+                for c in payload.get("criteria", [])
+            ]
+            allowed_cids = {c["criterion_id"] for c in payload.get("criteria", [])}
+        elif src_stage == "verification" and field == "criteria":
+            cids = sorted({cid for chk in payload.get("checks", []) for cid in chk.get("criterion_ids", [])})
+            projected[port] = cids
+            allowed_cids = set(cids)
+        elif field in payload:
+            projected[port] = deepcopy(payload[field])
+        if src_stage not in seen_upstream_stages:
+            seen_upstream_stages.add(src_stage)
+            parent_digests.append(out["artifact_digest"])
+            upstream_refs.append({
+                "artifact_id": f"{src_stage}:{story_input['story_id']}",
+                "artifact_digest": out["artifact_digest"],
+                "projection_digest": normalized_sha(projected[port]) if port in projected else normalized_sha(None),
+            })
+    projected["parent_artifact_digests"] = sorted(parent_digests)
+    return projected, upstream_refs, sorted(parent_digests), allowed_cids
+
+
+def run_advice_stage(
+    *,
+    stage_spec: dict,
+    request_id: str,
+    operation_id: str,
+    attempt_id: str,
+    subject: dict,
+    story_input: dict,
+    builtin_outputs: dict[str, dict],
+    transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
+    sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
+    require_sanitizer: bool = True,
+    mode: str = "live",
+) -> dict:
+    """Execute one typed `qa-advice/1` specialist through existing stateless transport."""
+    projected, upstream_refs, parent_digests, allowed_cids = _extract_port_values(
+        stage_spec["reads"], story_input=story_input, builtin_outputs=builtin_outputs
+    )
+    projected["stage_id"] = stage_spec["id"]
+    projected["target_stage"] = stage_spec["feed_target"]
+    build_stage_input(
+        stage=stage_spec["id"],
+        request_id=request_id,
+        subject=subject,
+        payload=projected,
+        allowlist=list(projected.keys()),
+        source_schema="sensei.qa.workflow-ports/1.0",
+        prompt_version=stage_spec["prompt_version"],
+        upstream=upstream_refs,
+        schema_name=GENERIC_STAGE_INPUT_SCHEMA,
+    )
+
+    def _validator(candidate: dict) -> dict:
+        return validate_advice_output(
+            candidate,
+            stage_id=stage_spec["id"],
+            story_id=story_input["story_id"],
+            target_stage=stage_spec["feed_target"],
+            expected_parent_digests=parent_digests,
+            allowed_criterion_ids=allowed_cids,
+        )
+
+    return call_stage_model(
+        stage=stage_spec["id"],
+        request_id=request_id,
+        operation_id=operation_id,
+        attempt_id=attempt_id,
+        subject=subject,
+        route=stage_spec["route"],
+        system_prompt=stage_spec["prompt_text"],
+        projected_input=projected,
+        payload_schema=ADVICE_SCHEMA,
+        prompt_version=stage_spec["prompt_version"],
+        validator=_validator,
+        upstream=upstream_refs,
+        parent_artifact_digest=parent_digests[0] if parent_digests else None,
+        sanitizer=sanitizer,
+        require_sanitizer=require_sanitizer,
+        transport_fn=transport_fn,
+        mode=mode,
+        limitations=[f"advisory_only:{stage_spec['id']}"],
+    )
+
+
+def _try_reuse_prior(
+    stage_spec: dict,
+    *,
+    subject: dict,
+    expected_projected_input_digest: str,
+    prior_manifest: dict | None,
+    prior_artifacts: dict[str, dict],
+) -> dict | None:
+    if not prior_manifest or not isinstance(prior_manifest.get("stages"), list):
+        return None
+    prior_entry = next(
+        (s for s in prior_manifest["stages"] if isinstance(s, dict) and s.get("id") == stage_spec["id"]),
+        None,
+    )
+    if prior_entry is None:
+        return None
+    if prior_entry.get("stage_profile_digest") != stage_spec["stage_profile_digest"]:
+        return None
+    if prior_entry.get("projected_input_digest") != expected_projected_input_digest:
+        return None
+    raw_art = prior_artifacts.get(stage_spec["id"])
+    if raw_art is None:
+        return None
+    verified = verify_stage_output(raw_art, expected_stage=stage_spec["id"])
+    if verified["artifact_digest"] != prior_entry.get("artifact_digest"):
+        return None
+    if verified["subject"] != normalize_subject(subject):
+        return None
+    if verified["status"] not in ("completed", "not_applicable"):
+        return None
+    return verified
+
+
+def _ensure_route_credentials(route: dict, stage_id: str) -> None:
+    import os
+
+    cred_env = route.get("credential_env")
+    if cred_env and not os.environ.get(cred_env):
+        raise QAError(
+            f"missing required credential env var '{cred_env}' for stage '{stage_id}'",
+            code="missing_credentials",
+            details={"stage": stage_id, "credential_env": cred_env},
+        )
+
+
+def _expected_builtin_projection_digest(
+    stage_id: str,
+    *,
+    story_input: dict,
+    builtin_outputs: dict[str, dict],
+    qualified_profiles: list[str],
+    policy_constraints: list[str],
+    requested_methods: list[dict] | None,
+    require_boundary_obligations: bool,
+    interface_contracts: list[dict] | None,
+    qualified_environments: list[str],
+    require_landed_scenario: bool,
+    advisory_inputs: list[dict],
+) -> str:
+    """Compute a deterministic input-binding digest for selective stage reuse."""
+    return normalized_sha({
+        "stage_id": stage_id,
+        "story_sha": normalized_sha(story_input) if stage_id == "acceptance" else None,
+        "upstream_artifact_digest": (
+            None
+            if stage_id == "acceptance"
+            else builtin_outputs["acceptance"]["artifact_digest"]
+            if stage_id == "verification"
+            else builtin_outputs["verification"]["artifact_digest"]
+        ),
+        "qualified_profiles": sorted(set(qualified_profiles)) if stage_id == "verification" else None,
+        "policy_constraints": list(policy_constraints) if stage_id == "verification" else None,
+        "requested_methods_sha": normalized_sha(requested_methods) if stage_id == "verification" else None,
+        "require_boundary_obligations": bool(require_boundary_obligations) if stage_id == "verification" else None,
+        "interface_contracts_sha": normalized_sha(interface_contracts) if stage_id == "integration" else None,
+        "qualified_environments": sorted(set(qualified_environments)) if stage_id == "integration" else None,
+        "require_landed_scenario": bool(require_landed_scenario) if stage_id == "integration" else None,
+        "advisory_inputs": advisory_inputs,
+    })
+
+
+def run_planning_workflow(
+    *,
+    request_id: str,
+    operation_id: str,
+    subject: dict,
+    story_input: dict,
+    qualified_profiles: list[str] | set[str],
+    planner_config: dict,
+    overlay: dict | None = None,
+    overlay_dir: Path | None = None,
+    overlay_sha256: str | None = None,
+    interface_contracts: list[dict] | None = None,
+    qualified_environments: list[str] | set[str] | None = None,
+    requested_methods: list[dict] | None = None,
+    policy_constraints: list[str] | None = None,
+    require_boundary_obligations: bool = False,
+    require_landed_scenario: bool = False,
+    prior_manifest: dict | None = None,
+    prior_artifacts: dict[str, dict] | None = None,
+    out_dir: str | Path | None = None,
+    transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
+    sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
+    require_sanitizer: bool = True,
+    mode: str = "live",
+) -> dict:
+    """Execute `qa-default/1` + optional overlay with provenance & selective invalidation."""
+    norm_subject = normalize_subject(subject)
+    resolved = resolve_workflow_recipe(
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        overlay_sha256=overlay_sha256,
+        planner_config=planner_config,
+        require_credentials=False,
+    )
+    profiles = sorted(set(qualified_profiles))
+    envs = sorted(set(qualified_environments or profiles))
+    policies = list(policy_constraints or [])
+    prior_map = prior_artifacts or {}
+
+    builtin_outputs: dict[str, dict] = {}
+    stage_outputs: dict[str, dict] = {}
+    pending_advice: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
+    pending_upstream: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
+    manifest_stages: list[dict] = []
+    total_calls = 0
+    reused_stages: list[str] = []
+    executed_stages: list[str] = []
+    overall_status = "completed"
+    hold_reasons: list[str] = []
+
+    out_path = Path(out_dir) if out_dir is not None else None
+    if out_path is not None:
+        ensure_dir_0700(str(out_path))
+
+    for spec in resolved["stages"]:
+        sid = spec["id"]
+        if not spec["builtin"]:
+            projected_adv, _, _, _ = _extract_port_values(
+                spec["reads"], story_input=story_input, builtin_outputs=builtin_outputs
+            )
+            inp_key = normalized_sha({
+                "stage_id": sid,
+                "projected_ports": projected_adv,
+            })
+            reused = _try_reuse_prior(
+                spec,
+                subject=norm_subject,
+                expected_projected_input_digest=inp_key,
+                prior_manifest=prior_manifest,
+                prior_artifacts=prior_map,
+            )
+            if reused is not None:
+                art = reused
+                was_reused = True
+                reused_stages.append(sid)
+            else:
+                if mode == "live":
+                    # Enforce credentials right before calling (no silent fallback).
+                    _resolve_entry_route(
+                        None if spec["route"]["provider"] == "unconfigured" else {"route": {
+                            k: spec["route"][k] for k in (
+                                "provider", "model", "base_url", "credential_env",
+                                "timeout_seconds", "max_tokens", "max_repair_attempts"
+                            )
+                        }},
+                        sid,
+                        planner_config,
+                        require_credentials=True,
+                    )
+                art = run_advice_stage(
+                    stage_spec=spec,
+                    request_id=f"{request_id}-{sid}",
+                    operation_id=operation_id,
+                    attempt_id=f"att-{sid}",
+                    subject=norm_subject,
+                    story_input=story_input,
+                    builtin_outputs=builtin_outputs,
+                    transport_fn=transport_fn,
+                    sanitizer=sanitizer,
+                    require_sanitizer=require_sanitizer,
+                    mode=mode,
+                )
+                was_reused = False
+                executed_stages.append(sid)
+                total_calls += int(art["route"]["calls"])
+
+            stage_outputs[sid] = art
+            target = spec["feed_target"]
+            if art["status"] == "completed" and isinstance(art.get("payload"), dict):
+                pending_advice[target].append({
+                    "stage_id": sid,
+                    "advice_items": art["payload"]["advice_items"],
+                })
+                pending_upstream[target].append({
+                    "artifact_id": f"advice:{sid}",
+                    "artifact_digest": art["artifact_digest"],
+                    "projection_digest": normalized_sha(art["payload"]["advice_items"]),
+                })
+            elif spec["optional"]:
+                pending_advice[target].append({
+                    "stage_id": sid,
+                    "absent": True,
+                    "reason": ",".join(art.get("hold_reasons") or [art["status"]]),
+                })
+            else:
+                overall_status = "hold"
+                hold_reasons.append(f"required_specialist_failed:{sid}")
+
+            art_rel = f"stage-{sid}.json"
+            if out_path is not None:
+                write_exclusive(str(out_path / art_rel), canon(art))
+            manifest_stages.append({
+                "id": sid,
+                "kind": spec["kind"],
+                "role": spec["role"],
+                "builtin": False,
+                "optional": spec["optional"],
+                "stage_profile_digest": spec["stage_profile_digest"],
+                "prompt_sha256": spec["prompt_sha256"],
+                "prompt_version": spec["prompt_version"],
+                "projected_input_digest": inp_key,
+                "upstream_digests": [u["artifact_digest"] for u in art["upstream"]],
+                "artifact_digest": art["artifact_digest"],
+                "artifact_file": art_rel,
+                "status": art["status"],
+                "reused_from_prior": was_reused,
+                "calls": 0 if was_reused else int(art["route"]["calls"]),
+                "route": art["route"],
+            })
+            if overall_status != "completed":
+                break
+            continue
+
+        adv_inputs = pending_advice[sid]
+        extra_up = pending_upstream[sid]
+        inp_key = _expected_builtin_projection_digest(
+            sid,
+            story_input=story_input,
+            builtin_outputs=builtin_outputs,
+            qualified_profiles=profiles,
+            policy_constraints=policies,
+            requested_methods=requested_methods,
+            require_boundary_obligations=require_boundary_obligations,
+            interface_contracts=interface_contracts,
+            qualified_environments=envs,
+            require_landed_scenario=require_landed_scenario,
+            advisory_inputs=adv_inputs,
+        )
+        reused = _try_reuse_prior(
+            spec,
+            subject=norm_subject,
+            expected_projected_input_digest=inp_key,
+            prior_manifest=prior_manifest,
+            prior_artifacts=prior_map,
+        )
+        if reused is not None:
+            art = reused
+            was_reused = True
+            reused_stages.append(sid)
+        else:
+            if mode == "live":
+                needs_cred = True
+                if sid == "integration":
+                    ver_obs = (builtin_outputs["verification"].get("payload") or {}).get("boundary_obligations") or []
+                    needs_cred = bool(ver_obs)
+                if needs_cred:
+                    _ensure_route_credentials(spec["route"], sid)
+            if sid == "acceptance":
+                art = run_acceptance_stage(
+                    request_id=f"{request_id}-acceptance",
+                    operation_id=operation_id,
+                    attempt_id="att-acceptance",
+                    subject=norm_subject,
+                    story_input=story_input,
+                    route=spec["route"],
+                    system_prompt_override=spec["prompt_text"],
+                    prompt_version_override=spec["prompt_version"],
+                    advisory_inputs=adv_inputs or None,
+                    extra_upstream=extra_up or None,
+                    transport_fn=transport_fn,
+                    sanitizer=sanitizer,
+                    require_sanitizer=require_sanitizer,
+                    mode=mode,
+                )
+            elif sid == "verification":
+                art = run_verification_stage(
+                    request_id=f"{request_id}-verification",
+                    operation_id=operation_id,
+                    attempt_id="att-verification",
+                    subject=norm_subject,
+                    acceptance_output=builtin_outputs["acceptance"],
+                    qualified_profiles=profiles,
+                    requested_methods=requested_methods,
+                    policy_constraints=policies,
+                    require_boundary_obligations=require_boundary_obligations,
+                    route=spec["route"],
+                    system_prompt_override=spec["prompt_text"],
+                    prompt_version_override=spec["prompt_version"],
+                    advisory_inputs=adv_inputs or None,
+                    extra_upstream=extra_up or None,
+                    transport_fn=transport_fn,
+                    sanitizer=sanitizer,
+                    require_sanitizer=require_sanitizer,
+                    mode=mode,
+                )
+            else:
+                art = run_integration_stage(
+                    request_id=f"{request_id}-integration",
+                    operation_id=operation_id,
+                    attempt_id="att-integration",
+                    subject=norm_subject,
+                    verification_output=builtin_outputs["verification"],
+                    interface_contracts=interface_contracts,
+                    qualified_environments=envs,
+                    require_landed_scenario=require_landed_scenario,
+                    route=spec["route"],
+                    system_prompt_override=spec["prompt_text"],
+                    prompt_version_override=spec["prompt_version"],
+                    advisory_inputs=adv_inputs or None,
+                    extra_upstream=extra_up or None,
+                    transport_fn=transport_fn,
+                    sanitizer=sanitizer,
+                    require_sanitizer=require_sanitizer,
+                    mode=mode,
+                )
+            was_reused = False
+            executed_stages.append(sid)
+            total_calls += int(art["route"]["calls"])
+
+        builtin_outputs[sid] = art
+        stage_outputs[sid] = art
+        art_rel = f"stage-{sid}.json"
+        if out_path is not None:
+            write_exclusive(str(out_path / art_rel), canon(art))
+        manifest_stages.append({
+            "id": sid,
+            "kind": spec["kind"],
+            "role": spec["role"],
+            "builtin": True,
+            "optional": spec["optional"],
+            "stage_profile_digest": spec["stage_profile_digest"],
+            "prompt_sha256": spec["prompt_sha256"],
+            "prompt_version": spec["prompt_version"],
+            "projected_input_digest": inp_key,
+            "upstream_digests": [u["artifact_digest"] for u in art["upstream"]],
+            "artifact_digest": art["artifact_digest"],
+            "artifact_file": art_rel,
+            "status": art["status"],
+            "reused_from_prior": was_reused,
+            "calls": 0 if was_reused else int(art["route"]["calls"]),
+            "route": art["route"],
+        })
+        allowed_next = ("completed", "not_applicable") if sid == "integration" else ("completed",)
+        if art["status"] not in allowed_next:
+            overall_status = art["status"]
+            hold_reasons.extend(art.get("hold_reasons") or [f"{sid}_{art['status']}"])
+            break
+
+    manifest = {
+        "schema": WORKFLOW_MANIFEST_SCHEMA,
+        "recipe_id": resolved["recipe_id"],
+        "overlay_applied": resolved["overlay_applied"],
+        "overlay_sha256": resolved["overlay_sha256"],
+        "effective_recipe_sha256": resolved["effective_recipe_sha256"],
+        "subject": norm_subject,
+        "status": overall_status,
+        "hold_reasons": hold_reasons,
+        "total_model_calls": total_calls,
+        "reused_stages": reused_stages,
+        "executed_stages": executed_stages,
+        "stages": manifest_stages,
+    }
+    manifest["manifest_sha256"] = normalized_sha(manifest)
+    if out_path is not None:
+        write_exclusive(str(out_path / "workflow-manifest.json"), canon(manifest))
+    return {
+        "manifest": manifest,
+        "stage_outputs": stage_outputs,
+    }
+
+
+def load_prior_workflow_artifacts(manifest_path: str | Path) -> tuple[dict, dict[str, dict]]:
+    """Load a prior `workflow-manifest.json` and its sibling stage artifacts for selective replay."""
+    from ..common import read_regular
+
+    mp = Path(manifest_path)
+    manifest = loads_strict(read_regular(str(mp), limit=CAP))
+    verify_workflow_manifest(manifest)
+    artifacts: dict[str, dict] = {}
+    for entry in manifest.get("stages") or []:
+        rel = entry.get("artifact_file")
+        if isinstance(rel, str) and rel and "/" not in rel and "\\" not in rel and ".." not in rel:
+            art_path = mp.parent / rel
+            if art_path.is_file() and not art_path.is_symlink():
+                artifacts[entry["id"]] = loads_strict(read_regular(str(art_path), limit=CAP))
+    return manifest, artifacts
+
+
+def verify_workflow_manifest(
+    manifest: object,
+    *,
+    expected_subject: dict | None = None,
+    acceptance_digest: str | None = None,
+    verification_digest: str | None = None,
+    integration_digest: str | None = None,
+) -> dict:
+    """Validate workflow manifest integrity and optional stage-digest bindings."""
+    if not isinstance(manifest, dict) or manifest.get("schema") != WORKFLOW_MANIFEST_SCHEMA:
+        raise QAError(
+            f"workflow manifest schema must be {WORKFLOW_MANIFEST_SCHEMA}",
+            code="invalid_workflow_manifest",
+        )
+    expected_sha = normalized_sha({k: v for k, v in manifest.items() if k != "manifest_sha256"})
+    if manifest.get("manifest_sha256") != expected_sha:
+        raise QAError(
+            "workflow manifest digest mismatch",
+            code="stale_digest",
+            details={"expected": expected_sha, "actual": manifest.get("manifest_sha256")},
+        )
+    if expected_subject is not None and manifest.get("subject") != normalize_subject(expected_subject):
+        raise QAError(
+            "workflow manifest subject mismatch",
+            code="cross_plan_swap",
+        )
+    by_id = {
+        s["id"]: s for s in (manifest.get("stages") or []) if isinstance(s, dict) and isinstance(s.get("id"), str)
+    }
+    for stage_id, exp_digest in (
+        ("acceptance", acceptance_digest),
+        ("verification", verification_digest),
+        ("integration", integration_digest),
+    ):
+        if exp_digest is not None:
+            entry = by_id.get(stage_id)
+            if entry is None or entry.get("artifact_digest") != exp_digest:
+                raise QAError(
+                    f"workflow manifest {stage_id} digest mismatch",
+                    code="stale_digest",
+                    details={"stage": stage_id, "expected": exp_digest},
+                )
+    return manifest

@@ -360,6 +360,10 @@ def run_verification_stage(
     sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
     require_sanitizer: bool = True,
     mode: str = "live",
+    system_prompt_override: str | None = None,
+    prompt_version_override: str | None = None,
+    advisory_inputs: list[dict] | None = None,
+    extra_upstream: list[dict] | None = None,
 ) -> dict:
     """Execute the Verification Designer stage over a completed AcceptancePlan envelope."""
     parent = verify_upstream_chain(
@@ -394,12 +398,19 @@ def run_verification_stage(
         "qualified_profiles",
         "policy_constraints",
     ]
+    if advisory_inputs:
+        raw_source["advisory_inputs"] = deepcopy(advisory_inputs)
+        allowlist.append("advisory_inputs")
     projected = project_fields(raw_source, allowlist)
     upstream_ref = [{
         "artifact_id": f"acceptance:{acc_payload['story_id']}:r{acc_payload['revision']}",
         "artifact_digest": parent["artifact_digest"],
         "projection_digest": _normalized_sha(projected),
     }]
+    if extra_upstream:
+        upstream_ref.extend(extra_upstream)
+    eff_prompt = system_prompt_override or SYSTEM_PROMPT
+    eff_prompt_ver = prompt_version_override or VERIFICATION_PROMPT_VERSION
     build_stage_input(
         stage="verification",
         request_id=request_id,
@@ -407,7 +418,7 @@ def run_verification_stage(
         payload=raw_source,
         allowlist=allowlist,
         source_schema=acc_payload["schema"],
-        prompt_version=VERIFICATION_PROMPT_VERSION,
+        prompt_version=eff_prompt_ver,
         upstream=upstream_ref,
         qualified_methods=admitted_methods,
         schema_name=VERIFICATION_INPUT_SCHEMA,
@@ -429,10 +440,10 @@ def run_verification_stage(
         attempt_id=attempt_id,
         subject=subject,
         route=route,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=eff_prompt,
         projected_input=projected,
         payload_schema=VERIFICATION_PLAN_SCHEMA,
-        prompt_version=VERIFICATION_PROMPT_VERSION,
+        prompt_version=eff_prompt_ver,
         validator=_validator,
         upstream=upstream_ref,
         parent_artifact_digest=parent["artifact_digest"],

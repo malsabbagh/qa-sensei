@@ -246,6 +246,7 @@ def compile_plans_to_native(
     formal_plans: list[dict] | None = None,
     risk_selection: dict | None = None,
     check_overrides: dict[str, dict] | None = None,
+    workflow_manifest: dict | None = None,
     obligation_id: str | None = None,
     expected_verdict: str = "passed",
 ) -> dict:
@@ -799,6 +800,32 @@ def compile_plans_to_native(
     }
     preview_obj = oracle_preview(inventory, draft, catalog=catalog)
     computed_design_sha = preview_obj["design_sha256"]
+    workflow_provenance = None
+    if workflow_manifest is not None:
+        from .workflow import verify_workflow_manifest
+
+        verified_wf = verify_workflow_manifest(
+            workflow_manifest,
+            expected_subject=subject,
+            acceptance_digest=acc["artifact_digest"],
+            verification_digest=ver["artifact_digest"],
+            integration_digest=integ["artifact_digest"] if integ is not None else None,
+        )
+        specialist_digests = {
+            s["id"]: s["artifact_digest"]
+            for s in (verified_wf.get("stages") or [])
+            if isinstance(s, dict) and s.get("builtin") is False
+        }
+        workflow_provenance = {
+            "recipe_id": verified_wf["recipe_id"],
+            "overlay_applied": bool(verified_wf.get("overlay_applied", False)),
+            "overlay_sha256": verified_wf.get("overlay_sha256"),
+            "effective_recipe_sha256": verified_wf.get("effective_recipe_sha256"),
+            "workflow_manifest_sha256": verified_wf["manifest_sha256"],
+            "specialist_digests": specialist_digests,
+            "advisory_only": True,
+        }
+
     manifest = {
         "schema": COMPILE_MANIFEST_SCHEMA,
         "story_id": story_id,
@@ -816,6 +843,8 @@ def compile_plans_to_native(
         "operator_approval_required": True,
         "auto_approved": False,
     }
+    if workflow_provenance is not None:
+        manifest["workflow_provenance"] = workflow_provenance
     return {
         "inventory": inventory,
         "draft": draft,
