@@ -1,0 +1,67 @@
+{
+  "approved_by": "QA R6 Qualification Board (test fixture only)",
+  "exceptions": [],
+  "modules": [],
+  "project_id": "checkout-r6",
+  "repositories": [
+    {
+      "default_ref": "refs/heads/main",
+      "repo_id": "checkout"
+    }
+  ],
+  "revision": "r6-qa-v1",
+  "rules": [
+    {
+      "document": {
+        "commit": "3ca9572b76760210177b86ce45526fa3429607c2",
+        "path": "DESIGN.md",
+        "repo_id": "checkout",
+        "sha256": "f307d8d6790aad0d4478dffd4d5206c0fa356b512d9eb88cb4512d42209e05dc"
+      },
+      "expected": "At most 3 total attempts per single checkout.read -> inventory.read request (including initial call); passing count alone leaves owner and jitter unverified.",
+      "kind": "retry_amplification",
+      "peer": "",
+      "repo_id": "checkout",
+      "retry_policy": {
+        "dependency": "inventory.read",
+        "id": "RESILIENCE-CHECKOUT-001",
+        "max_retry_layers": 1,
+        "max_total_attempts": 3,
+        "operation": "checkout.read",
+        "path": [
+          {
+            "default_unit": "attempts",
+            "entry": "gateway_call",
+            "layer": "gateway",
+            "module": "checkout_r6/layers.py",
+            "repo_id": "checkout"
+          },
+          {
+            "default_unit": "attempts",
+            "entry": "service_call",
+            "layer": "service",
+            "module": "checkout_r6/layers.py",
+            "repo_id": "checkout"
+          },
+          {
+            "default_unit": "attempts",
+            "entry": "http_client_call",
+            "layer": "http-client",
+            "module": "checkout_r6/layers.py",
+            "repo_id": "checkout"
+          }
+        ],
+        "require_backoff": true,
+        "require_jitter": true,
+        "retry_owner": "gateway",
+        "unit": "attempts_per_request"
+      },
+      "rule_id": "RESILIENCE-CHECKOUT-001",
+      "scope": [
+        "checkout_r6/layers.py"
+      ],
+      "target": "inventory.read"
+    }
+  ],
+  "schema": "architecture-baseline/v1"
+}

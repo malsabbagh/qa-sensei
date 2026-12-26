@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "checkout-inventory-r6"
+version = "0.1.0"
+description = "Isolated R6 retry-amplification candidate fixture (checkout.read -> inventory.read)"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+checkout-r6 = "checkout_r6.cli:main"
+
+[tool.setuptools]
+packages = ["checkout_r6"]

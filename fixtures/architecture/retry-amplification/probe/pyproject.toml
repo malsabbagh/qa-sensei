@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qa-r6-probe"
+version = "0.1.0"
+description = "Independent QA retry-amplification dependency tracer and fake-clock probe"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+qa-r6-probe = "qa_r6_probe.cli:main"
+
+[tool.setuptools]
+packages = ["qa_r6_probe"]
