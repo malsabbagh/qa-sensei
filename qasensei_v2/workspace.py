@@ -2921,21 +2921,8 @@ def _verify_attempt_inputs(
         )
     if candidate_obj is not None and meta["candidate_sha256"] is not None:
         cand_sha = sha256_bytes(canon(candidate_obj))
-        # Backward compatibility: accept legacy raw-file candidate_sha256 if original file matches semantically.
-        legacy_match = False
-        cand_path = meta["candidate_path"]
-        if cand_sha != meta["candidate_sha256"] and cand_path and Path(cand_path).is_file():
-            try:
-                orig_raw = read_regular(cand_path, limit=CAP)
-                orig_cand = loads_strict(orig_raw)
-                legacy_match = (
-                    sha256_bytes(orig_raw) == meta["candidate_sha256"]
-                    and orig_cand == candidate_obj
-                )
-            except QAError:
-                legacy_match = False
         _require(
-            cand_sha == meta["candidate_sha256"] or legacy_match,
+            cand_sha == meta["candidate_sha256"],
             "candidate_mismatch",
             "Candidate changed; authorize a new attempt instead of reusing prior observations.",
         )
@@ -3458,34 +3445,38 @@ def run_workspace_attempt(
                     _verify_native_bundle_any(bpath, expected_format=plan_fmt)
                     exp_path = attempt["export_path"]
                     exp_sha = attempt["export_sha256"]
-                    if exp_path and exp_sha:
-                        if plan_fmt == 2:
-                            evidence.verify_export_v2(
-                                exp_path,
-                                exp_sha,
-                                str(bpath),
-                                report_path=attempt["report_path"],
-                                expected_pins={
-                                    "plan_sha256": eff_plan_sha,
-                                    "oracle_sha256": attempt["oracle_sha256"],
-                                    "subject_digest": attempt["subject_ref"],
-                                },
-                                captures_dir=captures_dir,
-                                build_receipt=build_receipt,
-                                trusted_policy=trusted_policy,
-                                expected_subject=expected_subject or subject_obj or plan_obj.get("subject"),
-                            )
-                        else:
-                            _require(candidate_obj is not None, "candidate_required", "v1 replay verification requires candidate.")
-                            _verify_v1_export_local(
-                                export_path=exp_path,
-                                export_sha256=exp_sha,
-                                bundle_dir=str(bpath),
-                                candidate_obj=candidate_obj,
-                                plan_sha256=eff_plan_sha,
-                                task_id=task_id or "qa",
-                                suite=suite or "default",
-                            )
+                    if not exp_path or not exp_sha:
+                        raise QAError(
+                            "Acknowledged attempt is missing export_path or export_sha256; cannot replay unverified export.",
+                            code="missing_native_state",
+                        )
+                    if plan_fmt == 2:
+                        evidence.verify_export_v2(
+                            exp_path,
+                            exp_sha,
+                            str(bpath),
+                            report_path=attempt["report_path"],
+                            expected_pins={
+                                "plan_sha256": eff_plan_sha,
+                                "oracle_sha256": attempt["oracle_sha256"],
+                                "subject_digest": attempt["subject_ref"],
+                            },
+                            captures_dir=captures_dir,
+                            build_receipt=build_receipt,
+                            trusted_policy=trusted_policy,
+                            expected_subject=expected_subject or subject_obj or plan_obj.get("subject"),
+                        )
+                    else:
+                        _require(candidate_obj is not None, "candidate_required", "v1 replay verification requires candidate.")
+                        _verify_v1_export_local(
+                            export_path=exp_path,
+                            export_sha256=exp_sha,
+                            bundle_dir=str(bpath),
+                            candidate_obj=candidate_obj,
+                            plan_sha256=eff_plan_sha,
+                            task_id=task_id or "qa",
+                            suite=suite or "default",
+                        )
                 except FileNotFoundError as exc:
                     _hold_missing_native(conn, rdir, attempt, f"Replay native file missing: {exc}")
                     raise QAError(f"Replay native file missing: {exc}", code="missing_native_state") from exc

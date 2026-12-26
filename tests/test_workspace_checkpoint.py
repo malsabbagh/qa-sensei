@@ -1013,6 +1013,22 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             self.assertEqual(rep["checks_dispatched"], 0)
             self.assertEqual(rep["export_sha256"], res["export_sha256"])
 
+            # Missing export_sha256 on acknowledged attempt must hold explicitly, never replay unverified.
+            db_path = ws.run_directory(root, ns) / ws.INDEX_DB_REL
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("UPDATE attempts SET export_sha256=NULL WHERE attempt_id=?", (res["attempt_id"],))
+                conn.commit()
+            finally:
+                conn.close()
+            with self.assertRaises(QAError) as ctx:
+                ws.run_workspace_attempt(
+                    root, ns, candidate_obj=dict(v1["candidate"]), task_id="qa", suite="total"
+                )
+            self.assertEqual(ctx.exception.code, "missing_native_state")
+            insp_held = ws.inspect_workspace_run(root, ns)
+            self.assertEqual(insp_held["attempts"][0]["next_safe_action"], "hold")
+
 
 if __name__ == "__main__":
     unittest.main()
