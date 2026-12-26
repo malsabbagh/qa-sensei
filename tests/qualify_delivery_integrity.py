@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 from qasensei_v2 import evidence
-from qasensei_v2.common import canon, normalized_sha
+from qasensei_v2.common import QAError, canon, normalized_sha
 from qasensei_v2.oracle import verify_source_candidate
 from qasensei_v2.profiles.installed_package import PROFILE_ID, _runner_sha256, run_installed_package_plan
 
@@ -144,19 +144,19 @@ def build(root, repo, base, label, stage):
     spec.loader.exec_module(builder)
     info = builder.build_committed_wheel(
         repo, root / label, base_commit=base, env=git_env(), dist_name="titles-cli", version="1.0.0",
-        variant="titles", operation_id="titles-" + label, scope="story", stage=stage, repo_label="fixture")
-    # This builder emits synthetic Code fixture data. The local pilot reports
-    # an operator build and keeps the measured recipe, source and wheel unchanged.
-    rc = info["build_receipt"].copy()
+        variant="titles", operation_id="titles-" + label, scope="story", stage=stage, repo_label="fixture",
+        producer="operator", authenticated=False,
+    )
+    # The pilot builds an unauthenticated local operator fixture receipt directly;
+    # no upstream Code plan or attestation is emitted or claimed.
+    rc = info["build_receipt"]
     require(rc.get("recipe_sha256") == info["expected_subject"].get("recipe_sha256") == RECIPE_SHA256,
             "title fixture builder recipe differs from the frozen expectation")
-    info["build_receipt"] = rc
-    for key in ("authenticated", "attestation_ref"):
-        rc.pop(key)
-    rc["producer"] = "operator"
-    rc.pop("plan_sha256")  # No upstream Code plan was issued for this local build.
-    info["trusted_policy"] = {"trusted_producers": ["operator"], "trusted_builders": [rc["builder_id"]],
-                              "require_authenticated": False, "allowed_attestation_prefixes": []}
+    require(rc.get("producer") == "operator" and rc.get("authenticated") is False
+            and "attestation_ref" not in rc and "plan_sha256" not in rc,
+            "local pilot receipt must be an explicit unauthenticated operator fixture")
+    require(info["trusted_policy"].get("require_authenticated") is False,
+            "local pilot policy must explicitly mark require_authenticated=False")
     return info
 
 
@@ -314,6 +314,7 @@ def exercise(root, label, info, oracle_sha):
         "oracle_sha256": oracle_sha, "plan_sha256": plan_sha, "build_sha256": digest(folder / "build.json"),
         "subject_digest": read(plan)["subject_digest"], "commit": info["commit"], "tree": info["tree"],
         "wheel_sha256": info["wheel_sha256"], "stage": stage, "operation_id": build_doc["operation_id"],
+        "receipt_producer": build_doc["producer"], "receipt_authenticated": build_doc["authenticated"],
         "export_sha256": digest(folder / "export.json"), "receipt_sha256": digest(bundle / "receipt.json"),
         "observed": not unavailable, "gate_exit": code, "verdict": exported["verdict"],
         "source_qualified": exported["source_qualified"], "candidate_sha256": digest(folder / "candidate.json"),
@@ -405,6 +406,14 @@ def qualify(root):
                 f.write("Untracked fixture note.\n")
             paths = git(repo, "ls-files", "--others", "--exclude-standard").splitlines()
             require(paths == ["extra_note.txt"], "expected one untracked file")
+            try:
+                verify_source_candidate(str(repo), info["commit"], info["base_commit"])
+            except QAError as exc:
+                inventory_refusal = exc.code
+            else:
+                raise AssertionError("verify_source_candidate must refuse a dirty inventory checkout")
+            # Runtime executes the clean committed wheel only, proving runtime
+            # checks alone cannot observe untracked files in another checkout.
             runs["extra_file"] = exercise(source, "extra_file", info, pin)
             require(runs["extra_file"]["checks"] == runs["clean"]["checks"], "file changed observations")
             require(not git(info["repo_dir"], "status", "--porcelain"), "build checkout changed")
@@ -425,11 +434,15 @@ def qualify(root):
     return save(root / "qualification.json", {
         "scope": "local synthetic Git delivery with installed title CLI and QA. No cross-tool acceptance.",
         "oracle_sha256": pin, "profile_sha256": _runner_sha256(), "cases": runs, "refusals": failures,
+        "authenticated_code_build": False,
+        "build_receipt_mode": "unauthenticated_operator_fixture",
         "inventory": {"extra": paths, "allowed": ALLOWED, "upstream": "discrepancy",
                       "checkout": "inventory-copy", "commit": runs["clean"]["commit"],
-                      "runtime": "not_observable", "exhaustive": False},
+                      "runtime": "not_observable", "runtime_subject": "clean_committed_wheel_only",
+                      "source_verification_refusal": inventory_refusal, "exhaustive": False},
         "skip_method": "test runner suppressed mandatory dispatch before installed checks",
-        "landing": "separate local fixture merge and rebuild", "offline_replays": 2,
+        "landing": "unauthenticated local operator fixture merge and rebuild (not an authenticated Code landing)",
+        "offline_replays": 2,
         "producer_available_during_replay": False, "unchanged_files": len(snapshot(retained)),
     })
 

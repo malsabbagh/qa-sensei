@@ -256,6 +256,10 @@ class DeliveryIntegrityTests(unittest.TestCase):
             self.assertNotEqual(runs["clean"]["receipt_sha256"], runs["landed"]["receipt_sha256"])
             self.assertEqual(result["inventory"]["extra"], ["extra_note.txt"])
             self.assertEqual(result["inventory"]["commit"], runs["clean"]["commit"])
+            self.assertEqual(result["inventory"]["runtime_subject"], "clean_committed_wheel_only")
+            self.assertTrue(result["inventory"]["source_verification_refusal"])
+            self.assertIs(result["authenticated_code_build"], False)
+            self.assertEqual(result["build_receipt_mode"], "unauthenticated_operator_fixture")
             root = Path(tmp) / "delivery"
             expected_recipe = sha256_bytes(b"qasensei-ledger-builder:titles:1.0.0")
             self.assertEqual(_load(root / "frozen-pins.json")["recipe_sha256"], expected_recipe)
@@ -267,11 +271,18 @@ class DeliveryIntegrityTests(unittest.TestCase):
             for name, case in runs.items():
                 with self.subTest(subject=name):
                     self.assertIs(case["source_qualified"], name != "unavailable")
+                    self.assertEqual(case["receipt_producer"], "operator")
+                    self.assertIs(case["receipt_authenticated"], False)
                     candidate = Path(tmp) / "delivery" / "retained" / name / "candidate.json"
                     self.assertEqual(sha256_bytes(candidate.read_bytes()), case["candidate_sha256"])
                     self.assertEqual(_load(candidate)["tree"], case["tree"])
                     self.assertEqual(_load(candidate)["commit"], case["commit"])
-                    self.assertEqual(_load(candidate.with_name("build.json"))["recipe_sha256"], expected_recipe)
+                    build_doc = _load(candidate.with_name("build.json"))
+                    self.assertEqual(build_doc["recipe_sha256"], expected_recipe)
+                    self.assertEqual(build_doc["producer"], "operator")
+                    self.assertIs(build_doc["authenticated"], False)
+                    self.assertNotIn("attestation_ref", build_doc)
+                    self.assertNotIn("plan_sha256", build_doc)
             self.assertEqual(result["offline_replays"], 2)
             self.assertEqual(len(result["refusals"]), 5)
 
