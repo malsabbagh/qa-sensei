@@ -46,8 +46,22 @@ def unique(rows, key):
     return result
 
 
+_SUPPORTED_SCHEMA_KEYWORDS = frozenset({
+    "$schema", "$id", "$comment", "$defs", "$ref", "title",
+    "type", "const", "enum", "anyOf", "not", "if", "then", "else",
+    "minimum", "maximum", "minLength", "maxLength", "pattern",
+    "minItems", "maxItems", "prefixItems", "items", "uniqueItems",
+    "properties", "required", "additionalProperties", "propertyNames",
+})
+
+
 def _validate_local(schema, value, path, defs):
     """Validate JSON Schema subset including local $defs/$ref, if/then/else, and not."""
+    if not isinstance(schema, dict):
+        raise InvalidV2(f"{path} schema must be an object")
+    unknown_kw = schema.keys() - _SUPPORTED_SCHEMA_KEYWORDS
+    if unknown_kw:
+        raise InvalidV2(f"{path} contains unsupported schema keyword(s): {sorted(unknown_kw)}")
     if "$ref" in schema:
         ref = schema["$ref"]
         prefix = "#/$defs/"

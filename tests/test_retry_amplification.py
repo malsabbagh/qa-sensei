@@ -284,6 +284,19 @@ class R6SchemaAndInteropTests(unittest.TestCase):
         # RS-03E037: MODE_SPECS['missing_trace'] matches qa_r6_probe.cli.MODES
         self.assertEqual(MODE_SPECS["missing_trace"]["expected_final_status"], "missing_trace")
 
+    def test_validate_local_rejects_unsupported_schema_keywords(self):
+        # RS-80A2CE / RS-E48B0A: fail closed on unimplemented keywords
+        for bad_schema in (
+            {"oneOf": [{"type": "string"}]},
+            {"allOf": [{"type": "string"}]},
+            {"patternProperties": {"^a": {"type": "string"}}},
+            {"dependencies": {"a": ["b"]}},
+            {"dependentRequired": {"a": ["b"]}},
+        ):
+            with self.subTest(bad_schema=bad_schema):
+                with self.assertRaisesRegex(InvalidV2, "unsupported schema keyword"):
+                    _validate_local(bad_schema, {"a": "x"}, "root", {})
+
 
 class R6OracleAndTraceTests(unittest.TestCase):
     def setUp(self):

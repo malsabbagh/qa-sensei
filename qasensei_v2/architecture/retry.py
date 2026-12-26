@@ -541,8 +541,15 @@ def _verify_native_retry(directory, plan, provenance, oracle, rule, mode, reques
     _, exp, report = evidence.verify_export_v2(str(export), pin, str(bundle),
                                               expected_pins=pins, **provenance)
     receipt = loads_strict(read_regular(bundle / "receipt.json"))
-    require(receipt["source"] == plan["candidate"] and receipt["candidate_unchanged"] is True
-            and len(receipt["checks"]) == len(plan["checks"]), "wrong native source or checks")
+    prov_rc = provenance["build_receipt"]
+    cand = plan["candidate"]
+    require(receipt["source"] == cand and receipt["candidate_unchanged"] is True
+            and len(receipt["checks"]) == len(plan["checks"])
+            and prov_rc.get("bound_candidate_commit") == cand["commit"]
+            and prov_rc.get("bound_candidate_tree") == cand["tree"]
+            and prov_rc.get("bound_candidate_diff_sha256") == cand["diff_sha256"]
+            and prov_rc.get("bound_candidate_wheel_sha256") == plan["subject"]["candidate_wheel_sha256"],
+            "wrong native source or checks")
     gate = evidence.gate_v2(exp, oracle_bytes=canon(oracle))
     rp = rule["retry_policy"]
     mode_spec = MODE_SPECS[mode]
@@ -697,6 +704,7 @@ def _execute_or_verify(ctx, frozen, root, *, execute):
         write_exclusive(root / "context.json", canon(ctx))
         write_exclusive(root / "frozen.json", canon(frozen))
         ensure_dir_0700(directory)
+        require(not directory.is_symlink(), "unexpected evidence link")
         plan_path = directory / "plan.json"
         bundle = directory / "bundle"
         write_exclusive(plan_path, canon(plan))
