@@ -112,9 +112,11 @@ observation per phase. The mapping identifier is never a runtime command.
 ## Independent accounting control
 
 Use a fresh standalone QA wheel environment and an externally pinned Z3 4.13.4
-executable. Run the script from the extracted source distribution. The output
-directory must be new so an earlier result cannot be reused. The checker stays
-outside the QA runtime and no model or Manager process is needed.
+executable. Run the script from the extracted source distribution root (where
+`tests/` and `fixtures/ledger-cli-v2/` are co-located; `MANIFEST.in` includes
+both). The output directory must be new so an earlier result cannot be reused.
+The checker stays outside the QA runtime and no model or Manager process is
+needed.
 
 ```sh
 python -I /path/to/source/tests/qualify_formal_accounting.py \

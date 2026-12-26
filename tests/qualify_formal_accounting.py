@@ -244,7 +244,9 @@ def exercise(root, design, variant, build):
     if faulty_model:
         check(proof["status"] == "counterexample", "counterexample required")
         before, after = (proof["counterexample"][k] for k in ("pre_state", "post_state"))
-        check(0 < before["amt"] <= before["a"] and after["a"] == before["a"] - before["amt"]
+        check(0 < before["amt"] <= before["a"]
+              and after["a"] + after["b"] != before["a"] + before["b"]
+              and after["a"] == before["a"] - before["amt"]
               and after["b"] == before["b"], "unexpected counterexample")
     else:
         check(proof["status"] == "proved_under_assumptions", "native proof missing")

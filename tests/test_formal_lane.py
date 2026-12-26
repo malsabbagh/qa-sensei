@@ -62,7 +62,9 @@ class FormalLaneTests(unittest.TestCase):
                     before, after = sample["pre_state"], sample["post_state"]
                     self.assertLessEqual(before["amt"], before["a"])
                     self.assertGreater(before["amt"], 0)
-                    self.assertEqual(after["a"] + after["b"], before["a"] + before["b"] - before["amt"])
+                    self.assertNotEqual(after["a"] + after["b"], before["a"] + before["b"])
+                    self.assertEqual(after["a"], before["a"] - before["amt"])
+                    self.assertEqual(after["b"], before["b"])
 
     def test_accounting_control_refuses_a_different_query_or_inconclusive_solver(self):
         from pathlib import Path
