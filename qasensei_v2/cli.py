@@ -743,6 +743,8 @@ def _cmd_compile_oracle(rest):
     parser.add_argument("--integration", default=None)
     parser.add_argument("--formal-plan", action="append", default=None)
     parser.add_argument("--risk-selection", default=None)
+    parser.add_argument("--require-landed", action="store_true",
+                        help="Require both pre-merge and landed integration scenarios")
     parser.add_argument("--check-overrides", default=None)
     parser.add_argument("--workflow-manifest", default=None)
     parser.add_argument("--catalog", required=True)
@@ -774,6 +776,7 @@ def _cmd_compile_oracle(rest):
         acceptance_output=acc,
         verification_output=ver,
         integration_output=integ,
+        require_landed_scenario=args.require_landed,
         formal_plans=formal_plans,
         risk_selection=risk_selection,
         check_overrides=check_overrides,

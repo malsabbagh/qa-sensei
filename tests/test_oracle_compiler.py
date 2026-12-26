@@ -363,6 +363,29 @@ class OracleCompilerTests(unittest.TestCase):
                 parent_artifact_digest=ver["artifact_digest"],
             )
 
+        with self.assertRaises(QAError) as missing_landing:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=make_integ("stored_total_cents == 875 after restart"),
+                catalog=catalog, require_landed_scenario=True,
+            )
+        self.assertEqual(missing_landing.exception.code, "missing_landed_scenario")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cli = [sys.executable, str(Path(__file__).resolve().parents[1] / "qasensei.py"),
+                   "compile-oracle", "--require-landed", "--out-dir", str(folder / "out")]
+            for name, value in (
+                ("subject", subj), ("acceptance", acc), ("verification", ver),
+                ("catalog", catalog),
+                ("integration", make_integ("stored_total_cents == 875 after restart")),
+            ):
+                path = folder / f"{name}.json"
+                path.write_bytes(canon(value))
+                cli.extend([f"--{name}", str(path)])
+            refused = subprocess.run(cli, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("missing_landed_scenario", refused.stdout + refused.stderr)
+            self.assertFalse((folder / "out" / "compile-manifest.json").exists())
         c1 = compile_plans_to_native(
             subject=subj, acceptance_output=acc, verification_output=ver,
             integration_output=make_integ("stored_total_cents == 875 after restart"),

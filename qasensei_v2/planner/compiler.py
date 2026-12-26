@@ -249,6 +249,7 @@ def compile_plans_to_native(
     workflow_manifest: dict | None = None,
     obligation_id: str | None = None,
     expected_verdict: str = "passed",
+    require_landed_scenario: bool = False,
 ) -> dict:
     """Deterministically compile validated planner stage envelopes into native QA oracle inputs."""
     acc = verify_upstream_chain(
@@ -296,9 +297,9 @@ def compile_plans_to_native(
         raise QAError("cross-plan story_id mismatch between acceptance and verification", code="cross_plan_swap")
 
     boundary_obs = ver_payload.get("boundary_obligations") or []
-    if boundary_obs and integ is None:
+    if (boundary_obs or require_landed_scenario) and integ is None:
         raise QAError(
-            "verification plan declares mandatory boundary_obligations but integration plan was omitted",
+            "required integration plan was omitted",
             code="missing_integration_plan",
             details={"boundary_obligations": list(boundary_obs)},
         )
@@ -318,9 +319,9 @@ def compile_plans_to_native(
                     "not_applicable integration plan requires a nonempty reason",
                     code="missing_not_applicable_reason",
                 )
-            if boundary_obs:
+            if boundary_obs or require_landed_scenario:
                 raise QAError(
-                    "verification plan declares boundary_obligations but integration plan is not_applicable",
+                    "required integration plan is not_applicable",
                     code="unresolved_integration_obligations",
                     details={"boundary_obligations": list(boundary_obs)},
                 )
@@ -498,6 +499,7 @@ def compile_plans_to_native(
             validate_integration_plan(
                 integ_payload, ver_payload, expected_parent_digest=ver["artifact_digest"],
                 qualified_environments=set(catalog_profiles),
+                require_landed_scenario=require_landed_scenario,
             )
         except QAError as exc:
             if exc.code != "unavailable_integration_environment":

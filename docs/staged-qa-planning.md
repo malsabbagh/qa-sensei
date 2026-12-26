@@ -45,18 +45,24 @@ to work without credentials, network access, or ManagerSensei.
 
 ## Mandatory boundaries in each phase
 
-`plan-integration --require-landed` requires both a pre-merge and a landed
-scenario. Without that flag the declared scope must still match the phases in
-the plan. Each phase must cover the selected verification boundaries. A restart
-in one scenario cannot discharge another scenario's persistence obligation.
+Pass `--require-landed` to both `plan-integration` and `compile-oracle`
+when the operator requests both phases. The saved stage envelope contains a
+digest of the request. The compiler cannot infer that flag from the digest.
+It always checks the declared scope and the verification plan's selected
+boundaries, even when the flag is absent.
+
+Each phase must cover all selected boundaries. Scenarios in the same phase
+may split that work. Every scenario claiming persistence needs its own
+write, restart and subsequent persisted read. A preliminary read may record
+the prior state. It cannot satisfy a named persistence assertion, even with a
+valid later read in the same scenario. A new write starts a new cycle.
 
 Give each scenario a unique ID and each step a unique ID within its scenario.
 List one distinct boundary assertion per observation in step order. For more
 than one selected boundary, use the exact obligation names as the corresponding
-assertions in every phase. An assertion about persistence needs its own read
-after the write and restart. A separate preservation read cannot substitute for
-it. Every scenario criterion must reach a read. The compiler repeats these
-checks on saved envelopes, including the verification parent digest.
+assertions in every phase. Each scenario criterion must appear on a read.
+Step criteria outside the scenario are refused. Native compilation separately
+checks whether the selected profile can execute the proposed actions.
 
 ## Real installed-wheel live qualification receipt (`#58`, `#76`, `#77`, `#78`)
 

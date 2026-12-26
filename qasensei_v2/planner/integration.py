@@ -164,36 +164,47 @@ def _needs_restart(obligations) -> bool:
                for token in ("persist", "durab", "restart", "storage", "datastore"))
 
 
-def _validate_observations(sc: dict, restart_required: bool) -> None:
-    """Every assertion must have a concrete observation in this scenario, in order."""
-    steps = sc["steps"]
-    reads = [step for step in steps if step["action"] in _OBSERVATIONS]
-    if restart_required:
-        wrote = restarted = read = False
-        for step in steps:
-            action = step["action"]
-            if action in _WRITE_ACTIONS:
-                wrote, restarted, read = True, False, False
-            elif action in _RESTART_ACTIONS:
-                restarted = wrote
-            elif action in _READ_ACTIONS:
-                if not restarted:
-                    break
-                read = True
-        if not read:
-            raise QAError(
-                f"scenario '{sc['scenario_id']}' requires write -> restart/replace -> read in its own phase",
-                code="missing_restart_control",
-            )
+def _validate_observations(sc: dict, assigned, require_restart: bool) -> None:
+    """Pair each assertion with its own observation and the preceding write cycle."""
+    scenario = sc["scenario_id"]
+    reads = []
+    wrote = restarted = observed_after_restart = False
+    for step in sc["steps"]:
+        action = step["action"]
+        if action in _WRITE_ACTIONS:
+            wrote, restarted, observed_after_restart = True, False, False
+        elif action in _RESTART_ACTIONS:
+            restarted = wrote
+        elif action in _OBSERVATIONS:
+            persisted = action in _READ_ACTIONS and restarted
+            reads.append((step, persisted))
+            observed_after_restart |= persisted
+
+    if (require_restart or _needs_restart(assigned)) and not observed_after_restart:
+        raise QAError(
+            f"scenario '{scenario}' requires write -> restart/replace -> read after its last write",
+            code="missing_restart_control",
+        )
 
     assertions = sc["boundary_assertions"]
     if len(assertions) != len(reads):
         raise QAError(
-            f"scenario '{sc['scenario_id']}' needs one distinct assertion per observation in step order",
+            f"scenario '{scenario}' needs one distinct assertion per observation in step order",
             code="unresolved_integration_scenario",
         )
-    if set(sc["criterion_ids"]) != {cid for read in reads for cid in read["criterion_ids"]}:
+    observed_criteria = {cid for step, _ in reads for cid in step["criterion_ids"]}
+    if not set(sc["criterion_ids"]).issubset(observed_criteria):
         raise QAError("every scenario criterion requires an observation", code="unresolved_integration_scenario")
+
+    # A prior-state read is legitimate, but cannot witness persistence. A named
+    # restart assertion may not borrow another read in the same scenario.
+    for index, assertion in enumerate(assertions):
+        step, persisted = reads[index]
+        if assertion in assigned and _needs_restart([assertion]) and not persisted:
+            raise QAError(
+                f"scenario '{scenario}' step '{step['step_id']}' needs its own post-restart read",
+                code="missing_restart_control",
+            )
 
 
 def validate_integration_plan(
@@ -319,12 +330,7 @@ def validate_integration_plan(
         assigned = obligations if len(obligations) <= 1 else set(obligations).intersection(assertions)
         if obligations and not assigned:
             raise QAError("scenario lacks a selected boundary", code="unresolved_integration_obligations")
-        _validate_observations(sc, require_persistence_restart or _needs_restart(assigned))
-        if len(obligations) > 1:
-            reads = [step["action"] for step in steps if step["action"] in _OBSERVATIONS]
-            for assertion, action in zip(assertions, reads, strict=True):
-                if assertion in assigned and _needs_restart([assertion]) and action not in _READ_ACTIONS:
-                    raise QAError("restart assertion needs its own persisted read", code="missing_restart_control")
+        _validate_observations(sc, assigned, require_persistence_restart)
         covered.setdefault(sc["stage"], set()).update(assigned)
 
     if require_landed_scenario and "landed" not in covered:

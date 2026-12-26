@@ -439,7 +439,7 @@ def run_round2_qualification(cli_bin: str, config_path: str, fixtures_root: Path
         (t / "overrides.json").write_bytes(_canon(overrides))
         comp_dir = t / "compiled"
         _, manifest, _ = _cli_json(cli_bin, [
-            "compile-oracle",
+            "compile-oracle", "--require-landed",
             "--subject", str(t / "subject.json"),
             "--acceptance", str(t / "acc.json"),
             "--verification", str(t / "ver.json"),
@@ -763,7 +763,7 @@ def run_persona_qualification(cli_bin: str, config_path: str, fixtures_root: Pat
             ovr_path.write_bytes(_canon(overrides))
             comp_dir = t / f"compile_{label}"
             _, comp_m, _ = _cli_json(cli_bin, [
-                "compile-oracle", "--subject", str(t / "subject.json"),
+                "compile-oracle", "--require-landed", "--subject", str(t / "subject.json"),
                 "--acceptance", str(wf_dir / "stage-acceptance.json"),
                 "--verification", str(wf_dir / "stage-verification.json"),
                 "--integration", str(wf_dir / "stage-integration.json"),
@@ -962,7 +962,7 @@ def run_persona_qualification(cli_bin: str, config_path: str, fixtures_root: Pat
 
         # Stale workflow manifest refused by compile-oracle
         rc_stale_wf, _, _ = _cli_json(cli_bin, [
-            "compile-oracle", "--subject", str(t / "subject.json"),
+            "compile-oracle", "--require-landed", "--subject", str(t / "subject.json"),
             "--acceptance", str(ext_wf_dir / "stage-acceptance.json"),
             "--verification", str(ext_wf_dir / "stage-verification.json"),
             "--integration", str(ext_wf_dir / "stage-integration.json"),
