@@ -3,8 +3,9 @@ from datetime import datetime
 from importlib.resources import files
 import re
 
-from ..common import QAError, S40, loads_strict, normalized_sha as digest, read_regular, safe_rel, sha256_bytes
-from ..contracts import InvalidV2, _validate
+from ..common import QAError, S40, canon_no_lf, loads_strict, normalized_sha as digest, read_regular, safe_rel, sha256_bytes
+from ..contracts import InvalidV2, _TYPES, _validate
+import math
 
 
 MAX_PROPOSAL_PATHS = 100_000
@@ -45,6 +46,106 @@ def unique(rows, key):
     return result
 
 
+def _validate_local(schema, value, path, defs):
+    """Validate JSON Schema subset including local $defs/$ref, if/then/else, and not."""
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            target = ref.split("/", 2)[2]
+            if target not in defs:
+                raise InvalidV2(f"{path} references unknown $def: {target}")
+            return _validate_local(defs[target], value, path, defs)
+        return _validate(schema, value, path)
+    if "anyOf" in schema:
+        last_error = None
+        for branch in schema["anyOf"]:
+            try:
+                _validate_local(branch, value, path, defs)
+                return
+            except InvalidV2 as exc:
+                last_error = exc
+        raise InvalidV2(f"{path} did not match any allowed schema ({last_error})")
+    if "not" in schema:
+        matched = False
+        try:
+            _validate_local(schema["not"], value, path, defs)
+            matched = True
+        except InvalidV2:
+            matched = False
+        if matched:
+            raise InvalidV2(f"{path} matched disallowed schema")
+    kinds = schema.get("type", [])
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    if kinds and not any(type(value) in _TYPES[kind] for kind in kinds):
+        raise InvalidV2(f"{path} has an invalid type")
+    if "const" in schema:
+        literal = schema["const"]
+        if type(value) is not type(literal) or value != literal:
+            raise InvalidV2(f"{path} has an invalid constant")
+    if "enum" in schema and value not in schema["enum"]:
+        raise InvalidV2(f"{path} has an unsupported value")
+    if type(value) in (int, float):
+        if (
+            (isinstance(value, float) and not math.isfinite(value))
+            or ("minimum" in schema and value < schema["minimum"])
+            or ("maximum" in schema and value > schema["maximum"])
+        ):
+            raise InvalidV2(f"{path} is out of range")
+    if isinstance(value, str):
+        if (
+            len(value) < schema.get("minLength", 0)
+            or ("maxLength" in schema and len(value) > schema["maxLength"])
+            or ("pattern" in schema and not re.search(schema["pattern"], value))
+        ):
+            raise InvalidV2(f"{path} is an invalid string")
+    if isinstance(value, list):
+        if (
+            len(value) < schema.get("minItems", 0)
+            or ("maxItems" in schema and len(value) > schema["maxItems"])
+        ):
+            raise InvalidV2(f"{path} has an invalid length")
+        prefix = schema.get("prefixItems", [])
+        seen = set() if schema.get("uniqueItems") else None
+        for idx, item in enumerate(value):
+            child = prefix[idx] if idx < len(prefix) else schema.get("items", {})
+            _validate_local(child, item, f"{path}[{idx}]", defs)
+            if seen is not None:
+                key = canon_no_lf(item)
+                if key in seen:
+                    raise InvalidV2(f"{path} contains duplicate items")
+                seen.add(key)
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        missing = set(schema.get("required", ())) - value.keys()
+        if missing:
+            raise InvalidV2(f"{path} has missing properties: {sorted(missing)}")
+        additional = schema.get("additionalProperties", True)
+        extra_keys = value.keys() - properties.keys()
+        if additional is False and extra_keys:
+            raise InvalidV2(f"{path} has unexpected properties: {sorted(extra_keys)}")
+        prop_names = schema.get("propertyNames")
+        if prop_names is not None:
+            for key in value:
+                _validate_local(prop_names, key, f"{path}.<key:{key}>", defs)
+        for field, child in properties.items():
+            if field in value:
+                _validate_local(child, value[field], f"{path}.{field}", defs)
+        if isinstance(additional, dict):
+            for field in extra_keys:
+                _validate_local(additional, value[field], f"{path}.{field}", defs)
+    if "if" in schema:
+        cond = False
+        try:
+            _validate_local(schema["if"], value, path, defs)
+            cond = True
+        except InvalidV2:
+            cond = False
+        branch_key = "then" if cond else "else"
+        if branch_key in schema:
+            _validate_local(schema[branch_key], value, path, defs)
+
+
 def _validate_wire(kind, obj):
     schema = files(__package__).joinpath(f"architecture-{kind}-v1.schema.json")
     try:
@@ -52,7 +153,8 @@ def _validate_wire(kind, obj):
         if kind == "request":
             baseline = files(__package__).joinpath("architecture-baseline-v1.schema.json")
             spec["properties"]["baseline"]["anyOf"][0] = loads_strict(baseline.read_bytes())
-        _validate(spec, obj, kind)
+        defs = dict(spec.get("$defs", {}))
+        _validate_local(spec, obj, kind, defs)
     except InvalidV2 as exc:
         raise QAError(str(exc), code="invalid_architecture_input") from exc
 
@@ -91,15 +193,26 @@ def validate_baseline(base):
         doc = rule["document"]
         require(rule["repo_id"] in repos and doc["repo_id"] in repos and safe_rel(doc["path"]),
                 "invalid rule origin")
-        require(rule["peer"] in repos if rule["kind"] == "contract" else not rule["peer"],
-                "unknown or unexpected peer")
+        if rule["kind"] == "contract":
+            require(rule["peer"] in repos, "unknown or unexpected peer")
+        elif rule["kind"] == "retry_amplification":
+            require(not rule["peer"] or rule["peer"] in repos, "unknown or unexpected peer")
+        else:
+            require(not rule["peer"], "unknown or unexpected peer")
         string(rule["expected"])
-        if rule["kind"] in ("contract", "forbidden_dependency", "forbidden_import"):
+        if rule["kind"] in ("contract", "forbidden_dependency", "forbidden_import", "retry_amplification"):
             string(rule["target"])
         else:
             require(rule["target"] == "", "unexpected rule target")
         if rule["kind"] == "contract":
             require(safe_rel(rule["target"]), "invalid peer target")
+        if rule["kind"] == "retry_amplification":
+            rp = rule["retry_policy"]
+            layers = unique(rp["path"], "layer")
+            require(rp["retry_owner"] in layers, "retry_owner must be a layer in retry_policy.path")
+            for hop in rp["path"]:
+                require(hop["repo_id"] in repos and safe_rel(hop["module"]), "invalid retry_policy hop")
+            require(rp["max_total_attempts"] >= 1, "invalid max_total_attempts")
     exception_scopes = set()
     for exc in unique(base["exceptions"], "exception_id").values():
         key = exc["rule_id"], exc["path"]
@@ -184,7 +297,7 @@ def audit_refs(base, vector, request, report=None, wrapper=None, *, request_sha=
         if "finding_id" not in entry:
             require(key not in coverage, "ambiguous coverage")
             if rule:
-                boundary = rule["kind"] in ("contract", "no_cycles")
+                boundary = rule["kind"] in ("contract", "no_cycles", "retry_amplification")
                 require((entry["kind"] == "boundary") == boundary, "coverage kind mismatch")
             if entry["status"] == "assessed":
                 require(rule and anchors and anchors[0]["repo_id"] == repo
@@ -194,11 +307,23 @@ def audit_refs(base, vector, request, report=None, wrapper=None, *, request_sha=
                             and anchors[1]["path"] == rule["target"], "missing peer anchor")
             coverage[key] = entry
             continue
-        fid = digest([request["project_id"], repo, rid, entry["scope"],
-                      [[a["repo_id"], a["path"], a["line"]] for a in anchors]])
-        require(fid == entry["finding_id"] and key in coverage
-                and coverage[key]["status"] == "assessed" and coverage[key]["evidence"] == anchors
-                and rule["expected"] == entry["expected"], "unbound finding")
+        if rule["kind"] == "retry_amplification" and "obligation" in entry:
+            rp = rule["retry_policy"]
+            fid = digest([rid, entry["operation"], entry["dependency"], entry["obligation"]])
+            require(fid == entry["finding_id"] and key in coverage
+                    and coverage[key]["status"] == "assessed"
+                    and coverage[key]["evidence"][0] == anchors[0]
+                    and entry.get("basis") == "static_worst_case_bound"
+                    and entry.get("limit") == rp["max_total_attempts"]
+                    and entry.get("operation") == rp["operation"]
+                    and entry.get("dependency") == rp["dependency"]
+                    and rule["expected"] == entry["expected"], "unbound retry finding")
+        else:
+            fid = digest([request["project_id"], repo, rid, entry["scope"],
+                          [[a["repo_id"], a["path"], a["line"]] for a in anchors]])
+            require(fid == entry["finding_id"] and key in coverage
+                    and coverage[key]["status"] == "assessed" and coverage[key]["evidence"] == anchors
+                    and rule["expected"] == entry["expected"], "unbound finding")
         exc = exceptions.get(entry["exception_id"])
         if entry["disposition"] == "approved_exception":
             require(exc and exc["rule_id"] == rid and exc["path"] == entry["scope"]
@@ -215,6 +340,30 @@ def audit_refs(base, vector, request, report=None, wrapper=None, *, request_sha=
     if wrapper is not None:
         _wrapper(wrapper, request, report, request_sha, report_sha, findings)
     return {rid: sorted(ids) for rid, ids in refs.items()}
+
+
+def extract_retry_estimates(report):
+    """Extract Review static_worst_case_bound estimates separately from QA runtime observations."""
+    if report is None:
+        return {}
+    _validate_wire("report", report)
+    estimates = {}
+    for row in report.get("retry_assessments", []):
+        require(row["basis"] == "static_worst_case_bound", "unexpected Review retry basis")
+        rid = row["rule_id"]
+        require(rid not in estimates, f"duplicate retry_assessments entry for {rid}")
+        estimates[rid] = {
+            "rule_id": rid,
+            "basis": "static_worst_case_bound",
+            "bound_status": row["bound_status"],
+            "proven_bound": row["proven_bound"],
+            "limit": row["limit"],
+            "active_retry_layers": row["active_retry_layers"],
+            "obligations": dict(row["obligations"]),
+            "report_digest": report["report_digest"],
+            "snapshot": report["snapshot"],
+        }
+    return estimates
 
 
 def inventory(base, approved, vector, **audit):

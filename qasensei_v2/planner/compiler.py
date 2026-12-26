@@ -88,8 +88,16 @@ def _installed_observations(sc: dict, override: dict) -> tuple[list[dict], dict]
     steps = sc["steps"]
     names = [step["action"] for step in steps]
     if names == ["assert_json"]:
-        args = CORE_PROBES.get(steps[0]["target"])
+        target = steps[0]["target"]
         expected = override.get("expected")
+        args = CORE_PROBES.get(target)
+        if not args and target in ("retry-amplification/1", "retry-amplification-non-retryable/1"):
+            mode = "non_retryable_400" if target.endswith("non-retryable/1") else "retryable_503"
+            limit = expected.get("limit") if isinstance(expected, dict) else None
+            if (isinstance(expected, dict) and expected.get("failure_mode") == mode
+                    and expected.get("basis") == "runtime_observed_count"
+                    and type(limit) is int and limit >= 1):
+                args = ["run", "--mode", mode, "--request-id", "template", "--limit", str(limit)]
         if not args or not isinstance(expected, dict) or not expected or sc["preserves_unrelated_data"]:
             _unresolved(sc, "a registered JSON probe with exact operator expectations is required")
         return [{"action": "assert_json", "op": "argv", "args": list(args), "parse_json": True}], expected

@@ -6,6 +6,7 @@ from ..common import (CAP, QAError, canon, emit, loads_strict, normalized_sha, r
 from .design import freeze, preview
 from .execution import run, verify
 from .intake import inventory, pinned, require
+from .retry import freeze_retry, preview_retry, run_retry, verify_retry
 
 
 def _audit(args):
@@ -23,31 +24,36 @@ def _audit(args):
 def dispatch(argv, parser_class):
     parser = parser_class(prog="qa-sensei architecture", allow_abbrev=False)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for op in ("inventory", "preview", "freeze", "run", "verify"):
+    for op in ("inventory", "preview", "freeze", "run", "verify",
+               "retry-preview", "retry-freeze", "retry-run", "retry-verify"):
         sub = commands.add_parser(op, allow_abbrev=False)
-        if op in ("inventory", "run"):
+        if op in ("inventory", "run", "retry-run"):
             for flag in ("request", "report", "manager"):
                 sub.add_argument("--" + flag)
                 sub.add_argument("--" + flag + "-sha256")
-        if op in ("inventory", "preview", "freeze"):
+        if op in ("inventory", "preview", "freeze", "retry-preview", "retry-freeze"):
             sub.add_argument("--baseline", required=op != "inventory")
             sub.add_argument("--approved-baseline", required=op != "inventory")
-        if op in ("preview", "freeze"):
+        if op in ("preview", "freeze", "retry-preview", "retry-freeze"):
             sub.add_argument("--mapping", required=True)
-        if op in ("inventory", "verify"):
+        if op in ("inventory", "verify", "retry-verify"):
             sub.add_argument("--snapshot", required=True)
-        if op in ("run", "verify"):
+        if op in ("run", "verify", "retry-run", "retry-verify"):
             sub.add_argument("--frozen-sha256", required=True)
-        if op in ("run", "freeze"):
+        if op in ("run", "freeze", "retry-run", "retry-freeze"):
             sub.add_argument("--out", required=True, type=Path)
-        if op == "freeze":
+        if op in ("freeze", "retry-freeze"):
             sub.add_argument("--approval", required=True)
             sub.add_argument("--approval-sha256", required=True)
-        if op == "run":
+        if op in ("run", "retry-run"):
             sub.add_argument("--frozen", required=True)
             sub.add_argument("--subject", required=True)
             sub.add_argument("--subject-sha256", required=True)
-        if op == "verify":
+        if op == "retry-run":
+            sub.add_argument("--rule-id")
+            sub.add_argument("--mode", choices=("retryable_503", "non_retryable_400", "missing_trace"),
+                             default="retryable_503")
+        if op in ("verify", "retry-verify"):
             sub.add_argument("--index", type=Path, required=True)
             sub.add_argument("--index-sha256", required=True)
             sub.add_argument("--stage", choices=("pre_merge", "landed"), required=True)
@@ -62,6 +68,27 @@ def dispatch(argv, parser_class):
 
 
 def _invoke(args):
+    if args.operation == "retry-verify":
+        return verify_retry(args.index, args.index_sha256, args.frozen_sha256,
+                            loads_strict(read_regular(args.snapshot)), args.stage)
+    if args.operation == "retry-run":
+        frozen = pinned(args.frozen, args.frozen_sha256)
+        subject = pinned(args.subject, args.subject_sha256)
+        return run_retry(args.out, frozen, args.frozen_sha256, subject, args.subject_sha256,
+                         _audit(args), rule_id=args.rule_id, mode=args.mode)
+    if args.operation == "retry-preview":
+        base = loads_strict(read_regular(args.baseline))
+        mapping = loads_strict(read_regular(args.mapping))
+        plan = preview_retry(base, args.approved_baseline, mapping)
+        return {"preview": plan, "preview_sha256": normalized_sha(plan)}
+    if args.operation == "retry-freeze":
+        base = loads_strict(read_regular(args.baseline))
+        mapping = loads_strict(read_regular(args.mapping))
+        approval = pinned(args.approval, args.approval_sha256)
+        raw = canon(freeze_retry(base, args.approved_baseline, mapping, approval))
+        require(len(raw) <= CAP, "frozen retry design exceeds handoff limit")
+        write_exclusive(args.out, raw)
+        return {"frozen_sha256": sha256_bytes(raw)}
     if args.operation == "verify":
         return verify(args.index, args.index_sha256, args.frozen_sha256,
                       loads_strict(read_regular(args.snapshot)), args.stage)
