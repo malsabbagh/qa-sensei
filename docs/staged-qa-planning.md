@@ -159,3 +159,54 @@ executable in a fresh isolated virtual environment outside the checkout
   - Separately built landed artifact (`landed`): `passed`, gate exit `0`, `export_sha256: ec202ee536450d5135d0210f81f586a99edc05956b2a7d0da6be59dfba149c56`
 - **All 8 installed-CLI negative controls `true`:** `missing_formal_list_held`, `missing_one_formal_held`, `duplicate_formal_held`, `flipped_required_held`, `counterexample_fails_passing_candidate`, `stale_oracle_pin_refused`, `tampered_evidence_refused`, `wrong_export_sha_refused`.
 - **ManagerSensei `#120` `delivery_ledger` consumption (`origin/main` `35feb06`, exact unmodified exports):** `good_exact_export` → `verified` (`qa_export_status: "verified"`, `failed_joins: []`); `unverified_export` → `held` (`ledger_qa_export_unverified:OBL-S1-QA`); `failed_export` → `failed` (`ledger_behavioral_check_failed:OBL-S1-QA:C-1`); `wrong_repo` → `held` (`ledger_repository_mismatch:OBL-S1-QA`).
+
+## Configurable persona workflow (`#79`, `#80`, `#81`, `#82`, `#83`)
+
+QA-Sensei packages the built-in `qa-default/1` recipe (`acceptance` →
+`verification` → applicable `integration`, with `formal` and `failure-analysis`
+retained as separate opt-in roles). Existing standalone offline commands and
+`sensei.qa.planner-config/1.0` files remain compatible with no workflow file
+required.
+
+- `qa-sensei workflow-explain [--workflow <overlay.json>] [--config <cfg.json>] [--profiles <ids>]`:
+  no-call preflight and explain view (`sensei.qa.workflow-plan/1.0`,
+  `model_calls_dispatched: 0`). Validates closed `sensei.qa.workflow-overlay/1.0`
+  overlays (`base: "qa-default/1"`), trusted relative prompt files (rejects
+  absolute paths, `..` traversal, symlinks, non-regular files, > 64 KiB),
+  `model` vs `route.model` conflicts, role allowlist (`qa-specialist`,
+  `qa-advisor`), stage ID collisions, unknown/forward/cyclic ports, and feed
+  targets (accepting `.advice` ports only).
+- `qa-sensei plan-workflow --config <cfg.json> --story <story.json> --subject <subj.json> --profiles <ids> [--workflow <overlay.json>] [--prior-manifest <workflow-manifest.json>] --out-dir <dir>`:
+  executes the ordered effective recipe over the existing stateless transport,
+  local sanitizer, validators, and `sensei.qa.stage-output/1.0` envelopes.
+  Inserts `qa-advice/1` specialists (`sensei.qa.advice/1.0`, `advisory_only: true`,
+  cannot waive mandatory criteria or emit verdicts/commands), emits
+  `workflow-manifest.json` (`sensei.qa.workflow-manifest/1.0`), and selectively
+  reuses unchanged prior stages (`0` calls) while invalidating only modified
+  stages and their descendants.
+- `qa-sensei compile-oracle --workflow-manifest <workflow-manifest.json>`:
+  verifies exact subject and built-in stage digest bindings (refuses stale/swapped
+  manifests) and records non-authoritative `workflow_provenance`
+  (`advisory_only: true`, `specialist_digests`, `effective_recipe_sha256`) on
+  `sensei.qa.compile-manifest/1.0`.
+
+### Installed `#83` live qualification receipt (`ledger-cli-v2`, `installed-package/1`)
+
+Executed on December 25, 2026 via `tests/qualify_round2_cli.py --mode persona`
+against the ordinary installed `qa-sensei` CLI in an isolated virtual
+environment (`standalone_manager_absent_during_qa: true`).
+
+- **Wheel SHA-256:** `2e99df5055012b6af13dc25dd77539f5af1791ca3ef2bf3eb09fbca8c6737053`
+- **Default `qa-default/1` (NO workflow file):**
+  - `workflow-explain`: `0` calls, `["acceptance", "verification", "integration"]`, `effective_recipe_sha256: 62b920f337ffc1ef238b1f592a031352d41c4a86fad362e0a00db1f4c09d6a29`
+  - `plan-workflow`: `3` live calls (`acceptance` `gemma4:latest` 2235 tok `a9d5a33f53ad85e0c4385e6d41bed785de036bbd89f9987d1324e24e546c1d6a`; `verification` `gemma4:latest` 2778 tok `9262b02011c7af36c5b665d037127998ab5df8df20cb126332316922915e4b94`; `integration` `qwen2.5-coder:14b` 1541 tok `93dadeb5b96d0b7d71a9ebe0553dda3baee4594c5a8eff93c4c83a5fc77e748a`; `cost_usd: null`), `manifest_sha256: 91c53f8588421278508940a091a80a03b4e0a0a29c79730d380f6170cfbd909e`
+  - Zero-call replay (`--prior-manifest`): `replay_total_model_calls: 0`
+  - Frozen oracle: `design_sha256: 35e6c784efc4f0ef88d7ea70def426cfa83c867983d7ef827f2bdcaa25901a58`, `oracle_sha256: 4ea3c32fc908053ca5f3b04215d2f2ff9992c3965e2f0bceb5f9fe2109db2ee4`, compiled integration checks `["INT-persistence-landed", "INT-persistence-pre-merge"]`
+  - `installed-package/1`: faulty baseline `failed` (exit `1`, `export_sha256: a960cafd8f6037b4e1522d578318f8c0179ea813125608e6a133f102307b598d`); good candidate `passed` (exit `0`, `export_sha256: 7475de518be107a53d9db1f50ea2760024e054578d1cc52a6acdfabae730eea9`)
+- **Extended overlay (`edge-cases` `qa-advice/1` before `verification` + `verification` prompt/`qwen2.5-coder:14b` override):**
+  - `workflow-explain`: `0` calls, `["acceptance", "edge-cases", "verification", "integration"]`, `overlay_sha256: 00f6f80bdb5290e11e2f54ecc7b98624a2916222c97c8838e1ec08032f379546`, `effective_recipe_sha256: 5cf69c83db056a05f9d8ac7d52790ae1c12b36a15d8e6b0e17d95b4d64e67ef4`
+  - Selective invalidation (`--prior-manifest` from default): `reused_stages_from_default: ["acceptance"]` (`0` calls), `executed_stages: ["edge-cases", "verification", "integration"]` (`3` live calls: `edge-cases` `gemma4:latest` 2017 tok `6a13b58f015578dacb5f2886926f88dea6fd2ff4986b2ea46ca8701379268c65`; `verification` `qwen2.5-coder:14b` 2050 tok `cac8ad481c66e24aa016136f3e86c6a5294c8903b26ec4ee5125b5f60eec63d0`; `integration` `qwen2.5-coder:14b` 1778 tok `39b7de7d91d62d23a63becf088ce1de44459f525f0069c44d6fcdf9a8dcef717`; `cost_usd: null`), `specialist_advisory_only: true`, `manifest_sha256: 218495e3842a36b69ecd5c0afd3761ef8191d160ae52b4d8e2d849c7c636cccc`
+  - Zero-call replay (`--prior-manifest`): `replay_total_model_calls: 0`
+  - Distinct frozen oracle: `design_sha256: 5845ff059312aeb8925c6199256e7931319e37e5e8aa9a5a85dd1561b5fd205c`, `oracle_sha256: 6d4ff1e9c8349c3e2213e00849070c804c00842f2ac26d9cebfa6b7106f49788`, compiled integration checks `["INT-scenario-landed", "INT-scenario-pre-merge"]`
+  - `installed-package/1`: faulty baseline `failed` (exit `1`, `export_sha256: a935f3890c23319e54f18a89c3e2c06f6924afd286b8efea149276f7381af05c`); good candidate `passed` (exit `0`, `export_sha256: dfafef7a3f533cb90439febce2bf2d5c473590fdc7f60584ce27cc4e561e5b4d`)
+- **Negative controls (all `true`):** `config_conflict_refused`, `forward_port_refused`, `invalid_feed_refused`, `invalid_role_refused`, `prompt_traversal_refused`, `stale_workflow_manifest_refused`, `unknown_stage_refused`.

@@ -276,6 +276,10 @@ def run_integration_stage(
     sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
     require_sanitizer: bool = True,
     mode: str = "live",
+    system_prompt_override: str | None = None,
+    prompt_version_override: str | None = None,
+    advisory_inputs: list[dict] | None = None,
+    extra_upstream: list[dict] | None = None,
 ) -> dict:
     """Execute the Integration Designer stage, or short-circuit to not_applicable with 0 calls."""
     parent = verify_upstream_chain(
@@ -287,6 +291,8 @@ def run_integration_stage(
     ver_payload = parent["payload"]
     obligations = ver_payload.get("boundary_obligations") or []
     env_set = set(qualified_environments)
+    eff_prompt = system_prompt_override or SYSTEM_PROMPT
+    eff_prompt_ver = prompt_version_override or INTEGRATION_PROMPT_VERSION
 
     # Single-component story with no boundary obligations -> 0 model calls!
     if not obligations:
@@ -303,6 +309,13 @@ def run_integration_stage(
             "cleanup_steps": [],
         }
         proj = {"story_id": ver_payload["story_id"], "boundary_obligations": []}
+        na_upstream = [{
+            "artifact_id": f"verification:{ver_payload['story_id']}",
+            "artifact_digest": parent["artifact_digest"],
+            "projection_digest": normalized_sha(proj),
+        }]
+        if extra_upstream:
+            na_upstream.extend(extra_upstream)
         return build_stage_output(
             stage="integration",
             request_id=request_id,
@@ -311,7 +324,7 @@ def run_integration_stage(
             subject=subject,
             projected_input=proj,
             sanitized_input_digest=normalized_sha(proj),
-            prompt_version=INTEGRATION_PROMPT_VERSION,
+            prompt_version=eff_prompt_ver,
             route={
                 "provider": "none",
                 "requested_model": "none",
@@ -325,11 +338,7 @@ def run_integration_stage(
             status="not_applicable",
             payload_schema=INTEGRATION_PLAN_SCHEMA,
             payload=na_payload,
-            upstream=[{
-                "artifact_id": f"verification:{ver_payload['story_id']}",
-                "artifact_digest": parent["artifact_digest"],
-                "projection_digest": normalized_sha(proj),
-            }],
+            upstream=na_upstream,
             parent_artifact_digest=parent["artifact_digest"],
         )
 
@@ -372,12 +381,17 @@ def run_integration_stage(
     if require_landed_scenario:
         raw_source["required_stages"] = ["pre_merge", "landed"]
         allowlist.append("required_stages")
+    if advisory_inputs:
+        raw_source["advisory_inputs"] = deepcopy(advisory_inputs)
+        allowlist.append("advisory_inputs")
     projected = project_fields(raw_source, allowlist)
     upstream_ref = [{
         "artifact_id": f"verification:{ver_payload['story_id']}",
         "artifact_digest": parent["artifact_digest"],
         "projection_digest": normalized_sha(projected),
     }]
+    if extra_upstream:
+        upstream_ref.extend(extra_upstream)
     build_stage_input(
         stage="integration",
         request_id=request_id,
@@ -385,7 +399,7 @@ def run_integration_stage(
         payload=raw_source,
         allowlist=allowlist,
         source_schema=ver_payload["schema"],
-        prompt_version=INTEGRATION_PROMPT_VERSION,
+        prompt_version=eff_prompt_ver,
         upstream=upstream_ref,
         schema_name=INTEGRATION_INPUT_SCHEMA,
     )
@@ -407,10 +421,10 @@ def run_integration_stage(
         attempt_id=attempt_id,
         subject=subject,
         route=route,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=eff_prompt,
         projected_input=projected,
         payload_schema=INTEGRATION_PLAN_SCHEMA,
-        prompt_version=INTEGRATION_PROMPT_VERSION,
+        prompt_version=eff_prompt_ver,
         validator=_validator,
         upstream=upstream_ref,
         parent_artifact_digest=parent["artifact_digest"],

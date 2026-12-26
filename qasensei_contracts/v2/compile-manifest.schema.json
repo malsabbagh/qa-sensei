@@ -80,6 +80,9 @@
     },
     "auto_approved": {
       "type": "boolean"
+    },
+    "workflow_provenance": {
+      "$ref": "#/$defs/workflow-provenance"
     }
   },
   "required": [
@@ -194,6 +197,65 @@
         "required",
         "representation",
         "decision_ref"
+      ],
+      "additionalProperties": false
+    },
+    "workflow-provenance": {
+      "type": "object",
+      "properties": {
+        "recipe_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "overlay_applied": {
+          "type": "boolean"
+        },
+        "overlay_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_recipe_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "workflow_manifest_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "specialist_digests": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "advisory_only": {
+          "const": true
+        }
+      },
+      "required": [
+        "recipe_id",
+        "overlay_applied",
+        "overlay_sha256",
+        "effective_recipe_sha256",
+        "workflow_manifest_sha256",
+        "specialist_digests",
+        "advisory_only"
       ],
       "additionalProperties": false
     }

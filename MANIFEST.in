@@ -34,6 +34,7 @@ include tests/test_integration_stage.py
 include tests/test_oracle_compiler.py
 include tests/qualify_live_pipeline.py
 include tests/qualify_round2_cli.py
+include tests/test_persona_workflow.py
 include fixtures/ledger-v2/requirement.json fixtures/ledger-v2/*.py
 include tests/test_formal_lane.py
 include tests/test_failure_analyst.py

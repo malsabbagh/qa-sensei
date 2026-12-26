@@ -82,70 +82,75 @@ def _cli_json(cli_bin: str, args: list[str], *, expect_rc: int | None = 0) -> tu
 
 def _build_distinct_overrides(ver_payload: dict, int_payload: dict) -> dict:
     """Assign DISTINCT criterion-specific executable checks to every check and scenario."""
+    import re as _re
+    def _sid(raw: str, prefix: str) -> str:
+        c = _re.sub(r"[^A-Za-z0-9._:/-]", "-", raw.strip())
+        return c if (c and c[0].isalnum()) else f"{prefix}-{c}"
     overrides: dict[str, dict] = {}
+    pre_items: list[tuple[str, str]] = []
+    land_items: list[tuple[str, str]] = []
     for chk in ver_payload["checks"]:
-        cid = chk["check_id"]
+        cid = _sid(chk["check_id"], "CHK")
         joined = " ".join(
             [cid, chk.get("independent_observable", ""), json.dumps(chk.get("expected_observable", {}))]
         ).lower()
         if "conserv" in joined or "transfer" in joined or "bucket" in joined or "amt" in joined:
-            overrides[cid] = {
-                "actions": [
-                    {"action": "cli_boot", "op": "version"},
-                    {"action": "cli_show", "op": "argv", "args": ["transfer", "--a", "10", "--b", "5", "--amt", "4", "--json"], "parse_json": True},
-                ],
-                "expected": {"ok": True, "a_next": 6, "b_next": 9, "total": 15},
-            }
+            pre_items.append((cid, "transfer"))
         elif "preserv" in joined or "append" in joined or "overwrite" in joined or "list" in joined:
-            overrides[cid] = {
-                "actions": [
-                    {"action": "cli_boot", "op": "version"},
-                    {"action": "cli_add", "op": "add", "text": "first-entry"},
-                    {"action": "cli_add", "op": "add", "text": "second-entry"},
-                    {"action": "cli_show", "op": "argv", "args": ["list", "--json"], "parse_json": True},
-                ],
-                "expected": {
-                    "count": 2,
-                    "ids": ["entry-1", "entry-2"],
-                    "entries": {"entry-1": "first-entry", "entry-2": "second-entry"},
-                },
-            }
+            pre_items.append((cid, "list"))
         else:
-            overrides[cid] = {
-                "actions": [
-                    {"action": "cli_boot", "op": "version"},
-                    {"action": "cli_add", "op": "add", "text": "persisted-across-restart"},
-                    {"action": "cli_show", "op": "show", "note_id": "$last_id"},
-                ],
-                "expected": {"id": "$last_id", "text": "persisted-across-restart"},
-            }
+            pre_items.append((cid, "show"))
     for sc in int_payload["scenarios"]:
         sc_id = sc["scenario_id"]
-        chk_id = f"INT-{sc_id}"
+        chk_id = _sid(f"INT-{sc_id}", "INT")
         stage = sc.get("stage", "pre_merge")
         if stage == "landed":
-            overrides[chk_id] = {
-                "actions": [
-                    {"action": "cli_boot", "op": "version"},
-                    {"action": "cli_add", "op": "add", "text": "landed-durability-1"},
-                    {"action": "cli_add", "op": "add", "text": "landed-durability-2"},
-                    {"action": "cli_show", "op": "argv", "args": ["list", "--json"], "parse_json": True},
-                ],
-                "expected": {
-                    "count": 2,
-                    "ids": ["entry-1", "entry-2"],
-                    "entries": {"entry-1": "landed-durability-1", "entry-2": "landed-durability-2"},
-                },
-            }
+            land_items.append((chk_id, "list"))
         else:
-            overrides[chk_id] = {
-                "actions": [
-                    {"action": "cli_boot", "op": "version"},
-                    {"action": "cli_add", "op": "add", "text": "premerge-durability"},
-                    {"action": "cli_show", "op": "show", "note_id": "$last_id"},
-                ],
-                "expected": {"id": "$last_id", "text": "premerge-durability"},
-            }
+            pre_items.append((chk_id, "show"))
+
+    # installed-package/1 shares one isolated data_dir across checks in sorted check_id order.
+    # Compute exact cumulative ledger state for each list check per obligation run.
+    for items, prefix in ((pre_items, "pre"), (land_items, "land")):
+        running: dict[str, str] = {}
+        for cid, kind in sorted(items, key=lambda pair: pair[0]):
+            if kind == "transfer":
+                overrides[cid] = {
+                    "actions": [
+                        {"action": "cli_boot", "op": "version"},
+                        {"action": "cli_show", "op": "argv", "args": ["transfer", "--a", "10", "--b", "5", "--amt", "4", "--json"], "parse_json": True},
+                    ],
+                    "expected": {"ok": True, "a_next": 6, "b_next": 9, "total": 15},
+                }
+            elif kind == "list":
+                t1 = f"{prefix}-{cid}-1"
+                t2 = f"{prefix}-{cid}-2"
+                running[f"entry-{len(running) + 1}"] = t1
+                running[f"entry-{len(running) + 1}"] = t2
+                overrides[cid] = {
+                    "actions": [
+                        {"action": "cli_boot", "op": "version"},
+                        {"action": "cli_add", "op": "add", "text": t1},
+                        {"action": "cli_add", "op": "add", "text": t2},
+                        {"action": "cli_show", "op": "argv", "args": ["list", "--json"], "parse_json": True},
+                    ],
+                    "expected": {
+                        "count": len(running),
+                        "ids": sorted(running.keys()),
+                        "entries": dict(running),
+                    },
+                }
+            else:
+                txt = f"{prefix}-{cid}-persisted"
+                running[f"entry-{len(running) + 1}"] = txt
+                overrides[cid] = {
+                    "actions": [
+                        {"action": "cli_boot", "op": "version"},
+                        {"action": "cli_add", "op": "add", "text": txt},
+                        {"action": "cli_show", "op": "show", "note_id": "$last_id"},
+                    ],
+                    "expected": {"id": "$last_id", "text": txt},
+                }
     return overrides
 
 
@@ -676,15 +681,340 @@ def run_round2_qualification(cli_bin: str, config_path: str, fixtures_root: Path
     return receipt
 
 
+def run_persona_qualification(cli_bin: str, config_path: str, fixtures_root: Path, out_path: str) -> dict:
+    """Qualify #79-#83 configurable persona workflow (default + 4th specialist + selective replay)."""
+    _assert_standalone()
+    builder = _load_builder(fixtures_root)
+    story_path = fixtures_root / "ledger-cli-v2" / "requirement.json"
+    story = json.loads(story_path.read_bytes())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        subject = {
+            "repo": "malsabbagh/ledger-cli-v2",
+            "base": "1" * 40,
+            "head": None,
+            "source_id": story["story_id"],
+            "content_sha256": _sha256(story_path.read_bytes()),
+        }
+        catalog = {
+            "schema": "sensei.qa.profile-catalog/1.0",
+            "profiles": {
+                "installed-package/1": {
+                    "profile_digest": _norm_sha({"profile": "installed-package/1", "version": "1.0.0"}),
+                    "requires_teardown": True,
+                    "max_timeout_seconds": 60,
+                    "qualified": True,
+                }
+            },
+        }
+        policy = {
+            "schema": "sensei.qa.policy/1.0",
+            "limits": {"max_criteria": 64, "max_obligations": 64, "max_checks": 64, "design_bytes": 262144, "plan_bytes": 262144},
+            "allowed_effects": ["offline_venv_install", "local_process_exec"],
+        }
+        (t / "story.json").write_bytes(_canon(story))
+        (t / "subject.json").write_bytes(_canon(subject))
+        (t / "contracts.json").write_bytes(_canon(story["interface_contracts"]))
+        (t / "catalog.json").write_bytes(_canon(catalog))
+        (t / "policy.json").write_bytes(_canon(policy))
+
+        # 1. Default workflow-explain (NO workflow file, 0 calls)
+        _, exp_def, _ = _cli_json(cli_bin, ["workflow-explain", "--profiles", "installed-package/1"])
+        assert exp_def["recipe_id"] == "qa-default/1"
+        assert exp_def["overlay_applied"] is False
+        assert exp_def["model_calls_dispatched"] == 0
+        assert [s["id"] for s in exp_def["stages"]] == ["acceptance", "verification", "integration"]
+
+        # 2. Default plan-workflow (NO custom workflow file, real live local model calls)
+        def_wf_dir = t / "wf_default"
+        _, def_m, _ = _cli_json(cli_bin, [
+            "plan-workflow", "--config", config_path, "--story", str(t / "story.json"),
+            "--subject", str(t / "subject.json"), "--profiles", "installed-package/1",
+            "--contracts", str(t / "contracts.json"), "--environments", "installed-package/1",
+            "--policy-constraint", "Story crosses CLI and persistent filesystem datastore boundary: include 'persist_across_subprocess_restart' in boundary_obligations.",
+            "--require-boundary-obligations", "--require-landed",
+            "--request-id", "p83-def", "--operation-id", "p83-op", "--out-dir", str(def_wf_dir),
+        ])
+        assert def_m["status"] == "completed", def_m
+        assert def_m["executed_stages"] == ["acceptance", "verification", "integration"]
+        assert def_m["reused_stages"] == []
+        assert def_m["total_model_calls"] >= 3
+
+        # 3. Unchanged default replay -> 0 model calls
+        def_replay_dir = t / "wf_default_replay"
+        _, def_rep_m, _ = _cli_json(cli_bin, [
+            "plan-workflow", "--config", config_path, "--story", str(t / "story.json"),
+            "--subject", str(t / "subject.json"), "--profiles", "installed-package/1",
+            "--contracts", str(t / "contracts.json"), "--environments", "installed-package/1",
+            "--policy-constraint", "Story crosses CLI and persistent filesystem datastore boundary: include 'persist_across_subprocess_restart' in boundary_obligations.",
+            "--require-boundary-obligations", "--require-landed",
+            "--prior-manifest", str(def_wf_dir / "workflow-manifest.json"),
+            "--request-id", "p83-def-rep", "--operation-id", "p83-op", "--out-dir", str(def_replay_dir),
+        ])
+        assert def_rep_m["total_model_calls"] == 0, def_rep_m
+        assert def_rep_m["reused_stages"] == ["acceptance", "verification", "integration"]
+
+        def _compile_freeze_run(label: str, wf_dir: Path, wf_manifest: dict):
+            ver_out = json.loads((wf_dir / "stage-verification.json").read_bytes())
+            int_out = json.loads((wf_dir / "stage-integration.json").read_bytes())
+            overrides = _build_distinct_overrides(ver_out["payload"], int_out["payload"])
+            ovr_path = t / f"overrides_{label}.json"
+            ovr_path.write_bytes(_canon(overrides))
+            comp_dir = t / f"compile_{label}"
+            _, comp_m, _ = _cli_json(cli_bin, [
+                "compile-oracle", "--subject", str(t / "subject.json"),
+                "--acceptance", str(wf_dir / "stage-acceptance.json"),
+                "--verification", str(wf_dir / "stage-verification.json"),
+                "--integration", str(wf_dir / "stage-integration.json"),
+                "--workflow-manifest", str(wf_dir / "workflow-manifest.json"),
+                "--check-overrides", str(ovr_path),
+                "--catalog", str(t / "catalog.json"),
+                "--owner", "qa-lead", "--scope", "story", "--stage", "pre_merge",
+                "--out-dir", str(comp_dir),
+            ])
+            _, prev, _ = _cli_json(cli_bin, [
+                "oracle-preview", "--inventory", str(comp_dir / "inventory.json"),
+                "--draft", str(comp_dir / "draft.json"),
+                "--policy", str(t / "policy.json"), "--catalog", str(t / "catalog.json"),
+            ])
+            assert prev["valid_for_freeze"] is True, prev
+            approval = {
+                "schema": "sensei.qa.oracle-approval/1.0",
+                "approval_ref": f"APP-{label}",
+                "approver": "qa-lead",
+                "decision": "approved",
+                "design_sha256": prev["design_sha256"],
+            }
+            app_path = t / f"approval_{label}.json"
+            app_path.write_bytes(_canon(approval))
+            ora_path = t / f"oracle_{label}.json"
+            ack_path = t / f"oracle_ack_{label}.json"
+            _cli_json(cli_bin, [
+                "oracle-freeze", "--inventory", str(comp_dir / "inventory.json"),
+                "--draft", str(comp_dir / "draft.json"), "--approval", str(app_path),
+                "--policy", str(t / "policy.json"), "--catalog", str(t / "catalog.json"),
+                "--out", str(ora_path), "--ack-out", str(ack_path),
+            ])
+            ora_sha = json.loads(ack_path.read_bytes())["oracle_sha256"]
+
+            bad_b = builder.build_ledger_git_repo_and_wheel(t / f"{label}_bad_r", t / f"{label}_bad_d", variant="faulty_zero_exit", operation_id=f"{label}-bad", stage="pre_merge")
+            good_b = builder.build_ledger_git_repo_and_wheel(t / f"{label}_good_r", t / f"{label}_good_d", variant="good", operation_id=f"{label}-good", stage="pre_merge")
+
+            def _run_one(kind: str, binfo: dict, expect_rc: int):
+                pdir = t / f"exec_{label}_{kind}"
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "subj.json").write_bytes(_canon(binfo["subject"]))
+                (pdir / "exp_subj.json").write_bytes(_canon(binfo["expected_subject"]))
+                (pdir / "rt.json").write_bytes(_canon(binfo["runtime_profile"]))
+                (pdir / "rcpt.json").write_bytes(_canon(binfo["build_receipt"]))
+                (pdir / "pol.json").write_bytes(_canon(binfo["trusted_policy"]))
+                _, b_ack, _ = _cli_json(cli_bin, [
+                    "bind", "--oracle", str(ora_path), "--oracle-sha256", ora_sha,
+                    "--obligation", "OBL-ledger-cli-v2-pre_merge", "--scope", "story", "--stage", "pre_merge",
+                    "--run-key", f"{label}-{kind}", "--subject", str(pdir / "subj.json"),
+                    "--profile", "installed-package/1", "--runtime-profile", str(pdir / "rt.json"),
+                    "--task-id", f"{label}-qual", "--suite", "ledger-cli-v2",
+                    "--out", str(pdir / "plan.json"),
+                ])
+                psha = b_ack["plan_sha256"] if "plan_sha256" in b_ack else _sha256((pdir / "plan.json").read_bytes())
+                _cli_json(cli_bin, [
+                    "run", "--format", "2", "--plan", str(pdir / "plan.json"),
+                    "--plan-sha256", psha, "--out", str(pdir / "bundle"),
+                ], expect_rc=None)
+                _cli_json(cli_bin, [
+                    "export", "--format", "2", "--bundle", str(pdir / "bundle"),
+                    "--out", str(pdir / "export.json"), "--report-out", str(pdir / "report.json"),
+                    "--build-receipt", str(pdir / "rcpt.json"), "--policy", str(pdir / "pol.json"),
+                    "--subject", str(pdir / "exp_subj.json"), "--stage", "pre_merge",
+                    "--operation-id", binfo["expected_subject"]["operation_id"],
+                ])
+                eb = (pdir / "export.json").read_bytes()
+                esha = _sha256(eb)
+                _cli_json(cli_bin, [
+                    "verify-export", "--format", "2", "--export", str(pdir / "export.json"),
+                    "--export-sha256", esha, "--bundle", str(pdir / "bundle"),
+                    "--report", str(pdir / "report.json"),
+                ])
+                _, gate_out, _ = _cli_json(cli_bin, [
+                    "gate", "--format", "2", "--export", str(pdir / "export.json"),
+                    "--require-lineage", "--oracle", str(ora_path),
+                ], expect_rc=None)
+                if gate_out.get("exit_code") != expect_rc:
+                    rep_obj = json.loads((pdir / "report.json").read_bytes())
+                    raise SystemExit(
+                        f"Gate mismatch for {label}/{kind}: got rc={gate_out.get('exit_code')} expected={expect_rc}\n"
+                        f"GATE={json.dumps(gate_out)}\n"
+                        f"CHECKS={json.dumps(rep_obj.get('checks'), indent=2)}\n"
+                        f"OVERRIDES={json.dumps(overrides, indent=2)}"
+                    )
+                return {"verdict": json.loads(eb)["verdict"], "gate_exit": gate_out["exit_code"], "export_sha256": esha}
+
+            bad_res = _run_one("bad", bad_b, 1)
+            good_res = _run_one("good", good_b, 0)
+            return {
+                "compile_manifest": comp_m,
+                "design_sha256": prev["design_sha256"],
+                "oracle_sha256": ora_sha,
+                "faulty_baseline": bad_res,
+                "good_candidate": good_res,
+            }
+
+        def_exec = _compile_freeze_run("default", def_wf_dir, def_m)
+
+        # 4. Extended overlay (4th specialist qa-advice/1 + verification prompt/model override)
+        ov_dir = t / "overlay"
+        (ov_dir / "prompts").mkdir(parents=True)
+        (ov_dir / "prompts" / "verification_team.md").write_text(
+            "Ensure every mandatory criterion has a required check with clear discriminating negative controls.\n",
+            encoding="utf-8",
+        )
+        (ov_dir / "prompts" / "edge_cases.md").write_text(
+            "Suggest concrete restart, empty-store, and conservation edge-case recommendations linked to criterion_ids.\n",
+            encoding="utf-8",
+        )
+        overlay = {
+            "schema": "sensei.qa.workflow-overlay/1.0",
+            "base": "qa-default/1",
+            "override": {
+                "verification": {
+                    "prompt": "prompts/verification_team.md",
+                    "model": "qwen2.5-coder:14b",
+                }
+            },
+            "add": [
+                {
+                    "id": "edge-cases",
+                    "kind": "qa-advice/1",
+                    "before": "verification",
+                    "reads": ["acceptance.criteria"],
+                    "feeds": "verification.advice",
+                    "prompt": "prompts/edge_cases.md",
+                    "model": "gemma4:latest",
+                    "optional": True,
+                }
+            ],
+        }
+        ov_path = ov_dir / "workflow.json"
+        ov_path.write_bytes(_canon(overlay))
+
+        _, exp_ext, _ = _cli_json(cli_bin, [
+            "workflow-explain", "--workflow", str(ov_path), "--config", config_path,
+            "--profiles", "installed-package/1",
+        ])
+        assert exp_ext["overlay_applied"] is True
+        assert exp_ext["model_calls_dispatched"] == 0
+        assert [s["id"] for s in exp_ext["stages"]] == ["acceptance", "edge-cases", "verification", "integration"]
+        assert exp_ext["effective_recipe_sha256"] != exp_def["effective_recipe_sha256"]
+
+        # Selective invalidation: reuse `acceptance` from default manifest, run ONLY edge-cases/verification/integration
+        ext_wf_dir = t / "wf_extended"
+        _, ext_m, _ = _cli_json(cli_bin, [
+            "plan-workflow", "--config", config_path, "--story", str(t / "story.json"),
+            "--subject", str(t / "subject.json"), "--profiles", "installed-package/1",
+            "--workflow", str(ov_path),
+            "--contracts", str(t / "contracts.json"), "--environments", "installed-package/1",
+            "--policy-constraint", "Story crosses CLI and persistent filesystem datastore boundary: include 'persist_across_subprocess_restart' in boundary_obligations.",
+            "--require-boundary-obligations", "--require-landed",
+            "--prior-manifest", str(def_wf_dir / "workflow-manifest.json"),
+            "--request-id", "p83-ext", "--operation-id", "p83-op", "--out-dir", str(ext_wf_dir),
+        ])
+        assert ext_m["status"] == "completed", ext_m
+        assert ext_m["reused_stages"] == ["acceptance"], ext_m
+        assert ext_m["executed_stages"] == ["edge-cases", "verification", "integration"], ext_m
+        edge_art = json.loads((ext_wf_dir / "stage-edge-cases.json").read_bytes())
+        assert edge_art["payload"]["advisory_only"] is True
+
+        ext_exec = _compile_freeze_run("extended", ext_wf_dir, ext_m)
+        assert "edge-cases" in ext_exec["compile_manifest"]["workflow_provenance"]["specialist_digests"]
+
+        # 5. Unchanged extended replay -> 0 model calls, all 4 stages reused
+        ext_replay_dir = t / "wf_extended_replay"
+        _, ext_rep_m, _ = _cli_json(cli_bin, [
+            "plan-workflow", "--config", config_path, "--story", str(t / "story.json"),
+            "--subject", str(t / "subject.json"), "--profiles", "installed-package/1",
+            "--workflow", str(ov_path),
+            "--contracts", str(t / "contracts.json"), "--environments", "installed-package/1",
+            "--policy-constraint", "Story crosses CLI and persistent filesystem datastore boundary: include 'persist_across_subprocess_restart' in boundary_obligations.",
+            "--require-boundary-obligations", "--require-landed",
+            "--prior-manifest", str(ext_wf_dir / "workflow-manifest.json"),
+            "--request-id", "p83-ext-rep", "--operation-id", "p83-op", "--out-dir", str(ext_replay_dir),
+        ])
+        assert ext_rep_m["total_model_calls"] == 0, ext_rep_m
+        assert ext_rep_m["reused_stages"] == ["acceptance", "edge-cases", "verification", "integration"]
+
+        # 6. Installed CLI negative controls for persona overlays
+        bad_cases = {
+            "config_conflict": {"schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1", "override": {"verification": {"model": "gemma4:latest", "route": {"provider": "local-ollama", "model": "qwen2.5-coder:14b"}}}},
+            "invalid_role": {"schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1", "add": [{"id": "bad-r", "kind": "qa-advice/1", "role": "approver", "before": "verification", "reads": ["acceptance.criteria"], "feeds": "verification.advice"}]},
+            "unknown_stage": {"schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1", "override": {"nope": {"model": "gemma4:latest"}}},
+            "forward_port": {"schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1", "add": [{"id": "fwd", "kind": "qa-advice/1", "before": "verification", "reads": ["verification.checks"], "feeds": "verification.advice"}]},
+            "invalid_feed": {"schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1", "add": [{"id": "bf", "kind": "qa-advice/1", "before": "verification", "reads": ["acceptance.criteria"], "feeds": "verification.checks"}]},
+            "prompt_traversal": {"schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1", "override": {"verification": {"prompt": "../secret.md"}}},
+        }
+        neg_results = {}
+        for name, obj in bad_cases.items():
+            bp = ov_dir / f"bad_{name}.json"
+            bp.write_bytes(_canon(obj))
+            rc, parsed, _ = _cli_json(cli_bin, ["workflow-explain", "--workflow", str(bp)], expect_rc=None)
+            neg_results[f"{name}_refused"] = rc == 2 and parsed.get("verdict") == "blocked"
+        assert all(neg_results.values()), neg_results
+
+        # Stale workflow manifest refused by compile-oracle
+        rc_stale_wf, _, _ = _cli_json(cli_bin, [
+            "compile-oracle", "--subject", str(t / "subject.json"),
+            "--acceptance", str(ext_wf_dir / "stage-acceptance.json"),
+            "--verification", str(ext_wf_dir / "stage-verification.json"),
+            "--integration", str(ext_wf_dir / "stage-integration.json"),
+            "--workflow-manifest", str(def_wf_dir / "workflow-manifest.json"),
+            "--catalog", str(t / "catalog.json"),
+            "--out-dir", str(t / "stale_wf_out"),
+        ], expect_rc=None)
+        neg_results["stale_workflow_manifest_refused"] = rc_stale_wf == 2
+        assert neg_results["stale_workflow_manifest_refused"]
+
+    receipt = {
+        "schema": "sensei.qa.persona-qualification-receipt/1.0",
+        "standalone_manager_absent_during_qa": True,
+        "default_workflow": {
+            "explain": {"recipe_id": exp_def["recipe_id"], "effective_recipe_sha256": exp_def["effective_recipe_sha256"], "model_calls_dispatched": exp_def["model_calls_dispatched"], "stages": [s["id"] for s in exp_def["stages"]]},
+            "manifest_sha256": def_m["manifest_sha256"],
+            "executed_stages": def_m["executed_stages"],
+            "total_model_calls": def_m["total_model_calls"],
+            "replay_total_model_calls": def_rep_m["total_model_calls"],
+            "stage_routes": {s["id"]: {"model": s["route"]["observed_model"], "calls": s["calls"], "tokens": s["route"]["usage"]["total_tokens"], "cost_usd": s["route"]["usage"]["cost_usd"], "artifact_digest": s["artifact_digest"]} for s in def_m["stages"]},
+            "executions": def_exec,
+        },
+        "extended_workflow": {
+            "explain": {"recipe_id": exp_ext["recipe_id"], "overlay_sha256": exp_ext["overlay_sha256"], "effective_recipe_sha256": exp_ext["effective_recipe_sha256"], "model_calls_dispatched": exp_ext["model_calls_dispatched"], "stages": [s["id"] for s in exp_ext["stages"]]},
+            "manifest_sha256": ext_m["manifest_sha256"],
+            "reused_stages_from_default": ext_m["reused_stages"],
+            "executed_stages": ext_m["executed_stages"],
+            "total_model_calls": ext_m["total_model_calls"],
+            "replay_total_model_calls": ext_rep_m["total_model_calls"],
+            "stage_routes": {s["id"]: {"model": s["route"]["observed_model"], "calls": s["calls"], "reused": s["reused_from_prior"], "tokens": s["route"]["usage"]["total_tokens"], "cost_usd": s["route"]["usage"]["cost_usd"], "artifact_digest": s["artifact_digest"]} for s in ext_m["stages"]},
+            "specialist_advisory_only": True,
+            "executions": ext_exec,
+        },
+        "negative_controls": neg_results,
+    }
+    Path(out_path).write_bytes(_canon(receipt))
+    return receipt
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--mode", choices=("p0", "persona"), default="p0")
     p.add_argument("--cli", required=True)
     p.add_argument("--config", required=True)
     p.add_argument("--fixtures-root", default=str(Path(__file__).resolve().parent.parent / "fixtures"))
     p.add_argument("--out", required=True)
     p.add_argument("--manager-repo", default=None)
     args = p.parse_args()
-    receipt = run_round2_qualification(args.cli, args.config, Path(args.fixtures_root), args.out, args.manager_repo)
+    if args.mode == "persona":
+        receipt = run_persona_qualification(args.cli, args.config, Path(args.fixtures_root), args.out)
+    else:
+        receipt = run_round2_qualification(args.cli, args.config, Path(args.fixtures_root), args.out, args.manager_repo)
     print(json.dumps(receipt, indent=2, sort_keys=True))
 
 

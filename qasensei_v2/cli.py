@@ -68,6 +68,8 @@ def is_v2_invocation(argv):
         "bind",
         "planner-validate-config",
         "planner-replay",
+        "workflow-explain",
+        "plan-workflow",
         "plan-acceptance",
         "plan-verification",
         "plan-prioritize",
@@ -730,6 +732,7 @@ def _cmd_compile_oracle(rest):
     parser.add_argument("--formal-plan", action="append", default=None)
     parser.add_argument("--risk-selection", default=None)
     parser.add_argument("--check-overrides", default=None)
+    parser.add_argument("--workflow-manifest", default=None)
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--owner", default="qa-lead")
     parser.add_argument("--scope", default="story")
@@ -752,6 +755,7 @@ def _cmd_compile_oracle(rest):
     )
     risk_selection = loads_strict(read_regular(args.risk_selection, limit=CAP)) if args.risk_selection else None
     check_overrides = loads_strict(read_regular(args.check_overrides, limit=CAP)) if args.check_overrides else None
+    workflow_manifest = loads_strict(read_regular(args.workflow_manifest, limit=CAP)) if args.workflow_manifest else None
     catalog = loads_strict(read_regular(args.catalog, limit=CAP))
     compiled = compile_plans_to_native(
         subject=subject,
@@ -761,6 +765,7 @@ def _cmd_compile_oracle(rest):
         formal_plans=formal_plans,
         risk_selection=risk_selection,
         check_overrides=check_overrides,
+        workflow_manifest=workflow_manifest,
         catalog=catalog,
         owner=args.owner,
         scope=args.scope,
@@ -912,6 +917,98 @@ def _cmd_explain_failure(rest):
     return 0
 
 
+def _cmd_workflow_explain(rest):
+    parser = _V2Parser(prog="qa-sensei workflow-explain")
+    parser.add_argument("--workflow", default=None, help="Optional trusted sensei.qa.workflow-overlay/1.0 JSON file")
+    parser.add_argument("--config", default=None, help="Optional sensei.qa.planner-config/1.0 JSON file")
+    parser.add_argument("--profiles", default="", help="Optional comma-separated qualified profile IDs")
+    args = parser.parse_args(rest)
+
+    from .planner import load_planner_config
+    from .planner.workflow import explain_workflow_recipe, load_workflow_overlay
+
+    overlay = overlay_dir = overlay_sha = None
+    if args.workflow:
+        overlay, overlay_dir, overlay_sha = load_workflow_overlay(args.workflow)
+    planner_cfg = load_planner_config(args.config) if args.config else None
+    profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
+    plan = explain_workflow_recipe(
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        overlay_sha256=overlay_sha,
+        planner_config=planner_cfg,
+        qualified_profiles=profiles,
+    )
+    emit(plan)
+    return 0
+
+
+def _cmd_plan_workflow(rest):
+    parser = _V2Parser(prog="qa-sensei plan-workflow")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--story", required=True)
+    parser.add_argument("--subject", required=True)
+    parser.add_argument("--profiles", required=True, help="Comma-separated qualified profile IDs")
+    parser.add_argument("--workflow", default=None, help="Optional trusted sensei.qa.workflow-overlay/1.0 JSON file")
+    parser.add_argument("--contracts", default=None)
+    parser.add_argument("--environments", default="", help="Comma-separated qualified environment/profile IDs")
+    parser.add_argument("--methods", default=None)
+    parser.add_argument("--policy-constraint", action="append", default=[])
+    parser.add_argument("--require-boundary-obligations", action="store_true", default=False)
+    parser.add_argument("--require-landed", action="store_true", default=False)
+    parser.add_argument("--prior-manifest", default=None, help="Prior workflow-manifest.json for selective reuse/replay")
+    parser.add_argument("--request-id", default="req-workflow-1")
+    parser.add_argument("--operation-id", default="op-workflow-1")
+    parser.add_argument("--out-dir", required=True)
+    args = parser.parse_args(rest)
+
+    from .planner import load_planner_config
+    from .planner.workflow import (
+        load_prior_workflow_artifacts,
+        load_workflow_overlay,
+        run_planning_workflow,
+    )
+
+    config = load_planner_config(args.config)
+    story = loads_strict(read_regular(args.story, limit=CAP))
+    subject = loads_strict(read_regular(args.subject, limit=CAP))
+    profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
+    envs = [e.strip() for e in args.environments.split(",") if e.strip()] or profiles
+    contracts = loads_strict(read_regular(args.contracts, limit=CAP)) if args.contracts else None
+    methods = loads_strict(read_regular(args.methods, limit=CAP)) if args.methods else None
+
+    overlay = overlay_dir = overlay_sha = None
+    if args.workflow:
+        overlay, overlay_dir, overlay_sha = load_workflow_overlay(args.workflow)
+    prior_manifest = prior_artifacts = None
+    if args.prior_manifest:
+        prior_manifest, prior_artifacts = load_prior_workflow_artifacts(args.prior_manifest)
+
+    res = run_planning_workflow(
+        request_id=args.request_id,
+        operation_id=args.operation_id,
+        subject=subject,
+        story_input=story,
+        qualified_profiles=profiles,
+        planner_config=config,
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        overlay_sha256=overlay_sha,
+        interface_contracts=contracts,
+        qualified_environments=envs,
+        requested_methods=methods,
+        policy_constraints=list(args.policy_constraint or []),
+        require_boundary_obligations=bool(args.require_boundary_obligations),
+        require_landed_scenario=bool(args.require_landed),
+        prior_manifest=prior_manifest,
+        prior_artifacts=prior_artifacts,
+        out_dir=args.out_dir,
+        mode="live",
+    )
+    emit(res["manifest"])
+    return 0 if res["manifest"]["status"] in ("completed", "not_applicable") else 2
+
+
 def dispatch_v2(argv):
     """Dispatch a QA-Sensei v2 CLI invocation and return its exit code."""
     with privacy_task():
@@ -934,6 +1031,10 @@ def _dispatch_v2(argv):
             return _cmd_planner_validate_config(rest)
         if cmd == "planner-replay":
             return _cmd_planner_replay(rest)
+        if cmd == "workflow-explain":
+            return _cmd_workflow_explain(rest)
+        if cmd == "plan-workflow":
+            return _cmd_plan_workflow(rest)
         if cmd == "plan-acceptance":
             return _cmd_plan_acceptance(rest)
         if cmd == "plan-verification":
