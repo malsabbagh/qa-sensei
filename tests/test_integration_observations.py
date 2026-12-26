@@ -113,12 +113,12 @@ class IntegrationObservationsTest(unittest.TestCase):
             self.compile()
         self.assertEqual(held.exception.code, "unresolved_integration_scenario")
 
-    def test_faults_affect_only_the_selected_read_in_a_longer_ledger(self):
+    def test_faults_affect_only_the_selected_read_in_one_two_and_eleven_rows(self):
         import os
         import subprocess
         import sys
 
-        for variant, damaged in (("faulty_latest", 11), ("faulty_prior", 10)):
+        for variant in ("good", "faulty_latest", "faulty_prior"):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
                 cli = Path(tmp) / "ledger.py"
                 cli.write_text(_load_builder()._render_cli_py(variant, "1.0.0"), encoding="utf-8")
@@ -128,17 +128,23 @@ class IntegrationObservationsTest(unittest.TestCase):
                         [sys.executable, "-I", str(cli), *args, "--json"],
                         env={**os.environ, "NOTES_DATA_DIR": tmp}, timeout=10))
 
-                for number in range(1, 12):
-                    self.assertEqual(call("add", "--text", str(number))["id"], f"entry-{number}")
-                for number in range(1, 12):
-                    row = call("show", f"entry-{number}")
-                    self.assertEqual(row["text"], "changed" if number == damaged else str(number))
+                for size in range(1, 12):
+                    self.assertEqual(call("add", "--text", str(size))["id"], f"entry-{size}")
+                    if size in (1, 2, 11):
+                        # A single row has no predecessor. It must pass the prior-only control.
+                        damaged = {"good": None, "faulty_latest": size, "faulty_prior": size - 1}[variant]
+                        for number in range(1, size + 1):
+                            with self.subTest(size=size, row=number):
+                                row = call("show", f"entry-{number}")
+                                self.assertEqual(row, {"id": f"entry-{number}",
+                                                        "text": "changed" if number == damaged else str(number)})
 
     def test_ledger_list_uses_the_same_ordered_writes_as_the_frozen_journeys(self):
         from qualify_round2_cli import _build_distinct_overrides
 
         # Put the list after the integration journey. No landed writes may enter its expected state.
         verification = {"checks": [{"check_id": "Z-list", "independent_observable": "all entries"}]}
+        self.payload["scenarios"][1]["steps"][1]["expected_effect"] = "landed only"
         for implicit in (False, True):
             if implicit:
                 self.split_scenarios()
@@ -147,6 +153,15 @@ class IntegrationObservationsTest(unittest.TestCase):
             checks = sorted(self.compile()["draft"]["checks"], key=lambda c: c["check_id"])
             values = [a["text"] for c in checks if c["setup"].get("integration_stage") == "pre_merge"
                       for a in c["actions"] if a["op"] == "add"]
+            self.assertNotIn("landed only", values)
+            landed = [a["text"] for c in checks if c["setup"].get("integration_stage") == "landed"
+                      for a in c["actions"] if a["op"] == "add"]
+            self.assertIn("landed only", landed)
+            for check in checks:
+                if check["setup"].get("integration_stage") == "landed":
+                    self.assertNotIn(check["check_id"], overrides)
+                    if "ST-3" in check["setup"]["assertions_by_step"]:
+                        self.assertEqual(check["expected"]["observations"]["ST-3"]["text"], "landed only")
             values.extend(["pre-Z-list-1", "pre-Z-list-2"])
             self.assertEqual(overrides["Z-list"]["expected"]["entries"],
                              {f"entry-{i}": v for i, v in enumerate(values, 1)})
@@ -222,6 +237,79 @@ class IntegrationObservationsTest(unittest.TestCase):
         self.catalog["profiles"][PROFILE] = entry
         with self.assertRaises(QAError):
             self.compile(**{"INT-land": {"teardown": {}}})
+
+    def test_persisted_scenarios_refuse_unknown_profiles_steps_and_phases(self):
+        for scenario in self.payload["scenarios"]:
+            for obj, field, value, reason in (
+                (scenario, "profile", "container-service/1", "unresolved_integration_scenario"),
+                (scenario, "stage", "future", "invalid_integration_plan"),
+                (scenario["steps"][2], "criterion_ids", ["unknown"], "unknown_criterion_id"),
+            ):
+                with self.subTest(scenario=scenario["scenario_id"], field=field):
+                    old = obj[field]
+                    obj[field] = value
+                    with self.assertRaises(QAError) as held:
+                        self.compile()
+                    self.assertEqual(held.exception.code, reason)
+                    obj[field] = old
+
+    def test_malformed_selected_profiles_are_structured_refusals(self):
+        profiles = self.catalog["profiles"]
+        valid = profiles[PROFILE]
+        for selected, reason in ((PROFILE, "unsupported_required_profile"),
+                                 ("container-service/1", "unresolved_integration_scenario")):
+            self.payload["scenarios"][0]["profile"] = selected
+            for invalid in (None, {}, {"profile_digest": "invalid"}, {**valid, "allowed_actions": [{}]},
+                            {**valid, "max_timeout_seconds": None}, {**valid, "requires_teardown": "no"}):
+                with self.subTest(profile=selected, entry=invalid):
+                    profiles[selected] = invalid
+                    try:
+                        with self.assertRaises(QAError) as held:
+                            self.compile()
+                        self.assertEqual(held.exception.code, reason)
+                    finally:
+                        profiles[selected] = valid
+
+    def test_native_journey_result_shapes_with_fake_drivers(self):
+        import test_browser_journey as browser
+        import test_container_service as container
+
+        self.split_scenarios()
+        for profile, write, read in (("container-service/1", "c_store_write", "c_store_reconnect_read"),
+                                     ("browser-journey/1", "ui_save", "ui_reopen")):
+            self.catalog["profiles"][profile] = {
+                "profile_digest": normalized_sha({"test_double": profile}), "qualified": True, "requires_teardown": True}
+            for scenario in self.payload["scenarios"]:
+                if scenario["scenario_id"].endswith("-new"):
+                    scenario["profile"] = profile
+                    scenario["steps"][0]["action"] = write
+                    scenario["steps"][-1]["action"] = read
+            checks = [c for c in self.compile()["draft"]["checks"] if c["profile"] == profile]
+            self.assertEqual({c["setup"]["integration_stage"] for c in checks}, {"pre_merge", "landed"})
+            for check in checks:
+                stage = check["setup"]["integration_stage"]
+                for persists in (True, False):
+                    with self.subTest(profile=profile, stage=stage, persists=persists), tempfile.TemporaryDirectory() as tmp:
+                        bound = dict(check, id=check["check_id"], criterion_ids=["C-persist"], required=True)
+                        bundle = Path(tmp) / "bundle"
+                        if profile == "container-service/1":
+                            mode = "B" if persists else "O"
+                            plan = container._make_plan(mode=mode, checks=[bound])
+                            plan["stage"] = stage
+                            result = container.run_container_service_plan(
+                                plan, bundle, engine=container.FakeContainerEngine(mode=mode),
+                                journal_path=str(Path(tmp) / "journal.json"))
+                        else:
+                            plan = browser._make_plan(stage=stage)
+                            plan.update(check_ids=[bound["id"]], checks=[bound])
+                            result = browser.run_browser_journey_plan(
+                                plan, bundle, lifecycle=browser.FakeLifecycleController(),
+                                driver=browser.FakeBrowserDriver(persist_across_replace=persists))
+                        row, = result["checks"]
+                        self.assertEqual(result["cleanup_status"], "clean")
+                        self.assertEqual(row["status"], "passed" if persists else "failed")
+                        self.assertEqual(row["observed"], {"found": persists, "same_id": persists,
+                                                           "text": "new row" if persists else None})
 
     def test_service_and_browser_admit_only_representable_native_observations(self):
         from qasensei_v2.planner.compiler import _compile_integration_actions

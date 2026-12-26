@@ -19,7 +19,7 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from ..common import QAError, normalized_sha
+from ..common import QAError, S64, is_int, normalized_sha
 from ..oracle import (
     ALLOWLISTED_ACTIONS,
     DRAFT_SCHEMA,
@@ -57,6 +57,22 @@ _FIXTURE_ACTIONS = {
 def _unresolved(scenario: dict, message: str):
     raise QAError(f"integration scenario {scenario['scenario_id']!r}: {message}",
                   code="unresolved_integration_scenario")
+
+
+def _selected_profile(profiles: dict, profile_id: str, *, code: str) -> dict:
+    """Validate fields used by the compiler before building either kind of check."""
+    entry = profiles.get(profile_id)
+    if not isinstance(entry, dict):
+        raise QAError(f"profile {profile_id!r} missing or malformed in native catalog", code=code)
+    digest = entry.get("profile_digest")
+    actions = entry.get("allowed_actions", [])
+    timeout = entry.get("max_timeout_seconds", 60)
+    if (not isinstance(digest, str) or not S64.fullmatch(digest)
+            or not isinstance(actions, list) or any(not isinstance(a, str) for a in actions)
+            or not is_int(timeout) or timeout <= 0
+            or not isinstance(entry.get("requires_teardown", False), bool)):
+        raise QAError(f"invalid catalog entry for profile {profile_id!r}", code=code)
+    return entry
 
 
 def _installed_observations(sc: dict, override: dict) -> tuple[list[dict], dict]:
@@ -433,12 +449,7 @@ def compile_plans_to_native(
             })
             continue
         prof_id = chk["profile"]
-        if prof_id not in catalog_profiles:
-            raise QAError(
-                f"check '{chk_id}' profile '{prof_id}' missing from native catalog",
-                code="unsupported_required_profile",
-            )
-        prof_entry = catalog_profiles[prof_id]
+        prof_entry = _selected_profile(catalog_profiles, prof_id, code="unsupported_required_profile")
         prof_digest = prof_entry["profile_digest"]
         ovr = overrides.get(chk_id, {})
         requires_teardown = bool(prof_entry.get("requires_teardown"))
@@ -526,7 +537,7 @@ def compile_plans_to_native(
                 )
             existing_ids.add(chk_id)
             prof_id = scenario["profile"]
-            prof_entry = catalog_profiles[prof_id]
+            prof_entry = _selected_profile(catalog_profiles, prof_id, code="unresolved_integration_scenario")
             prof_digest = prof_entry["profile_digest"]
             ovr = overrides.get(chk_id, {})
             actions, expected = _compile_integration_actions(scenario, prof_id, prof_entry, ovr)
