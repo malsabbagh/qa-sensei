@@ -22,6 +22,10 @@ matrix in [PROGRESS.md](PROGRESS.md). No third-party runtime package is required
 CLI is `qa-sensei`; `sensei-qa` remains a compatibility alias. The source CLI
 works directly. Inspect `python qasensei.py capabilities --json` for actual limits.
 
+Use [architecture assurance](docs/architecture-assurance.md) to freeze approved
+rule checks, exercise an installed CLI and verify exact per-rule evidence offline.
+This opt-in workflow requires no sibling CLI or model.
+
 An operator-reviewed input spec uses this closed shape:
 
 ```json

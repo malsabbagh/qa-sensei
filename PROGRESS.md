@@ -2,6 +2,15 @@
 
 This is an alpha source component.
 
+## Architecture assurance (#85–89)
+
+The [local architecture pilot](docs/architecture-assurance.md) verifies the installed
+QA schema commands at a clean Git revision and a disposable faulty revision.
+The same frozen candidate-schema oracle discriminated an exit-zero fault while
+the observation-schema check passed both times. Missing peer and manual obligations
+remained explicit. This is local fixture evidence. Joint installed producer
+qualification, hosted CI and release status are tracked separately.
+
 ## Standalone QA readback
 
 The [installed handoff test](tests/test_handoff.py) delivers the original
