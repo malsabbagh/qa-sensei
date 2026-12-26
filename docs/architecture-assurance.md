@@ -18,21 +18,31 @@ python3 -I tests/qualify_architecture.py --wheel dist/*.whl --out artifacts-pilo
 ```
 
 The pilot installs a QA wheel with no sibling tools, verifies a fixed **test-only**
-approval and freezes both native oracles before preparing the candidate. It builds
-two real QA wheels from Git archives. The deliberate local mutation makes the
-candidate schema depend on Manager. Without Manager the command still exits zero
-and emits the wrong JSON type. The unrelated observation schema stays correct.
-Both expectations come from checked-in v1 contracts. The source of the independence
-requirement is the pinned DESIGN.md. The approval files in
-[the standalone fixture](../fixtures/architecture/standalone/) authorize this
-control only. They carry no approval for another project.
+approval and freezes both native oracles before constructing the local Git
+history. It builds four QA wheels independently from Git archives. The
+candidate schema command exits zero in every case. The unrelated observation
+schema must pass in all four.
 
-Inspect `qualification.json`, `conforming/relocated/` and `faulted/relocated/`.
-Each revision retains two ordinary native exports. The pilot also checks dirty
-source, previous-revision proof, a stale wheel, stage substitution, a modified
-export and replay with source and wheels offline. A peer is deliberately missing
-and a manual obligation stays manual. A synthetic fixture run does not qualify
-an installed four-tool exchange.
+| Directory | Local revision | Stage | Observed candidate type | Native gate |
+| --- | --- | --- | --- | --- |
+| `original/` | Depends on the absent Manager adapter | pre_merge | null | 1 |
+| `conforming/` | Restores the standalone command | pre_merge | object | 0 |
+| `faulted/` | Introduces a separate regression on the corrected branch | pre_merge | array | 1 |
+| `landed/` | Merges only the correction into the original branch | landed | object | 0 |
+
+Inspect `qualification.json` and the two native exports in each revision's
+relocated directory. Check the merge parents, equal corrected and landed trees
+and wheel contents, and distinct plans, receipts and exports. ZIP timestamps
+can change the archive digests. Each build retains its own archive pin.
+The pilot rejects dirty source, stale wheels, modified exports, exchanged
+snapshots and stage substitutions. It verifies each relocated index twice
+after moving the source and wheels offline. A peer stays missing and a manual
+obligation stays manual.
+
+The pinned DESIGN.md supplies the independence requirement. Both expectations
+come from checked-in v1 contracts. The [standalone fixture](../fixtures/architecture/standalone/)
+approval covers only this local control. The run does not demonstrate a hosted
+merge or a live four-tool exchange.
 
 ## Approve the mapping before opening a candidate
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -266,6 +267,62 @@ class PersonaWorkflowTests(unittest.TestCase):
         self.assertEqual(plan["separate_opt_in_roles"], ["formal", "failure-analysis"])
         self.assertTrue(plan["authority_invariants"]["specialist_advisory_only"])
         self.assertTrue(plan["authority_invariants"]["oracle_freeze_independent"])
+
+    def test_installed_explain_preserves_default_and_tracks_only_the_changed_specialist(self):
+        cli = Path(sys.executable).with_name("qa-sensei")
+        if not cli.is_file():
+            self.skipTest("requires the installed QA wheel")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def inspect(*args):
+                output = subprocess.check_output(
+                    [cli, "workflow-explain", *args], cwd=root, timeout=20,
+                )
+                doc = json.loads(output)
+                self.assertEqual(doc["schema"], "sensei.qa.workflow-plan/1.0")
+                self.assertEqual(doc["recipe_id"], "qa-default/1")
+                self.assertEqual(doc["model_calls_dispatched"], 0)
+                self.assertEqual(doc["separate_opt_in_roles"], ["formal", "failure-analysis"])
+                return doc
+
+            default = inspect()
+            self.assertEqual(list(root.iterdir()), [])
+            self.assertEqual([s["id"] for s in default["stages"]], ["acceptance", "verification", "integration"])
+            a, v, i = default["stages"]
+            self.assertEqual([a["optional"], v["optional"], i["optional"]], [False, False, True])
+            self.assertEqual(a["feeds"], v["reads"])
+            self.assertEqual(v["feeds"], i["reads"])
+            self.assertTrue(all(s["route"]["provider"] == "unconfigured" for s in default["stages"]))
+
+            prompt = root / "advice.md"
+            prompt.write_text("Consider the empty cart.", encoding="utf-8")
+            overlay = {
+                "schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1",
+                "add": [{"id": "cart", "kind": "qa-advice/1", "before": "verification",
+                         "reads": ["acceptance.criteria"], "feeds": "verification.advice",
+                         "optional": True, "prompt": prompt.name}],
+            }
+            (root / "recipe.json").write_text(json.dumps(overlay), encoding="utf-8")
+            args = ("--workflow", "recipe.json", "--profiles", "installed-package/1, installed-package/1")
+            first = inspect(*args)
+            self.assertEqual(first, inspect(*args))
+            self.assertEqual(first["qualified_profiles"], ["installed-package/1"])
+            self.assertEqual([s["id"] for s in first["stages"]], ["acceptance", "cart", "verification", "integration"])
+            self.assertEqual(first["stages"][1]["reads"], ["acceptance.criteria"])
+            self.assertEqual(first["stages"][1]["feeds"], ["verification.advice"])
+            self.assertEqual(first["stages"][1]["feed_target"], "verification")
+            self.assertNotEqual(first["effective_recipe_sha256"], default["effective_recipe_sha256"])
+
+            prompt.write_text("Consider a cart with one item.", encoding="utf-8")
+            second = inspect(*args)
+            self.assertEqual(first["overlay_sha256"], second["overlay_sha256"])
+            self.assertNotEqual(first["effective_recipe_sha256"], second["effective_recipe_sha256"])
+            self.assertNotEqual(first["stages"][1]["stage_profile_digest"],
+                                second["stages"][1]["stage_profile_digest"])
+            self.assertEqual([s for s in first["stages"] if s["builtin"]],
+                             [s for s in second["stages"] if s["builtin"]])
+            self.assertEqual(inspect(), default)
 
     def test_valid_overlay_explain_and_preflight_controls(self):
         with tempfile.TemporaryDirectory() as td:

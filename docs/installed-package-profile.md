@@ -2,6 +2,19 @@
 
 `installed-package/1` installs a local, hash-verified Python wheel into a fresh disposable virtual environment outside the candidate checkout and bundle directory, verifies installed distribution provenance and launcher/import origin, runs declared non-shell CLI checks in isolated subprocesses, and cleans up owned processes and temporary roots with durable journaling.
 
+The binder orders checks after their declared dependencies and input producers.
+When multiple checks are ready, the lexicographically lowest ID runs first.
+Each obligation starts a separate run with its own temporary state. A read
+cannot rely on an earlier write performed by a different obligation. Select
+both in the same obligation and declare the writer as a prerequisite. Every
+named input needs a source check and a matching output from that check.
+
+The `checks` list preserves execution order. The `check_ids` inventory stays
+sorted and must include each selected check exactly once. Multiple references
+to a producer require a single execution of that check. Rebind and rerun a
+plan that reads before its prerequisite or has a stale inventory. Dispatch
+and offline verification refuse those plans without rewriting pinned evidence.
+
 ## Prerequisites
 
 - Supported platforms: `darwin`, `linux`

@@ -222,6 +222,245 @@ class OracleV2Tests(unittest.TestCase):
         many_chk["obligations"][2]["check_ids"] = [c["check_id"] for c in many_chk["checks"]]
         self.assertFalse(oracle_preview(self.inv, many_chk, self.pol, self.cat)["valid_for_freeze"])
 
+    def test_prerequisite_ties_use_the_lowest_ready_id_and_preserve_the_inventory(self):
+        obligation = next(o for o in self.draft["obligations"] if o["obligation_id"] == "OBL-INT-B")
+        self.draft["obligations"] = [obligation]
+        low, middle, high = sorted(obligation["check_ids"])
+        by_id = {c["check_id"]: c for c in self.draft["checks"]}
+        # A repeated edge is still one prerequisite, never two executions.
+        by_id[low]["depends_on"] = [middle, middle]
+        for order in ((low, middle, high), (high, middle, low), (middle, high, low)):
+            with self.subTest(order=order):
+                obligation["check_ids"] = list(order)
+                preview = oracle_preview(self.inv, self.draft, self.pol, self.cat)
+                self.assertTrue(preview["valid_for_freeze"], preview["refusals"])
+                approval = dict(self.app, design_sha256=preview["design_sha256"])
+                raw, ack = oracle_freeze(self.inv, self.draft, approval, self.pol, self.cat)
+                _, bound, _ = bind_plan(raw, ack["oracle_sha256"], "OBL-INT-B", "integrated_feature",
+                                        "pre_merge", "ordering", {"source_qualified": False}, "fixture-double/1")
+                self.assertEqual(bound["check_ids"], [low, middle, high])
+                self.assertEqual([c["id"] for c in bound["checks"]], [middle, low, high])
+
+    def test_incomplete_input_declarations_are_refused_at_preview(self):
+        for field, value in (("inputs", None), ("inputs", [{"name": "saved", "type": "string"}]),
+                             ("inputs", [{"name": "saved", "type": "string", "source_check_id": None}]),
+                             ("depends_on", None)):
+            with self.subTest(field=field, value=value):
+                draft = copy.deepcopy(self.draft)
+                draft["checks"][0][field] = value
+                preview = oracle_preview(self.inv, draft, self.pol, self.cat)
+                self.assertFalse(preview["valid_for_freeze"])
+                self.assertIn("invalid_dependency", {r["code"] for r in preview["refusals"]})
+
+    def test_frozen_check_index_rejects_malformed_or_duplicate_entries(self):
+        raw, _ = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        first = json.loads(raw)["checks"][0]
+        for checks, code in ((None, "invalid_check"), ([None], "invalid_check"),
+                             (["plain text"], "invalid_check"), ([{}], "invalid_id"),
+                             ([{"check_id": []}], "invalid_id"), ([first, first], "duplicate_id")):
+            with self.subTest(code=code, checks=checks):
+                data = json.dumps(dict(json.loads(raw), checks=checks)).encode()
+                with self.assertRaises(QAError) as ctx:
+                    bind_plan(data, sha256_bytes(data), "OBL-INT-B", "integrated_feature",
+                              "pre_merge", "index", {"source_qualified": False}, "fixture-double/1")
+                self.assertEqual(ctx.exception.code, code)
+
+    def test_malformed_selected_check_ids_are_refused_before_binding(self):
+        raw, _ = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        frozen = json.loads(raw)
+        obligation = next(o for o in frozen["obligations"] if o["obligation_id"] == "OBL-INT-B")
+        for refs in (None, "CHK-one", [{}], [[]], [42]):
+            with self.subTest(refs=refs):
+                obligation["check_ids"] = refs
+                data = json.dumps(frozen).encode()
+                with self.assertRaises(QAError) as ctx:
+                    bind_plan(data, sha256_bytes(data), "OBL-INT-B", "integrated_feature",
+                              "pre_merge", "refs", {"source_qualified": False}, "fixture-double/1")
+                self.assertEqual(ctx.exception.code, "invalid_id")
+
+    def test_invalid_dependency_reports_the_declaration_location(self):
+        from qasensei_v2.common import check_prerequisites
+
+        for check, location in ((None, "check"), ({"depends_on": ["CHK-ok", {}]}, "depends_on[1]"),
+                                ({"inputs": [None]}, "inputs[0]"),
+                                ({"inputs": [{}]}, "inputs[0].source_check_id")):
+            with self.subTest(location=location):
+                with self.assertRaises(QAError) as ctx:
+                    check_prerequisites(check)
+                self.assertEqual(ctx.exception.code, "invalid_dependency")
+                self.assertIn(location, str(ctx.exception))
+
+    def test_cross_obligation_prerequisites_must_be_in_the_selected_obligation(self):
+        # A different story already executes the writer. The reader still needs
+        # that writer in its own run, with the same subject and temporary state.
+        writer, reader = "CHK-store-reconnect", "CHK-save-reload"
+        for edge in ("depends_on", "inputs"):
+            with self.subTest(edge=edge):
+                draft = copy.deepcopy(self.draft)
+                obligations = {o["obligation_id"]: o for o in draft["obligations"]}
+                a, b = obligations["OBL-S1-A"], obligations["OBL-S2-B"]
+                draft["obligations"] = [a, b]
+                self.assertEqual(a["check_ids"], [writer])
+                self.assertEqual(b["check_ids"], [reader])
+                checks = {c["check_id"]: c for c in draft["checks"]}
+                if edge == "depends_on":
+                    checks[reader]["depends_on"] = [writer]
+                else:
+                    checks[reader]["inputs"] = [{"name": "saved", "source_check_id": writer, "type": "string"}]
+                    checks[writer]["outputs"] = [{"name": "saved", "type": "string", "consumers": [reader]}]
+
+                split = oracle_preview(self.inv, draft, self.pol, self.cat)
+                self.assertFalse(split["valid_for_freeze"])
+                self.assertIn({"code": "missing_reference", "offending_id": "OBL-S2-B",
+                               "message": f"obligation missing source check {writer} required by {reader}"},
+                              split["refusals"])
+
+                b["check_ids"].append(writer)
+                complete = oracle_preview(self.inv, draft, self.pol, self.cat)
+                self.assertTrue(complete["valid_for_freeze"], complete["refusals"])
+                approval = dict(self.app, design_sha256=complete["design_sha256"])
+                raw, _ = oracle_freeze(self.inv, draft, approval, self.pol, self.cat)
+
+                def bind(data):
+                    return bind_plan(data, sha256_bytes(data), "OBL-S2-B", "story", "pre_merge",
+                                     "local-read", {"source_qualified": False}, "fixture-double/1")[1]
+
+                self.assertEqual([c["id"] for c in bind(raw)["checks"]], [writer, reader])
+                # Earlier frozen explicit edges could pass preview across obligations.
+                frozen = json.loads(raw)
+                selected = next(o for o in frozen["obligations"] if o["obligation_id"] == "OBL-S2-B")
+                selected["check_ids"].remove(writer)
+                with self.assertRaises(QAError) as ctx:
+                    bind(json.dumps(frozen).encode())
+                self.assertEqual(ctx.exception.code, "missing_reference")
+                self.assertEqual(ctx.exception.details["consumer_id"], reader)
+                self.assertEqual(ctx.exception.details["missing_prerequisite_ids"], [writer])
+
+    def test_invalid_or_conflicting_check_ids_refuse_dispatch_before_bundle_creation(self):
+        from qasensei_v2.evidence import run_v2_plan
+
+        raw, ack = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        _, plan, _ = bind_plan(raw, ack["oracle_sha256"], "OBL-INT-B", "integrated_feature",
+                               "pre_merge", "bad-id", {"source_qualified": False}, "fixture-double/1")
+        first = plan["checks"][0]
+        self.assertEqual(first["id"], first["check_id"])
+        invalid = ["plain text", dict(first, check_id="CHK-other"), dict(first, id=None), plan["checks"][1]]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            for index, replacement in enumerate(invalid):
+                with self.subTest(case=index):
+                    out = Path(tmp) / f"bundle-{index}"
+                    mutated = copy.deepcopy(plan)
+                    mutated["checks"][0] = replacement
+                    path.write_bytes(json.dumps(mutated).encode())
+                    with self.assertRaises(QAError) as ctx:
+                        run_v2_plan(str(path), sha256_bytes(path.read_bytes()), str(out),
+                                    runner_override=lambda *_: self.fail("unexpected dispatch"))
+                    self.assertEqual(ctx.exception.code, "invalid_plan")
+                    self.assertFalse(out.exists())
+
+    def test_stale_inventory_and_malformed_inputs_refuse_dispatch_and_replay(self):
+        from qasensei_v2.evidence import run_v2_plan, verify_v2_bundle
+
+        raw, ack = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        plan_bytes, plan, _ = bind_plan(raw, ack["oracle_sha256"], "OBL-INT-B", "integrated_feature",
+                                       "pre_merge", "index", {"source_qualified": False}, "fixture-double/1")
+        ids = plan["check_ids"]
+        self.assertEqual(len(ids), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_bytes(plan_bytes)
+            retained = Path(tmp) / "retained"
+            run_v2_plan(str(path), sha256_bytes(plan_bytes), str(retained))
+            verify_v2_bundle(str(retained))
+            mutations = []
+            for inventory in (None, [], ids[:-1], ids + ["CHK-other"], ids + [ids[0]],
+                              [ids[0], ids[0], ids[2]], [ids[0], {}, ids[2]]):
+                mutations.append((dict(plan, check_ids=inventory), "invalid_plan"))
+            mutations.append(({k: v for k, v in plan.items() if k != "check_ids"}, "invalid_plan"))
+            for entry in ({}, {"source_check_id": None}):
+                bad = copy.deepcopy(plan)
+                bad["checks"][-1]["inputs"] = [entry]
+                mutations.append((bad, "invalid_dependency"))
+            for index, (bad, code) in enumerate(mutations):
+                with self.subTest(index=index):
+                    data = json.dumps(bad).encode()
+                    path.write_bytes(data)
+                    out = Path(tmp) / f"bundle-{index}"
+                    with self.assertRaises(QAError) as ctx:
+                        run_v2_plan(str(path), sha256_bytes(data), str(out),
+                                    runner_override=lambda *_: self.fail("unexpected dispatch"))
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertFalse(out.exists())
+                    retained_plan = retained / "plan.json"
+                    retained_plan.write_bytes(data)
+                    with self.assertRaises(QAError) as ctx:
+                        verify_v2_bundle(str(retained))
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertEqual(retained_plan.read_bytes(), data)
+
+    def test_observation_runs_after_its_prerequisites_even_when_it_sorts_first(self):
+        from qasensei_v2.evidence import run_v2_plan
+
+        first, middle, last = "CHK-store-reconnect", "CHK-save-reload", "CHK-restart-survive"
+        checks = {c["check_id"]: c for c in self.draft["checks"]}
+        self.draft["obligations"] = [o for o in self.draft["obligations"]
+                                     if o["obligation_id"] == "OBL-INT-B"]
+        # The consumer sorts before both the explicit predecessor and its input source.
+        checks[last]["depends_on"] = [middle]
+        checks[middle]["inputs"] = [{"name": "saved", "source_check_id": first, "type": "string"}]
+        checks[first]["outputs"] = [{"name": "saved", "type": "string", "consumers": [middle]}]
+        subject = {"kind": "service", "label": "B", "source_qualified": False}
+
+        def bind(raw):
+            return bind_plan(raw, sha256_bytes(raw), "OBL-INT-B", "integrated_feature",
+                             "pre_merge", "delivery", subject, "fixture-double/1")
+
+        def seal():
+            preview = oracle_preview(self.inv, self.draft, self.pol, self.cat)
+            self.assertTrue(preview["valid_for_freeze"], preview["refusals"])
+            approval = {**self.app, "design_sha256": preview["design_sha256"]}
+            return oracle_freeze(self.inv, self.draft, approval, self.pol, self.cat)[0]
+
+        raw = seal()
+        plan_bytes, plan, _ = bind(raw)
+        self.assertEqual([item["id"] for item in plan["checks"]], [first, middle, last])
+        self.assertEqual(bind(raw)[0], plan_bytes)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "plan.json"
+            out = Path(temp) / "bundle"
+            for a, b in ((0, 1), (1, 2)):
+                bad = copy.deepcopy(plan)
+                bad["checks"][a], bad["checks"][b] = bad["checks"][b], bad["checks"][a]
+                path.write_bytes(json.dumps(bad).encode())
+                with self.assertRaises(QAError) as ctx:
+                    run_v2_plan(str(path), sha256_bytes(path.read_bytes()), str(out),
+                                runner_override=lambda *_: self.fail("must refuse before dispatch"))
+                self.assertEqual(ctx.exception.code, "invalid_dependency_order")
+                self.assertEqual(ctx.exception.details, {
+                    "consumer_id": plan["checks"][b]["id"],
+                    "missing_prerequisite_ids": [plan["checks"][a]["id"]],
+                })
+                self.assertFalse(out.exists())
+
+        # A missing producer must never be pulled into scope without approval.
+        self.draft["obligations"][0]["check_ids"].remove(middle)
+        preview = oracle_preview(self.inv, self.draft, self.pol, self.cat)
+        self.assertIn("missing_reference", {r["code"] for r in preview["refusals"]})
+        for mutation, code in (("missing", "missing_reference"), ("cycle", "dependency_cycle"),
+                               ("duplicate", "duplicate_id")):
+            frozen = json.loads(raw)
+            if mutation == "missing":
+                frozen["obligations"][0]["check_ids"].remove(middle)
+                frozen["obligations"][0].pop("required_check_ids", None)
+            elif mutation == "duplicate":
+                frozen["obligations"][0]["check_ids"].append(first)
+            else:
+                next(c for c in frozen["checks"] if c["check_id"] == first)["depends_on"] = [last]
+            with self.assertRaises(QAError) as ctx:
+                bind(json.dumps(frozen).encode())
+            self.assertEqual(ctx.exception.code, code)
+
     def test_bind_rules_baseline_integration_landed_and_source_separation(self):
         ob, _ = oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
         osha = sha256_bytes(ob)

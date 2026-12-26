@@ -40,6 +40,52 @@ def _transfer_plan(*, faulty=False, required=False, requested=True, reviewed=Tru
 
 
 class FormalLaneTests(unittest.TestCase):
+    def test_accounting_fixture_pairs_each_native_plan_with_one_independent_query(self):
+        from hashlib import sha256
+        from qasensei_v2.common import normalized_sha
+        from qasensei_v2.planner.formal import freeze_formal_plan
+        from qualify_formal_accounting import FIXTURE_PINS, model, solver_query
+
+        for name, fault in (("valid", False), ("missing-credit", True)):
+            with self.subTest(name=name):
+                plan = freeze_formal_plan(model(fault), reviewer="qualification-fixture-only")
+                query = solver_query(fault).encode("ascii")
+                self.assertEqual((normalized_sha(plan), sha256(query).hexdigest()), FIXTURE_PINS[name])
+                other = solver_query(not fault).encode("ascii")
+                self.assertNotEqual(sha256(other).hexdigest(), FIXTURE_PINS[name][1])
+                result = verify_formal_plan(plan, max_states=1000, timeout_seconds=5)
+                self.assertEqual(result["status"], "counterexample" if fault else "proved_under_assumptions")
+                self.assertFalse(result["implementation_proof_claimed"])
+                self.assertFalse(result["replaces_behavioral_qa"])
+                if fault:
+                    sample = result["counterexample"]
+                    before, after = sample["pre_state"], sample["post_state"]
+                    self.assertLessEqual(before["amt"], before["a"])
+                    self.assertGreater(before["amt"], 0)
+                    self.assertNotEqual(after["a"] + after["b"], before["a"] + before["b"])
+                    self.assertEqual(after["a"], before["a"] - before["amt"])
+                    self.assertEqual(after["b"], before["b"])
+
+    def test_accounting_control_refuses_a_different_query_or_inconclusive_solver(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        import qualify_formal_accounting as pilot
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pilot.subprocess, "run") as run:
+            with patch.object(pilot, "solver_query", return_value=pilot.solver_query(True)):
+                with self.assertRaisesRegex(RuntimeError, "different accounting query"):
+                    pilot.solver_check(Path(tmp), "unused", False)
+                run.assert_not_called()
+
+        for output in ("unsat\nunsat\n", "sat\nunknown\n", "sat\n", "sat\nsat\n"):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as tmp:
+                response = subprocess.CompletedProcess([], 0, stdout=output)
+                with patch.object(pilot.subprocess, "run", return_value=response):
+                    with self.assertRaisesRegex(RuntimeError, "solver disagreement"):
+                        pilot.solver_check(Path(tmp), "unused", False)
+
     def test_valid_conservation_proved_and_faulty_returns_counterexample(self):
         valid = _transfer_plan(faulty=False)
         validate_v2("formal-plan", valid)
@@ -207,9 +253,58 @@ class FormalLaneTests(unittest.TestCase):
         self.assertEqual(g_to["exit_code"], 2)
         self.assertTrue(any(r.startswith("formal_required_unknown_timeout:") for r in g_to["reasons"]))
 
+    def test_required_binding_checks_both_sides_and_preserves_optional_history(self):
+        from qasensei_v2.evidence import gate_v2
+
+        report = dict(verdict="passed", evidence_integrity="passed", source_qualified=True,
+                      artifact_match=True, cleanup_status="clean", lineage_status="verified",
+                      conflicts=[], unresolved_obligations=[], optional_captures_status="not_declared",
+                      subject_digest="1" * 64, oracle_sha256="2" * 64)
+        result = verify_formal_plan(_transfer_plan(required=True),
+                                    subject_digest=report["subject_digest"], oracle_sha256=report["oracle_sha256"])
+        expected = {k: result[k] for k in (
+            "plan_id", "criterion_id", "plan_digest", "checker_id", "representation", "required")}
+
+        def check(source, proof):
+            return gate_v2(source, formal_results=[proof], expected_formal_obligations=[expected])
+
+        self.assertEqual(check(report, result)["exit_code"], 0)
+        for key in ("subject_digest", "oracle_sha256"):
+            for value in (None, "", 1, [], "not-a-digest", "f" * 63):
+                with self.subTest(field=key, value=value):
+                    self.assertEqual(check(report, dict(result, **{key: value}))["exit_code"], 2)
+                    self.assertEqual(check(dict(report, **{key: value}), result)["exit_code"], 2)
+                    self.assertEqual(check(dict(report, **{key: value}), dict(result, **{key: value}))["exit_code"], 2)
+            self.assertEqual(check({k: v for k, v in report.items() if k != key}, result)["exit_code"], 2)
+
+        # Old optional standalone results are readable without contributing required coverage.
+        optional = verify_formal_plan(_transfer_plan(required=False))
+        expected.update(required=False, plan_digest=optional["plan_digest"])
+        self.assertEqual(check(report, optional)["exit_code"], 0)
+        self.assertEqual(check(report, dict(optional, oracle_sha256="3" * 64))["exit_code"], 2)
+        for key, label in (("subject_digest", "subject"), ("oracle_sha256", "oracle")):
+            historical = {k: v for k, v in report.items() if k != key}
+            supplied = dict(optional, **{key: report[key]})
+            self.assertEqual(check(historical, optional)["exit_code"], 0)
+            self.assertEqual(check(historical, supplied)["exit_code"], 0)
+            self.assertEqual(check(report, supplied)["exit_code"], 0)
+            for value in (None, "", 0, 0.0, False, 1, [], {}, "bad", "4" * 63):
+                with self.subTest(optional_pin=key, value=value):
+                    malformed_report = dict(report, **{key: value})
+                    malformed_result = dict(optional, **{key: value})
+                    for source, proof in (
+                        (malformed_report, optional), (malformed_report, supplied),
+                        (historical, malformed_result), (report, malformed_result),
+                        (malformed_report, malformed_result),
+                    ):
+                        held = check(source, proof)
+                        self.assertEqual(held["exit_code"], 2)
+                        self.assertIn(f"formal_{label}_mismatch:{optional['plan_id']}", held["reasons"])
+
     def test_public_cli_reconciles_two_frozen_required_formal_obligations_strictly(self):
         """Round-2 P0-2: freeze 2 required formal obligations via public CLI & test all negative controls."""
         import json
+        import os
         import subprocess
         import sys
         import tempfile
@@ -224,7 +319,8 @@ class FormalLaneTests(unittest.TestCase):
             from tests.test_oracle_compiler import _build_stage_chain, _load, NOTES_V2
 
         repo_root = Path(__file__).resolve().parent.parent
-        cli = [sys.executable, str(repo_root / "qasensei.py")]
+        installed = os.environ.get("QA_SENSEI_CLI")
+        cli = [installed] if installed else [sys.executable, str(repo_root / "qasensei.py")]
 
         def _run(args):
             return subprocess.run(cli + args, capture_output=True, text=True)
@@ -379,6 +475,32 @@ class FormalLaneTests(unittest.TestCase):
                 self.assertEqual(g.returncode, 2, f"{label}: {g.stdout}")
                 self.assertIn(expected_prefix, json.loads(g.stdout)["reasons"], label)
 
+            # Omit a pin or both on just one of the two real checker results.
+            for missing in (("subject_digest",), ("oracle_sha256",), ("subject_digest", "oracle_sha256")):
+                with self.subTest(missing=missing):
+                    unbound = t / ("fr2-missing-" + "-".join(missing) + ".json")
+                    args = ["formal-check", "--plan", str(t / "fp2.json"), "--out", str(unbound)]
+                    if "subject_digest" not in missing:
+                        args.extend(["--subject-digest", subj_digest])
+                    if "oracle_sha256" not in missing:
+                        args.extend(["--oracle-sha256", oracle_sha])
+                    generated = _run(args)
+                    self.assertEqual(generated.returncode, 0, generated.stderr + generated.stdout)
+                    emitted = json.loads(unbound.read_bytes())
+                    self.assertEqual(emitted["status"], fr2_obj["status"])
+                    self.assertEqual(emitted["plan_digest"], fr2_obj["plan_digest"])
+                    for field in ("subject_digest", "oracle_sha256"):
+                        if field in missing:
+                            self.assertNotIn(field, emitted)
+                        else:
+                            self.assertEqual(emitted[field], fr2_obj[field])
+                    g = _gate(t / "pass_exp.json", ["--formal-result", str(t / "fr1.json"),
+                                                      "--formal-result", str(unbound)])
+                    self.assertEqual(g.returncode, 2, g.stdout)
+                    for key in missing:
+                        label = "subject" if key == "subject_digest" else "oracle"
+                        self.assertIn(f"formal_{label}_mismatch:FP-monotone-2", json.loads(g.stdout)["reasons"])
+
             # 6. Exact 2-of-2 valid proofs + passing behavior -> exit 0
             g = _gate(t / "pass_exp.json", ["--formal-result", str(t / "fr1.json"), "--formal-result", str(t / "fr2.json")])
             self.assertEqual(g.returncode, 0, g.stdout)
@@ -399,17 +521,33 @@ class FormalLaneTests(unittest.TestCase):
             self.assertEqual(g.returncode, 2, g.stdout)
             self.assertIn("formal_required_no_counterexample_within_bounds:FP-monotone-2", json.loads(g.stdout)["reasons"])
 
-            # 10. Mutating frozen claim invalidates plan_digest and design_sha256
-            fp2_mut = json.loads((t / "fp2_draft.json").read_bytes())
-            fp2_mut["claim"] = "n_next >= n"
-            fp2_mut_frozen = freeze_formal_plan(fp2_mut, reviewer="qa-lead")
-            comp_mut = compile_plans_to_native(
-                subject=subj, acceptance_output=acc, verification_output=ver,
-                integration_output=integ,
-                formal_plans=[json.loads((t / "fp1.json").read_bytes()), fp2_mut_frozen],
-                catalog=catalog,
-            )
-            self.assertNotEqual(comp_mut["compile_manifest"]["design_sha256"], manifest["design_sha256"])
+            # 10. Independently change one dimension at a time, keeping all behavior fixed.
+            from qasensei_v2.oracle import oracle_freeze, oracle_preview
+            for field, value in (
+                ("claim", "n_next >= n"),
+                ("assumptions", ["inc >= 1"]),
+                ("variables", {**fp2_draft["variables"], "n": {"min": 0, "max": 5}}),
+            ):
+                with self.subTest(field=field):
+                    changed = freeze_formal_plan({**fp2_draft, field: value}, reviewer="qa-lead")
+                    self.assertNotEqual(normalized_sha(changed), fr2_obj["plan_digest"])
+                    updated = compile_plans_to_native(
+                        subject=subj, acceptance_output=acc, verification_output=ver, integration_output=integ,
+                        formal_plans=[json.loads((t / "fp1.json").read_bytes()), changed], catalog=catalog,
+                    )
+                    design = updated["compile_manifest"]["design_sha256"]
+                    self.assertNotEqual(design, manifest["design_sha256"])
+                    with self.assertRaises(QAError) as stale:
+                        oracle_freeze(updated["inventory"], updated["draft"], approval, policy=policy, catalog=catalog)
+                    self.assertEqual(stale.exception.code, "approval_digest_mismatch")
+                    revised = oracle_preview(updated["inventory"], updated["draft"], policy=policy, catalog=catalog)
+                    self.assertTrue(revised["valid_for_freeze"])
+                    self.assertNotEqual(revised["design_sha256"], preview["design_sha256"])
+                    test_approval = {**approval, "design_sha256": revised["design_sha256"],
+                                     "approval_ref": "fixture-only-" + field}
+                    _, new_ack = oracle_freeze(updated["inventory"], updated["draft"], test_approval,
+                                               policy=policy, catalog=catalog)
+                    self.assertNotEqual(new_ack["oracle_sha256"], oracle_sha)
 
             # 11. Optional formal obligation (required=False) omitted -> exit 0
             fp_opt = _transfer_plan(faulty=False, required=False, reviewed=False)
