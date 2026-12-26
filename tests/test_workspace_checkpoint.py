@@ -1,8 +1,6 @@
 """Comprehensive tests for QA-Sensei durable checkpoint workspace binding (#65).
 
-Validates alignment with Manager #124 (`1.0.0`, layout `1`, commit
-`bf936723402630a60f0321dff69dc9d5fb17d28f`, fixture manifest SHA-256
-`584dc8d27c5d8ce72bed08627381fc5aaebee57e47be092ccd1ebe33d7e5f075`).
+The shared vector is pinned to the merged Manager #124 contract.
 """
 from __future__ import annotations
 
@@ -291,6 +289,24 @@ def _find_installed_cli() -> str | None:
 
 
 class WorkspaceContractAlignmentTests(unittest.TestCase):
+    def test_manager_golden_namespace_collision(self):
+        self.assertEqual((ws.CONTRACT_VERSION, ws.WORKSPACE_LAYOUT_VERSION), ("1.0.0", 1))
+        self.assertEqual(ws.PINNED_CONTRACT_COMMIT, "1ce904f3471917408730f88abbf3dc196a73770b")
+        self.assertEqual(ws.PINNED_FIXTURE_MANIFEST_SHA256,
+                         "5af54ac7cc1795439a9379892eb1add813ba78fc6784bcf37a017dd4b5ebb3dd")
+        raw = (REPO_ROOT / "fixtures/workspace-v1/invalid/checkpoint-namespace-collision.json").read_bytes()
+        self.assertEqual(sha256_bytes(raw), "08e91e6ecfd5583b022a5103751c61fb5f56ffc7b66b350cfdcb82d57a08881c")
+        collision = json.loads(raw)
+        with self.assertRaises(QAError) as caught:
+            ws.validate_checkpoint(collision)
+        self.assertEqual(caught.exception.code, "run_namespace_collision")
+
+        # Only this field differs from the Manager row in valid/checkpoints-four-products.json.
+        valid = dict(collision, run_namespace=ws.derive_run_namespace(
+            collision["run_id"], collision["repository_id"]))
+        self.assertEqual(normalized_sha(valid), "0bab66b2bbcea3630e6ec07793bc86513331c13378ed288b98777b74a2aa2e0a")
+        self.assertEqual(ws.validate_checkpoint(valid), valid)
+
     def test_root_resolution_precedence_and_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
