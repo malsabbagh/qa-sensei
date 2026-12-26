@@ -215,7 +215,7 @@ def _fake_transport(calls: list[dict], *, fail_stage: str | None = None, authori
                     "applicability": "applicable",
                     "not_applicable_reason": None,
                     "parent_artifact_digest": inp["parent_artifact_digest"],
-                    "stage_scope": "both",
+                    "stage_scope": "pre_merge",
                     "components": ["ledger-cli", "json-store"],
                     "setup_steps": ["init temp store"],
                     "scenarios": [

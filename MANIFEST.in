@@ -48,4 +48,5 @@ recursive-include fixtures/architecture *.json
 recursive-include qasensei_v2/architecture *.schema.json
 include tests/test_architecture.py tests/qualify_architecture.py
 include tests/test_workspace_checkpoint.py
+include fixtures/workspace-v1/invalid/checkpoint-namespace-collision.json
 include tests/qualify_checkpoint_workspace.py

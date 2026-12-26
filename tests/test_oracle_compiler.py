@@ -308,14 +308,15 @@ class OracleCompilerTests(unittest.TestCase):
             parent_artifact_digest=acc["artifact_digest"],
         )
 
-        def make_integ(assertion_text, *, profile="fixture-double/1", sc_stage="pre_merge", action="assert_persisted"):
+        def make_integ(assertion_text, *, profile="fixture-double/1", sc_stage="pre_merge",
+                       action="assert_persisted", missing_restart=False):
             payload = {
                 "schema": "sensei.qa.integration-plan/1.0",
                 "story_id": ver_payload["story_id"],
                 "applicability": "applicable",
                 "not_applicable_reason": None,
                 "parent_artifact_digest": ver["artifact_digest"],
-                "stage_scope": "both" if sc_stage == "landed" else "pre_merge",
+                "stage_scope": sc_stage,
                 "components": ["cli", "datastore"],
                 "setup_steps": ["prepare isolated datastore"],
                 "scenarios": [{
@@ -339,6 +340,13 @@ class OracleCompilerTests(unittest.TestCase):
                 }],
                 "cleanup_steps": ["remove temp datastore"],
             }
+            if missing_restart:
+                from copy import deepcopy
+                payload["stage_scope"] = "both"
+                landed = deepcopy(payload["scenarios"][0])
+                landed.update(stage="landed", scenario_id="landed")
+                landed["steps"].pop(1)
+                payload["scenarios"].append(landed)
             return build_stage_output(
                 stage="integration",
                 request_id=f"req-i-{normalized_sha(payload)[:6]}",
@@ -355,6 +363,29 @@ class OracleCompilerTests(unittest.TestCase):
                 parent_artifact_digest=ver["artifact_digest"],
             )
 
+        with self.assertRaises(QAError) as missing_landing:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=make_integ("stored_total_cents == 875 after restart"),
+                catalog=catalog, require_landed_scenario=True,
+            )
+        self.assertEqual(missing_landing.exception.code, "missing_landed_scenario")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cli = [sys.executable, str(Path(__file__).resolve().parents[1] / "qasensei.py"),
+                   "compile-oracle", "--require-landed", "--out-dir", str(folder / "out")]
+            for name, value in (
+                ("subject", subj), ("acceptance", acc), ("verification", ver),
+                ("catalog", catalog),
+                ("integration", make_integ("stored_total_cents == 875 after restart")),
+            ):
+                path = folder / f"{name}.json"
+                path.write_bytes(canon(value))
+                cli.extend([f"--{name}", str(path)])
+            refused = subprocess.run(cli, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("missing_landed_scenario", refused.stdout + refused.stderr)
+            self.assertFalse((folder / "out" / "compile-manifest.json").exists())
         c1 = compile_plans_to_native(
             subject=subj, acceptance_output=acc, verification_output=ver,
             integration_output=make_integ("stored_total_cents == 875 after restart"),
@@ -385,6 +416,14 @@ class OracleCompilerTests(unittest.TestCase):
             oracle_freeze(c2["inventory"], c2["draft"], app1, policy=policy, catalog=catalog)
         self.assertEqual(ctx.exception.code, "approval_digest_mismatch")
 
+        # A correctly hashed envelope can still contain an incomplete landed scenario.
+        with self.assertRaises(QAError) as held:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=make_integ("persistence", missing_restart=True), catalog=catalog,
+            )
+        self.assertEqual(held.exception.code, "missing_restart_control")
+
         # Landed scenario produces separate landed obligation
         c_landed = compile_plans_to_native(
             subject=subj, acceptance_output=acc, verification_output=ver,
@@ -394,6 +433,15 @@ class OracleCompilerTests(unittest.TestCase):
         obl_stages = {o["obligation_id"]: o["stage"] for o in c_landed["draft"]["obligations"]}
         self.assertIn("landed", obl_stages.values())
         self.assertIn("pre_merge", obl_stages.values())
+
+        with self.assertRaises(QAError) as missing_pre:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=make_integ("landed persistence verified", sc_stage="landed"),
+                catalog=catalog, require_landed_scenario=True,
+            )
+        self.assertEqual(missing_pre.exception.code, "missing_landed_scenario")
+        self.assertIn("pre_merge", str(missing_pre.exception))
 
         # Unrepresentable profile fails closed
         with self.assertRaises(QAError) as ctx_unrep:
@@ -441,6 +489,24 @@ class OracleCompilerTests(unittest.TestCase):
                 catalog=catalog,
             )
         self.assertEqual(ctx_na.exception.code, "unresolved_integration_obligations")
+
+        # A correctly linked envelope cannot omit the entire persistence obligation.
+        ver_payload = dict(ver_payload, boundary_obligations=["persist_across_restart", "lookup"])
+        ver = build_stage_output(
+            stage="verification", request_id="req-v-split", operation_id="op-int", attempt_id="att-v-split",
+            subject=subj, projected_input={"story_id": ver_payload["story_id"]},
+            sanitized_input_digest=normalized_sha(ver_payload), prompt_version="verification-designer/1.0",
+            route=ver_base["route"], status="completed", payload_schema=VERIFICATION_PLAN_SCHEMA,
+            payload=ver_payload, parent_artifact_digest=acc["artifact_digest"],
+        )
+        with self.assertRaises(QAError) as dropped:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=make_integ("lookup", action="assert_json"), catalog=catalog,
+            )
+        self.assertEqual(dropped.exception.code, "unresolved_integration_obligations")
+        self.assertIn("persist_across_restart", str(dropped.exception))
+
 
     def test_omitted_integration_refused_with_boundary_obligations_and_risk_selection_flows(self):
         """Round-2 P0-1: missing IntegrationPlan refuses when boundary_obligations exist; #60 risk flows."""
