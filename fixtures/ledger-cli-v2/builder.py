@@ -254,10 +254,40 @@ def build_ledger_git_repo_and_wheel(
     diff_bytes = subprocess.check_output(["git", "-C", str(rpath), "diff", base_commit, commit_sha], env=env)
     diff_sha = hashlib.sha256(diff_bytes).hexdigest()
 
-    wheel_path, lock_path = build_ledger_wheel(dist_dir, variant=variant, dist_name=dist_name, version=version)
+    # Build the deterministic wheel directly from the committed git repo files (RS-F0B2FF).
+    out_path = Path(dist_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    wheel_name = f"{norm_name}-{version}-py3-none-any.whl"
+    wheel_path = out_path / wheel_name
+    dist_info = f"{norm_name}-{version}.dist-info"
+    init_bytes = subprocess.check_output(["git", "-C", str(rpath), "show", f"{commit_sha}:{norm_name}/__init__.py"], env=env)
+    cli_bytes = subprocess.check_output(["git", "-C", str(rpath), "show", f"{commit_sha}:{norm_name}/cli.py"], env=env)
+    files = {
+        f"{norm_name}/__init__.py": init_bytes,
+        f"{norm_name}/cli.py": cli_bytes,
+        f"{dist_info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: {version}\n"
+        ).encode("utf-8"),
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: qasensei-ledger-builder\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ).encode("utf-8"),
+        f"{dist_info}/entry_points.txt": (
+            f"[console_scripts]\n{dist_name} = {norm_name}:main\n"
+        ).encode("utf-8"),
+    }
+    record_lines = [f"{name},{_record_digest(data)}" for name, data in sorted(files.items())]
+    record_lines.append(f"{dist_info}/RECORD,,")
+    files[f"{dist_info}/RECORD"] = ("\n".join(record_lines) + "\n").encode("utf-8")
+    with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in sorted(files.items()):
+            zi = zipfile.ZipInfo(name, date_time=FIXED_ZIP_TIME)
+            zi.external_attr = 0o644 << 16
+            zf.writestr(zi, data)
     wheel_raw = wheel_path.read_bytes()
     wheel_sha = hashlib.sha256(wheel_raw).hexdigest()
     wheel_size = len(wheel_raw)
+    lock_path = out_path / "requirements.lock"
+    lock_path.write_text(f"{dist_name}=={version} --hash=sha256:{wheel_sha}\n", encoding="utf-8")
 
     recipe_sha = hashlib.sha256(f"qasensei-ledger-builder:{variant}:{version}".encode("utf-8")).hexdigest()
     materials_sha = hashlib.sha256(f"{commit_sha}:{tree_sha}:{lock_path.read_text(encoding='utf-8')}".encode("utf-8")).hexdigest()

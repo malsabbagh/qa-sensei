@@ -662,6 +662,21 @@ def compile_plans_to_native(
             if crit_to_checks_map.get(cid)
         ]
 
+    # Ensure #60 risk deprioritization never leaves a criterion with zero coverage (RS-053807).
+    if risk_deprioritized_decisions:
+        deprioritized_cids = {
+            cid
+            for dec in risk_deprioritized_decisions
+            for cid in (dec.get("criterion_ids") or [])
+        }
+        uncovered = sorted(cid for cid in deprioritized_cids if not crit_to_checks_map.get(cid))
+        if uncovered:
+            raise QAError(
+                f"risk selection removed sole check coverage for criteria: {uncovered}",
+                code="unresolved_criterion_after_risk_selection",
+                details={"criteria": uncovered},
+            )
+
     obl_id = obligation_id or _sanitize_id(f"OBL-{story_id}-{stage}", "OBL")
     primary_check_ids = sorted(set(all_check_ids) - set(landed_check_ids)) if landed_check_ids else sorted(all_check_ids)
     primary_required_ids = sorted(set(required_check_ids) - set(landed_check_ids)) if landed_check_ids else sorted(required_check_ids)

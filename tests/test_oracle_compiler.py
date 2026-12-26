@@ -591,6 +591,47 @@ class OracleCompilerTests(unittest.TestCase):
         self.assertNotIn("CHK-opt-low", cids)
         self.assertTrue(any(d.get("kind") == "risk_deprioritized_optional" and d.get("check_id") == "CHK-opt-low" for d in compiled_risk["draft"]["decisions"]))
 
+        # Deprioritizing the sole check covering a criterion must refuse (RS-053807)
+        acc_two = build_stage_output(
+            stage="acceptance", request_id="req-a-2c", operation_id="op-2c", attempt_id="att-a-2c",
+            subject=subj, projected_input={"story_id": vp["story_id"]},
+            sanitized_input_digest=normalized_sha(acc["payload"]), prompt_version="acceptance-analyst/1.0",
+            route=acc["route"], status="completed", payload_schema=acc["payload"]["schema"],
+            payload={
+                **acc["payload"],
+                "criteria": list(acc["payload"]["criteria"]) + [{
+                    **acc["payload"]["criteria"][0],
+                    "criterion_id": "C-sole-opt",
+                }],
+            },
+        )
+        vp_sole = dict(ver_base["payload"])
+        vp_sole["parent_artifact_digest"] = acc_two["artifact_digest"]
+        vp_sole["boundary_obligations"] = []
+        opt_sole = dict(vp_sole["checks"][0])
+        opt_sole["check_id"] = "CHK-sole-opt"
+        opt_sole["criterion_ids"] = ["C-sole-opt"]
+        opt_sole["proof_tier"] = "optional"
+        vp_sole["checks"] = list(vp_sole["checks"]) + [opt_sole]
+        ver_sole = build_stage_output(
+            stage="verification", request_id="req-v-2c", operation_id="op-2c", attempt_id="att-v-2c",
+            subject=subj, projected_input={"story_id": vp["story_id"]},
+            sanitized_input_digest=normalized_sha(vp_sole), prompt_version="verification-designer/1.0",
+            route=ver_base["route"], status="completed", payload_schema=vp_sole["schema"],
+            payload=vp_sole, parent_artifact_digest=acc_two["artifact_digest"],
+        )
+        with self.assertRaises(QAError) as ctx_sole:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc_two, verification_output=ver_sole,
+                risk_selection={
+                    "schema": "sensei.qa.risk-selection/1.0",
+                    "status": "selected",
+                    "deprioritized_optional": [{"check_id": "CHK-sole-opt", "reason": "budget"}],
+                },
+                catalog=catalog,
+            )
+        self.assertEqual(ctx_sole.exception.code, "unresolved_criterion_after_risk_selection")
+
         # No boundary obligations + legitimate not_applicable with reason remains allowed
         vp_no_b = dict(ver_base["payload"])
         vp_no_b["boundary_obligations"] = []

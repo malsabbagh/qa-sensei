@@ -1800,9 +1800,9 @@ def _extract_expected_formal_obligations(
         return list(expected_formal_obligations), errors
     if isinstance(report_or_export.get("formal_obligations"), list) and report_or_export["formal_obligations"]:
         # Never trust self-declared formal_obligations inside an export/report without
-        # a caller-verified frozen oracle or expected_formal_obligations set (RS-4DE7F5).
+        # a caller-verified frozen oracle or expected_formal_obligations set (RS-4DE7F5 / RS-D5C067).
         errors.append("formal_expected_obligations_untrusted")
-        return list(report_or_export["formal_obligations"]), errors
+        return None, errors
     return None, errors
 
 
