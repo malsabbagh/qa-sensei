@@ -35,6 +35,56 @@ _DESCRIPTOR_FNS = {}
 _RUNNERS = {}
 
 
+def validate_required_observations(spec, expected, observed):
+    """Fail-closed validation of required observations declared on a check or integration plan.
+
+    Returns `(ok: bool, status: str, reason: str | None)`.
+    - Never silently passes when required keys are missing, omitted, or None.
+    - Distinguishes missing/omitted required keys (`missing_required_observation`)
+      from present-but-mismatched values (`expected_mismatch`).
+    - When a required check declares `setup.required_observations` or
+      `setup.boundary_assertions`, empty `expected` or empty `observed` fails closed
+      as `incomplete` / `missing_required_observation`.
+    """
+    from ..common import canon_no_lf
+
+    setup = spec.get("setup") if isinstance(spec.get("setup"), dict) else {}
+    req_obs = setup.get("required_observations")
+    boundary_assertions = setup.get("boundary_assertions")
+    is_required = bool(spec.get("required", True))
+    has_boundaries = isinstance(boundary_assertions, list) and len(boundary_assertions) > 0
+
+    if not isinstance(observed, dict):
+        return False, "failed", "missing_required_observation"
+
+    if req_obs is not None:
+        if not isinstance(req_obs, list) or not req_obs or not all(
+            isinstance(k, str) and bool(k.strip()) for k in req_obs
+        ):
+            return False, "blocked", "invalid_required_observations"
+        for key in req_obs:
+            if key not in observed or observed[key] is None:
+                return False, "failed", "missing_required_observation"
+
+    if is_required and has_boundaries and not observed:
+        return False, "blocked", "missing_required_observation"
+
+    if not isinstance(expected, dict):
+        return False, "blocked", "missing_required_observation"
+
+    if is_required and not expected and (has_boundaries or bool(req_obs)):
+        return False, "blocked", "missing_required_observation"
+
+    if expected:
+        missing_keys = [k for k in expected.keys() if k not in observed]
+        if missing_keys:
+            return False, "failed", "missing_required_observation"
+        if canon_no_lf(observed) != canon_no_lf(expected):
+            return False, "failed", "expected_mismatch"
+
+    return True, "passed", None
+
+
 def register_profile(profile_id, descriptor, runner=None, *, descriptor_fn=None):
     """Register or replace a profile descriptor and optional runner callable."""
     if not isinstance(profile_id, str) or not profile_id:
@@ -212,4 +262,5 @@ __all__ = [
     "discover_profiles",
     "get_profile_runner",
     "register_profile",
+    "validate_required_observations",
 ]

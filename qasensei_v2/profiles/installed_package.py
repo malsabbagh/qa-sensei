@@ -904,6 +904,8 @@ def _write_log(evidence_dir, raw_bytes, suffix):
 
 
 def _compute_verdict(check_receipts, cleanup_status):
+    if not check_receipts:
+        return "incomplete"
     required = [c for c in check_receipts if c["required"]]
     if any(c["status"] == "failed" for c in required):
         return "failed"
@@ -945,6 +947,9 @@ def _make_check_receipt(
 ):
     if len(canon_no_lf([observed, effects])) > OBS_CAP:
         observed = {"_truncated": True}
+        if status == "passed":
+            status = "blocked"
+            reason = "observation_truncated"
     if len(stdout_bytes) + len(stderr_bytes) > CAP:
         keep_err = min(len(stderr_bytes), CAP // 4)
         stderr_bytes = stderr_bytes[:keep_err]
@@ -1513,11 +1518,15 @@ def run_installed_package_plan(plan, bundle_dir, captures_dir=None):
                                 observed = {"observations": observations}
                                 if status == "passed" and seed_id is not None and seed_id == last_id:
                                     status, reason = "failed", "reused_note_id"
-                            if status == "passed" and expected and canon_no_lf(observed) != canon_no_lf(expected):
-                                reported_status = "passed"
-                                status = "failed"
-                                exit_code = 0
-                                reason = "expected_mismatch"
+                            if status == "passed":
+                                from . import validate_required_observations
+
+                                obs_ok, obs_status, obs_reason = validate_required_observations(spec, expected, observed)
+                                if not obs_ok:
+                                    reported_status = "passed" if obs_status == "failed" else reported_status
+                                    status = obs_status
+                                    exit_code = 0 if obs_status == "failed" else exit_code
+                                    reason = obs_reason
 
                             check_receipts.append(
                                 _make_check_receipt(

@@ -29,6 +29,7 @@ from ..common import (
 )
 from ..contracts import validate_v2
 from ..lifecycle import LifecycleError, verify_handle_contract, verify_replacement_transition
+from . import validate_required_observations
 
 PROFILE_ID = "browser-journey/1"
 PROFILE_VERSION = "1.0.0"
@@ -727,6 +728,8 @@ class HttpJourneyDriver:
 
 
 def _compute_verdict(check_receipts, cleanup_status):
+    if not check_receipts:
+        return "incomplete"
     required = [c for c in check_receipts if c["required"]]
     if any(c["status"] == "failed" for c in required):
         return "failed"
@@ -801,6 +804,15 @@ def _settle_resources(check_id, driver, active_ctx, lifecycle, handle, browser_o
             effects.append(obl)
             obligations.append(obl)
     return effects, obligations, browser_ok, service_ok
+
+
+def _apply_observation_check(check, target_expected, observed):
+    obs_ok, obs_status, obs_reason = validate_required_observations(check, target_expected, observed)
+    if obs_ok:
+        return "passed", "passed", 0, None
+    if obs_status == "failed":
+        return "failed", "passed", 0, obs_reason
+    return obs_status, obs_status, None, obs_reason
 
 
 def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, capture_state):
@@ -907,10 +919,7 @@ def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, cap
         steps_log.append({"step": "reload", "ok": True})
         if not include_replace:
             observed = {"found": True, "same_id": True, "text": reload_res.get("text")}
-            if expected and canon_no_lf(observed) != canon_no_lf(expected):
-                status, reported_status, exit_code, reason = "failed", "passed", 0, "expected_mismatch"
-            else:
-                status, reported_status, exit_code, reason = "passed", "passed", 0, None
+            status, reported_status, exit_code, reason = _apply_observation_check(check, target_expected, observed)
             return
         if getattr(driver, "behavior", None) == "interrupt_before_replace":
             raise DriverError("interrupted before service replacement", code="interrupted")
@@ -946,14 +955,15 @@ def _execute_single_journey(check, plan, *, lifecycle, driver, captures_dir, cap
             reason = _sanitize_text(reopen_res["error"], extra_secrets)
             steps_log.append({"step": "reopen", "ok": False, "reason": reason})
             return
+        if "found" not in reopen_res or "same_id" not in reopen_res or (reopen_res.get("found") is True and "text" not in reopen_res):
+            observed = {}
+            status, reported_status, exit_code, reason = "failed", "passed", 0, "missing_required_observation"
+            steps_log.append({"step": "reopen", "ok": False, "reason": reason})
+            return
         observed = _reopen_obs(reopen_res)
         capture("reopen_lookup", "reopen")
-        if canon_no_lf(observed) == canon_no_lf(target_expected):
-            status, reported_status, exit_code, reason = "passed", "passed", 0, None
-            steps_log.append({"step": "reopen", "ok": True})
-        else:
-            status, reported_status, exit_code, reason = "failed", "passed", 0, "expected_mismatch"
-            steps_log.append({"step": "reopen", "ok": False, "reason": reason})
+        status, reported_status, exit_code, reason = _apply_observation_check(check, target_expected, observed)
+        steps_log.append({"step": "reopen", "ok": status == "passed", **({} if status == "passed" else {"reason": reason})})
 
     try:
         _run_steps()

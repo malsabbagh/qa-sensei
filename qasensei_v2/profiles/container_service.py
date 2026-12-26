@@ -2348,6 +2348,8 @@ def _write_evidence(evidence_dir, raw_bytes, suffix):
 
 
 def _compute_verdict(checks, cleanup_status):
+    if not checks:
+        return "incomplete"
     if any(c["status"] == "failed" and c["required"] for c in checks):
         return "failed"
     if any(c["status"] != "passed" and c["required"] for c in checks):
@@ -2437,6 +2439,7 @@ def run_container_service_plan(plan, bundle_dir, captures_dir=None, *, engine=No
             reason = getattr(start_error, "code", "service_start_failed")
         else:
             kind = setup.get("container_check") or check_id
+            obs_override_reason = None
             if kind in ("C-store", "CHK-store-reconnect") or "store" in kind.lower():
                 res = controller.run_c_store(handle, note_text=str(expected.get("body", expected.get("text", "c-store-note"))), deadline_monotonic=deadline)
                 if "found_after_reconnect" in expected:
@@ -2451,26 +2454,39 @@ def run_container_service_plan(plan, bundle_dir, captures_dir=None, *, engine=No
                         "same_id": res["same_id"],
                         "text": res["text"],
                     }
+                    if not res.get("reconnect_verified") and expected.get("found") is True:
+                        obs_override_reason = "incomplete_c_store_observation"
             elif kind in ("C-restart", "CHK-restart-survive") or "restart" in kind.lower():
                 note_id = f"crestart-{uuid.uuid4().hex[:12]}"
                 text = str(expected.get("text", expected.get("body", "persistent-note-body")))
-                engine.probe_http(
+                write_r = engine.probe_http(
                     f"{handle['origin']}/api/notes",
                     method="POST",
                     payload={"id": note_id, "title": "C-restart", "text": text},
                     budget_seconds=_remaining(deadline, budgets["assertions_seconds"], phase="c_restart_write"),
                 )
-                handle = controller.replace_service(handle, deadline_monotonic=deadline)
-                after = engine.probe_http(
-                    f"{handle['origin']}/api/notes/{note_id}",
-                    budget_seconds=_remaining(deadline, budgets["assertions_seconds"], phase="c_restart_read"),
+                write_ok = (
+                    write_r["status"] in (200, 201)
+                    and (write_r.get("json") or {}).get("id") == note_id
                 )
-                aj = after.get("json") or {}
-                observed = {
-                    "found": bool(after["status"] == 200 and aj.get("found") is True),
-                    "same_id": bool(after["status"] == 200 and aj.get("same_id") is True),
-                    "text": aj.get("text") if after["status"] == 200 else None,
-                }
+                if not write_ok:
+                    status = "failed"
+                    reported_status = "passed"
+                    exit_code = 0
+                    reason = "missing_required_observation"
+                    observed = {}
+                else:
+                    handle = controller.replace_service(handle, deadline_monotonic=deadline)
+                    after = engine.probe_http(
+                        f"{handle['origin']}/api/notes/{note_id}",
+                        budget_seconds=_remaining(deadline, budgets["assertions_seconds"], phase="c_restart_read"),
+                    )
+                    aj = after.get("json") or {}
+                    observed = {
+                        "found": bool(after["status"] == 200 and aj.get("found") is True),
+                        "same_id": bool(after["status"] == 200 and aj.get("same_id") is True),
+                        "text": aj.get("text") if after["status"] == 200 else None,
+                    }
             else:
                 note_id = f"csave-{uuid.uuid4().hex[:12]}"
                 text = str(expected.get("text", expected.get("body_after_reload", "saved-note-body")))
@@ -2488,9 +2504,11 @@ def run_container_service_plan(plan, bundle_dir, captures_dir=None, *, engine=No
                 if "body_after_reload" in expected:
                     observed = {
                         "body_after_reload": rj.get("text") if read_r["status"] == 200 else None,
-                        "confirmation_text": (write_r.get("json") or {}).get("status", "Saved"),
+                        "confirmation_text": (write_r.get("json") or {}).get("status"),
                         "stable_id": bool(read_r["status"] == 200 and rj.get("same_id") is True),
                     }
+                    if write_r["status"] not in (200, 201):
+                        obs_override_reason = "missing_required_observation"
                 else:
                     observed = {
                         "found": bool(read_r["status"] == 200 and rj.get("found") is True),
@@ -2498,11 +2516,20 @@ def run_container_service_plan(plan, bundle_dir, captures_dir=None, *, engine=No
                         "text": rj.get("text") if read_r["status"] == 200 else None,
                     }
 
-            if canon_no_lf(observed) != canon_no_lf(expected):
-                status = "failed"
-                reported_status = "passed"
-                exit_code = 0
-                reason = "expected_mismatch"
+            if status == "passed":
+                from . import validate_required_observations
+
+                obs_ok, obs_status, obs_reason = validate_required_observations(check, expected, observed)
+                if not obs_ok:
+                    status = obs_status
+                    reported_status = "passed" if obs_status == "failed" else reported_status
+                    exit_code = 0 if obs_status == "failed" else exit_code
+                    reason = obs_reason
+                elif obs_override_reason is not None:
+                    status = "failed"
+                    reported_status = "passed"
+                    exit_code = 0
+                    reason = obs_override_reason
 
         stdout_file = _write_evidence(
             evidence_dir,

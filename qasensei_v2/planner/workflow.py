@@ -16,6 +16,7 @@ Implements:
 from __future__ import annotations
 
 from copy import deepcopy
+import os
 from pathlib import Path
 import re
 import stat
@@ -24,11 +25,18 @@ from typing import Any, Callable
 from ..common import (
     CAP,
     QAError,
+    S64,
     canon,
+    check_path_no_symlink,
     ensure_dir_0700,
+    fsync_dir,
     loads_strict,
     normalized_sha,
+    now_iso,
+    read_regular,
+    safe_rel,
     sha256_bytes,
+    write_atomic,
     write_exclusive,
 )
 from .acceptance import (
@@ -68,6 +76,8 @@ DEFAULT_RECIPE_ID = "qa-default/1"
 WORKFLOW_OVERLAY_SCHEMA = "sensei.qa.workflow-overlay/1.0"
 WORKFLOW_PLAN_SCHEMA = "sensei.qa.workflow-plan/1.0"
 WORKFLOW_MANIFEST_SCHEMA = "sensei.qa.workflow-manifest/1.0"
+STAGE_MANIFEST_SCHEMA = "sensei.qa.planner-stage-manifest/1.0"
+STAGE_MANIFEST_STATUSES = ("completed", "held", "skipped_optional")
 ADVICE_SCHEMA = "sensei.qa.advice/1.0"
 ADVICE_KIND = "qa-advice/1"
 ADVICE_PROMPT_VERSION = "qa-advice/1.0"
@@ -78,6 +88,23 @@ ALLOWED_SPECIALIST_ROLES = ("qa-specialist", "qa-advisor")
 MAX_PROMPT_BYTES = 65536
 
 _STAGE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
+
+_STAGE_MANIFEST_KEYS = frozenset({
+    "schema",
+    "stage_id",
+    "kind",
+    "role",
+    "optional",
+    "stage_profile_digest",
+    "effective_recipe_sha256",
+    "parent_artifact_digests",
+    "input_sha256",
+    "output_sha256",
+    "output_artifact_path",
+    "status",
+    "recorded_at",
+    "manifest_sha256",
+})
 
 _OVERLAY_KEYS = frozenset({"schema", "base", "override", "add"})
 _OVERRIDE_KEYS = frozenset({"prompt", "prompt_mode", "model", "route"})
@@ -1012,6 +1039,410 @@ def _expected_builtin_projection_digest(
     })
 
 
+def _safe_stage_dir_id(stage_id: object) -> str:
+    if not isinstance(stage_id, str) or not _STAGE_ID_RE.fullmatch(stage_id):
+        raise QAError(f"invalid planner stage_id: {stage_id!r}", code="invalid_stage_manifest")
+    return stage_id
+
+
+def stage_manifest_paths(base_dir: str | Path, stage_id: str) -> tuple[Path, Path, str]:
+    """Return `(manifest_path, artifact_path, output_artifact_rel)` for a stage."""
+    safe_id = _safe_stage_dir_id(stage_id)
+    root = Path(base_dir)
+    rel_dir = f"stages/{safe_id}"
+    output_rel = f"{rel_dir}/stage-{safe_id}.json"
+    manifest_rel = f"{rel_dir}/stage-manifest.json"
+    return root / manifest_rel, root / output_rel, output_rel
+
+
+def _stage_manifest_status(stage_spec: dict, envelope_status: str) -> str:
+    if envelope_status == "completed":
+        return "completed"
+    if envelope_status == "not_applicable":
+        return "skipped_optional"
+    if not stage_spec["builtin"] and stage_spec["optional"]:
+        return "skipped_optional"
+    return "held"
+
+
+def _mkdir_p_0700(path: Path) -> None:
+    if path.is_symlink():
+        raise QAError(f"symlink directory refused: {path}", code="symlink_rejected")
+    if path.exists():
+        if not path.is_dir():
+            raise QAError(f"expected directory path: {path}", code="unsafe_path")
+        return
+    path.mkdir(parents=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    if path.parent.is_dir():
+        fsync_dir(str(path.parent))
+
+
+def build_stage_manifest(
+    *,
+    stage_spec: dict,
+    effective_recipe_sha256: str,
+    parent_artifact_digests: list[str],
+    input_sha256: str,
+    output_bytes: bytes,
+    output_artifact_path: str,
+    status: str,
+    recorded_at: str | None = None,
+) -> dict:
+    """Build a canonical, digest-bound `sensei.qa.planner-stage-manifest/1.0`."""
+    safe_id = _safe_stage_dir_id(stage_spec.get("id"))
+    if status not in STAGE_MANIFEST_STATUSES:
+        raise QAError(f"invalid stage manifest status: {status!r}", code="invalid_stage_manifest")
+    if not isinstance(effective_recipe_sha256, str) or not S64.fullmatch(effective_recipe_sha256):
+        raise QAError("effective_recipe_sha256 must be 64-hex sha256", code="invalid_stage_manifest")
+    if not isinstance(input_sha256, str) or not S64.fullmatch(input_sha256):
+        raise QAError("input_sha256 must be 64-hex sha256", code="invalid_stage_manifest")
+    sp_digest = stage_spec.get("stage_profile_digest")
+    if not isinstance(sp_digest, str) or not S64.fullmatch(sp_digest):
+        raise QAError("stage_profile_digest must be 64-hex sha256", code="invalid_stage_manifest")
+    if not isinstance(parent_artifact_digests, list) or not all(
+        isinstance(d, str) and S64.fullmatch(d) for d in parent_artifact_digests
+    ):
+        raise QAError("parent_artifact_digests must be a list of 64-hex digests", code="invalid_stage_manifest")
+    if not safe_rel(output_artifact_path):
+        raise QAError(f"unsafe output_artifact_path: {output_artifact_path!r}", code="unsafe_path")
+    ts = recorded_at or now_iso()
+    if not isinstance(ts, str) or not ts.strip():
+        raise QAError("recorded_at must be a nonempty string", code="invalid_stage_manifest")
+    body = {
+        "schema": STAGE_MANIFEST_SCHEMA,
+        "stage_id": safe_id,
+        "kind": str(stage_spec["kind"]),
+        "role": str(stage_spec["role"]),
+        "optional": bool(stage_spec["optional"]),
+        "stage_profile_digest": sp_digest,
+        "effective_recipe_sha256": effective_recipe_sha256,
+        "parent_artifact_digests": sorted(set(parent_artifact_digests)),
+        "input_sha256": input_sha256,
+        "output_sha256": sha256_bytes(output_bytes),
+        "output_artifact_path": output_artifact_path,
+        "status": status,
+        "recorded_at": ts,
+    }
+    body["manifest_sha256"] = normalized_sha(body)
+    return body
+
+
+def verify_stage_manifest(
+    manifest: object,
+    *,
+    base_dir: str | Path | None = None,
+    expected_stage_id: str | None = None,
+    expected_stage_profile_digest: str | None = None,
+    expected_effective_recipe_sha256: str | None = None,
+    expected_parent_artifact_digests: list[str] | None = None,
+    expected_input_sha256: str | None = None,
+    expected_subject: dict | None = None,
+    verify_output_bytes: bool = True,
+) -> tuple[dict, dict | None]:
+    """Fail-closed verifier for `sensei.qa.planner-stage-manifest/1.0` and its output artifact."""
+    if not isinstance(manifest, dict):
+        raise QAError("stage manifest must be a JSON object", code="invalid_stage_manifest")
+    missing = sorted(_STAGE_MANIFEST_KEYS - set(manifest.keys()))
+    extra = sorted(set(manifest.keys()) - _STAGE_MANIFEST_KEYS)
+    if missing or extra:
+        raise QAError(
+            f"stage manifest keys mismatch (missing={missing}, extra={extra})",
+            code="invalid_stage_manifest",
+            details={"missing": missing, "extra": extra},
+        )
+    if manifest["schema"] != STAGE_MANIFEST_SCHEMA:
+        raise QAError(
+            f"stage manifest schema must be {STAGE_MANIFEST_SCHEMA}",
+            code="invalid_stage_manifest",
+        )
+    safe_id = _safe_stage_dir_id(manifest["stage_id"])
+    if manifest["status"] not in STAGE_MANIFEST_STATUSES:
+        raise QAError(
+            f"invalid stage manifest status: {manifest['status']!r}",
+            code="invalid_stage_manifest",
+        )
+    if type(manifest["optional"]) is not bool:
+        raise QAError("stage manifest optional must be a boolean", code="invalid_stage_manifest")
+    for field in ("kind", "role", "recorded_at"):
+        if not isinstance(manifest[field], str) or not manifest[field].strip():
+            raise QAError(f"stage manifest {field} must be a nonempty string", code="invalid_stage_manifest")
+    for sha_field in (
+        "stage_profile_digest",
+        "effective_recipe_sha256",
+        "input_sha256",
+        "output_sha256",
+        "manifest_sha256",
+    ):
+        if not isinstance(manifest[sha_field], str) or not S64.fullmatch(manifest[sha_field]):
+            raise QAError(
+                f"stage manifest {sha_field} must be 64-hex sha256",
+                code="invalid_stage_manifest",
+            )
+    parents = manifest["parent_artifact_digests"]
+    if not isinstance(parents, list) or not all(isinstance(d, str) and S64.fullmatch(d) for d in parents):
+        raise QAError("stage manifest parent_artifact_digests invalid", code="invalid_stage_manifest")
+    if parents != sorted(set(parents)):
+        raise QAError("stage manifest parent_artifact_digests must be sorted and unique", code="invalid_stage_manifest")
+    out_rel = manifest["output_artifact_path"]
+    if not safe_rel(out_rel):
+        raise QAError(f"unsafe output_artifact_path: {out_rel!r}", code="unsafe_path")
+
+    expected_sha = normalized_sha({k: v for k, v in manifest.items() if k != "manifest_sha256"})
+    if manifest["manifest_sha256"] != expected_sha:
+        raise QAError(
+            f"stage manifest digest mismatch for '{safe_id}'",
+            code="stale_digest",
+            details={"stage_id": safe_id, "expected": expected_sha, "actual": manifest["manifest_sha256"]},
+        )
+
+    if expected_stage_id is not None and safe_id != expected_stage_id:
+        raise QAError(
+            f"stage manifest stage_id mismatch: expected {expected_stage_id!r}, got {safe_id!r}",
+            code="stage_mismatch",
+        )
+    if expected_stage_profile_digest is not None and manifest["stage_profile_digest"] != expected_stage_profile_digest:
+        raise QAError(
+            f"stage '{safe_id}' stage_profile_digest mismatch",
+            code="stage_profile_drift",
+            details={
+                "stage_id": safe_id,
+                "expected": expected_stage_profile_digest,
+                "actual": manifest["stage_profile_digest"],
+            },
+        )
+    if expected_effective_recipe_sha256 is not None and manifest["effective_recipe_sha256"] != expected_effective_recipe_sha256:
+        raise QAError(
+            f"stage '{safe_id}' effective_recipe_sha256 mismatch",
+            code="stale_digest",
+            details={
+                "stage_id": safe_id,
+                "expected": expected_effective_recipe_sha256,
+                "actual": manifest["effective_recipe_sha256"],
+            },
+        )
+    if expected_parent_artifact_digests is not None and parents != sorted(set(expected_parent_artifact_digests)):
+        raise QAError(
+            f"stage '{safe_id}' parent_artifact_digests mismatch",
+            code="parent_artifact_mismatch",
+            details={
+                "stage_id": safe_id,
+                "expected": sorted(set(expected_parent_artifact_digests)),
+                "actual": parents,
+            },
+        )
+    if expected_input_sha256 is not None and manifest["input_sha256"] != expected_input_sha256:
+        raise QAError(
+            f"stage '{safe_id}' input_sha256 mismatch",
+            code="stale_digest",
+            details={
+                "stage_id": safe_id,
+                "expected": expected_input_sha256,
+                "actual": manifest["input_sha256"],
+            },
+        )
+
+    art_obj: dict | None = None
+    if verify_output_bytes:
+        if base_dir is None:
+            raise QAError("base_dir is required to verify stage output bytes", code="invalid_stage_manifest")
+        art_path = check_path_no_symlink(str(base_dir), out_rel)
+        try:
+            raw_bytes = read_regular(art_path, limit=CAP)
+        except FileNotFoundError as exc:
+            raise QAError(
+                f"stage '{safe_id}' output artifact missing: {out_rel}",
+                code="missing_stage_artifact",
+                details={"stage_id": safe_id, "output_artifact_path": out_rel},
+            ) from exc
+        actual_out_sha = sha256_bytes(raw_bytes)
+        if actual_out_sha != manifest["output_sha256"]:
+            raise QAError(
+                f"stage '{safe_id}' output artifact bytes digest mismatch",
+                code="digest_mismatch",
+                details={"stage_id": safe_id, "expected": manifest["output_sha256"], "actual": actual_out_sha},
+            )
+        parsed = loads_strict(raw_bytes)
+        art_obj = verify_stage_output(parsed, expected_stage=safe_id)
+        art_parents = sorted({u["artifact_digest"] for u in art_obj["upstream"]})
+        if art_parents != parents:
+            raise QAError(
+                f"stage '{safe_id}' manifest parent_artifact_digests disagrees with output envelope upstream",
+                code="parent_artifact_mismatch",
+                details={"stage_id": safe_id, "manifest_parents": parents, "envelope_parents": art_parents},
+            )
+        if expected_subject is not None and art_obj["subject"] != normalize_subject(expected_subject):
+            raise QAError(
+                f"stage '{safe_id}' output subject mismatch",
+                code="cross_plan_swap",
+                details={"stage_id": safe_id},
+            )
+    return manifest, art_obj
+
+
+def load_stage_manifests(stage_dir: str | Path) -> dict[str, dict]:
+    """Load and fail-closed verify all independent per-stage manifests under `stage_dir/stages/`.
+
+    Refuses immediately on tampered/corrupted manifests, symlinks, path escapes,
+    missing artifacts, swapped output bytes, or envelope/manifest disagreement.
+    """
+    base = Path(stage_dir)
+    if base.is_symlink():
+        raise QAError(f"stage_dir must not be a symlink: {base}", code="symlink_rejected")
+    stages_root = base / "stages"
+    if not os.path.lexists(stages_root):
+        return {}
+    if stages_root.is_symlink() or not stages_root.is_dir():
+        raise QAError(f"invalid stages directory: {stages_root}", code="unsafe_path")
+
+    loaded: dict[str, dict] = {}
+    for entry in sorted(stages_root.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            raise QAError(f"symlink rejected under stages/: {entry.name}", code="symlink_rejected")
+        if not entry.is_dir():
+            continue
+        safe_id = _safe_stage_dir_id(entry.name)
+        mf_rel = f"stages/{safe_id}/stage-manifest.json"
+        mf_path = check_path_no_symlink(str(base), mf_rel)
+        if not os.path.lexists(mf_path):
+            continue
+        raw_mf = read_regular(mf_path, limit=CAP)
+        mf_obj = loads_strict(raw_mf)
+        verified_mf, art_obj = verify_stage_manifest(
+            mf_obj,
+            base_dir=base,
+            expected_stage_id=safe_id,
+            verify_output_bytes=True,
+        )
+        loaded[safe_id] = {
+            "manifest": verified_mf,
+            "artifact": art_obj,
+            "manifest_path": Path(mf_path),
+        }
+    return loaded
+
+
+def _persist_stage_manifest_and_artifact(
+    out_path: Path,
+    *,
+    stage_spec: dict,
+    art: dict,
+    effective_recipe_sha256: str,
+    input_sha256: str,
+    parent_artifact_digests: list[str],
+    recorded_at: str | None = None,
+    preserved_manifest: dict | None = None,
+    workspace_root: str | Path | None = None,
+    workspace_run_namespace: str | None = None,
+) -> tuple[dict, Path, str]:
+    """Durably persist stage output bytes + independent `stage-manifest.json` immediately."""
+    sid = stage_spec["id"]
+    mf_path, art_path, art_rel = stage_manifest_paths(out_path, sid)
+    _mkdir_p_0700(mf_path.parent)
+    art_bytes = canon(art)
+    # Write output artifact atomically, then its digest-bound stage manifest atomically.
+    write_atomic(str(art_path), art_bytes, mode=0o600)
+    # Keep legacy flat sibling stage-<sid>.json in sync for existing consumers/replay tools.
+    write_atomic(str(out_path / f"stage-{sid}.json"), art_bytes, mode=0o600)
+    if preserved_manifest is not None:
+        if preserved_manifest.get("stage_id") != sid:
+            raise QAError("preserved stage manifest stage_id mismatch", code="stage_mismatch")
+        if preserved_manifest.get("input_sha256") != input_sha256:
+            raise QAError("preserved stage manifest input_sha256 mismatch", code="stale_digest")
+        if preserved_manifest.get("parent_artifact_digests") != sorted(set(parent_artifact_digests)):
+            raise QAError(
+                "preserved stage manifest parent_artifact_digests mismatch",
+                code="parent_artifact_mismatch",
+            )
+        if preserved_manifest.get("output_sha256") != sha256_bytes(art_bytes):
+            raise QAError("preserved stage manifest output_sha256 mismatch", code="digest_mismatch")
+        if preserved_manifest.get("output_artifact_path") != art_rel:
+            raise QAError("preserved stage manifest output_artifact_path mismatch", code="invalid_stage_manifest")
+        mf_obj = deepcopy(preserved_manifest)
+    else:
+        mf_obj = build_stage_manifest(
+            stage_spec=stage_spec,
+            effective_recipe_sha256=effective_recipe_sha256,
+            parent_artifact_digests=parent_artifact_digests,
+            input_sha256=input_sha256,
+            output_bytes=art_bytes,
+            output_artifact_path=art_rel,
+            status=_stage_manifest_status(stage_spec, art["status"]),
+            recorded_at=recorded_at,
+        )
+    write_atomic(str(mf_path), canon(mf_obj), mode=0o600)
+    fsync_dir(str(mf_path.parent))
+    if workspace_root is not None and workspace_run_namespace is not None:
+        from .. import workspace as _ws
+
+        _ws.record_planner_stage_checkpoint(
+            workspace_root,
+            workspace_run_namespace,
+            stage_manifest_path=mf_path,
+            stage_id=sid,
+            status=mf_obj["status"],
+        )
+    return mf_obj, mf_path, art_rel
+
+
+def _try_reuse_stage_checkpoint(
+    stage_spec: dict,
+    *,
+    subject: dict,
+    expected_input_sha256: str,
+    expected_parent_artifact_digests: list[str],
+    stage_checkpoints: dict[str, dict],
+) -> tuple[dict | None, str | None]:
+    """Check verified on-disk stage checkpoint for safe zero-call reuse.
+
+    Returns `(reused_artifact, invalidation_reason)`:
+    - `(art, None)` when safe to reuse with zero model calls.
+    - `(None, None)` when no checkpoint exists or prior stage was `held`.
+    - `(None, reason)` when valid checkpoint drifted (profile/parent/input/subject mismatch).
+    """
+    sid = stage_spec["id"]
+    entry = stage_checkpoints.get(sid)
+    if entry is None:
+        return None, None
+    mf = entry["manifest"]
+    art = entry["artifact"]
+    if art is None:
+        return None, "missing_artifact"
+    if mf["status"] == "held":
+        return None, "prior_held"
+    if mf["stage_profile_digest"] != stage_spec["stage_profile_digest"]:
+        return None, "stage_profile_drift"
+    if mf["parent_artifact_digests"] != sorted(set(expected_parent_artifact_digests)):
+        return None, "parent_artifact_mismatch"
+    if mf["input_sha256"] != expected_input_sha256:
+        return None, "input_sha256_drift"
+    if art["subject"] != normalize_subject(subject):
+        return None, "subject_mismatch"
+    if not stage_spec["builtin"]:
+        if mf["status"] == "completed":
+            payload = art.get("payload")
+            if (
+                not isinstance(payload, dict)
+                or payload.get("advisory_only") is not True
+                or payload.get("stage_id") != sid
+                or payload.get("target_stage") != stage_spec["feed_target"]
+            ):
+                return None, "invalid_advice_payload"
+        elif mf["status"] == "skipped_optional":
+            if not stage_spec["optional"]:
+                return None, "optional_flag_drift"
+        else:
+            return None, "invalid_status"
+    else:
+        allowed_statuses = ("completed", "skipped_optional") if sid == "integration" else ("completed",)
+        if mf["status"] not in allowed_statuses:
+            return None, "invalid_status"
+    return art, None
+
+
 def run_planning_workflow(
     *,
     request_id: str,
@@ -1032,12 +1463,18 @@ def run_planning_workflow(
     prior_manifest: dict | None = None,
     prior_artifacts: dict[str, dict] | None = None,
     out_dir: str | Path | None = None,
+    stage_dir: str | Path | None = None,
+    resume: bool = False,
+    workspace_root: str | Path | None = None,
+    workspace_run_namespace: str | None = None,
     transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
     sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
     require_sanitizer: bool = True,
     mode: str = "live",
 ) -> dict:
-    """Execute `qa-default/1` + optional overlay with provenance & selective invalidation."""
+    """Execute `qa-default/1` + optional overlay with provenance, per-stage manifests & resume."""
+    import os
+
     norm_subject = normalize_subject(subject)
     resolved = resolve_workflow_recipe(
         overlay=overlay,
@@ -1051,25 +1488,46 @@ def run_planning_workflow(
     policies = list(policy_constraints or [])
     prior_map = prior_artifacts or {}
 
+    if (workspace_root is None) != (workspace_run_namespace is None):
+        raise QAError(
+            "workspace_root and workspace_run_namespace must be provided together",
+            code="invalid_workspace_contract",
+        )
+
+    out_path = Path(out_dir) if out_dir is not None else None
+    eff_stage_dir = Path(stage_dir) if stage_dir is not None else out_path
+    stage_checkpoints: dict[str, dict] = {}
+    if resume:
+        if eff_stage_dir is None:
+            raise QAError("resume=True requires out_dir or stage_dir", code="invalid_arguments")
+        # Fail closed immediately on any tampered/corrupted/swapped per-stage manifest.
+        stage_checkpoints = load_stage_manifests(eff_stage_dir)
+
+    if out_path is not None:
+        if resume:
+            _mkdir_p_0700(out_path)
+        else:
+            ensure_dir_0700(str(out_path))
+
     builtin_outputs: dict[str, dict] = {}
     stage_outputs: dict[str, dict] = {}
+    stage_manifests: dict[str, dict] = {}
     pending_advice: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
     pending_upstream: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
     manifest_stages: list[dict] = []
     total_calls = 0
     reused_stages: list[str] = []
     executed_stages: list[str] = []
+    invalidated_stages: list[str] = []
+    invalidated_set: set[str] = set()
+    invalidated_builtin = False
     overall_status = "completed"
     hold_reasons: list[str] = []
-
-    out_path = Path(out_dir) if out_dir is not None else None
-    if out_path is not None:
-        ensure_dir_0700(str(out_path))
 
     for spec in resolved["stages"]:
         sid = spec["id"]
         if not spec["builtin"]:
-            projected_adv, _, _, _ = _extract_port_values(
+            projected_adv, upstream_refs, parent_digests, _ = _extract_port_values(
                 spec["reads"], story_input=story_input, builtin_outputs=builtin_outputs
             )
             inp_key = normalized_sha({
@@ -1077,20 +1535,46 @@ def run_planning_workflow(
                 "target_stage": spec["feed_target"],
                 "projected_ports": projected_adv,
             })
-            reused = _try_reuse_prior(
-                spec,
-                subject=norm_subject,
-                expected_projected_input_digest=inp_key,
-                prior_manifest=prior_manifest,
-                prior_artifacts=prior_map,
-            )
-            if reused is not None:
-                art = reused
-                was_reused = True
-                reused_stages.append(sid)
-            else:
+            upstream_stages_read = {
+                p.split(".", 1)[0] for p in spec["reads"] if not p.startswith("story.")
+            }
+            forced_invalidate = bool(upstream_stages_read & invalidated_set)
+            art = None
+            was_reused = False
+            inv_reason: str | None = "upstream_invalidated" if forced_invalidate else None
+
+            if not forced_invalidate and resume:
+                art, inv_reason = _try_reuse_stage_checkpoint(
+                    spec,
+                    subject=norm_subject,
+                    expected_input_sha256=inp_key,
+                    expected_parent_artifact_digests=parent_digests,
+                    stage_checkpoints=stage_checkpoints,
+                )
+                if art is not None:
+                    was_reused = True
+                    reused_stages.append(sid)
+
+            if art is None and not forced_invalidate and not was_reused:
+                reused_prior = _try_reuse_prior(
+                    spec,
+                    subject=norm_subject,
+                    expected_projected_input_digest=inp_key,
+                    prior_manifest=prior_manifest,
+                    prior_artifacts=prior_map,
+                )
+                if reused_prior is not None:
+                    prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
+                    if prior_parents == sorted(set(parent_digests)):
+                        art = reused_prior
+                        was_reused = True
+                        reused_stages.append(sid)
+
+            if art is None:
+                if inv_reason is not None and inv_reason not in ("prior_held",):
+                    invalidated_stages.append(sid)
+                    invalidated_set.add(sid)
                 if mode == "live":
-                    # Enforce credentials consistently via the resolved stage route.
                     _ensure_route_credentials(spec["route"], sid)
                 art = run_advice_stage(
                     stage_spec=spec,
@@ -1132,8 +1616,38 @@ def run_planning_workflow(
                 hold_reasons.append(f"required_specialist_failed:{sid}")
 
             art_rel = f"stage-{sid}.json"
+            actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
             if out_path is not None:
-                write_exclusive(str(out_path / art_rel), canon(art))
+                if was_reused and sid in stage_checkpoints:
+                    orig_mf = stage_checkpoints[sid]["manifest"]
+                    # Only materialize into out_path if writing to a different directory than stage_dir.
+                    if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
+                        mf_obj, _, _ = _persist_stage_manifest_and_artifact(
+                            out_path,
+                            stage_spec=spec,
+                            art=art,
+                            effective_recipe_sha256=orig_mf["effective_recipe_sha256"],
+                            input_sha256=orig_mf["input_sha256"],
+                            parent_artifact_digests=list(orig_mf["parent_artifact_digests"]),
+                            preserved_manifest=orig_mf,
+                            workspace_root=workspace_root,
+                            workspace_run_namespace=workspace_run_namespace,
+                        )
+                        stage_manifests[sid] = mf_obj
+                    else:
+                        stage_manifests[sid] = orig_mf
+                else:
+                    mf_obj, _, _ = _persist_stage_manifest_and_artifact(
+                        out_path,
+                        stage_spec=spec,
+                        art=art,
+                        effective_recipe_sha256=resolved["effective_recipe_sha256"],
+                        input_sha256=inp_key,
+                        parent_artifact_digests=actual_parents,
+                        workspace_root=workspace_root,
+                        workspace_run_namespace=workspace_run_namespace,
+                    )
+                    stage_manifests[sid] = mf_obj
             manifest_stages.append({
                 "id": sid,
                 "kind": spec["kind"],
@@ -1158,6 +1672,13 @@ def run_planning_workflow(
 
         adv_inputs = pending_advice[sid]
         extra_up = pending_upstream[sid]
+        expected_parents_set = {u["artifact_digest"] for u in extra_up}
+        if sid == "verification":
+            expected_parents_set.add(builtin_outputs["acceptance"]["artifact_digest"])
+        elif sid == "integration":
+            expected_parents_set.add(builtin_outputs["verification"]["artifact_digest"])
+        expected_parents = sorted(expected_parents_set)
+
         inp_key = _expected_builtin_projection_digest(
             sid,
             story_input=story_input,
@@ -1171,18 +1692,43 @@ def run_planning_workflow(
             require_landed_scenario=require_landed_scenario,
             advisory_inputs=adv_inputs,
         )
-        reused = _try_reuse_prior(
-            spec,
-            subject=norm_subject,
-            expected_projected_input_digest=inp_key,
-            prior_manifest=prior_manifest,
-            prior_artifacts=prior_map,
-        )
-        if reused is not None:
-            art = reused
-            was_reused = True
-            reused_stages.append(sid)
-        else:
+        forced_invalidate = invalidated_builtin
+        art = None
+        was_reused = False
+        inv_reason = "upstream_invalidated" if forced_invalidate else None
+
+        if not forced_invalidate and resume:
+            art, inv_reason = _try_reuse_stage_checkpoint(
+                spec,
+                subject=norm_subject,
+                expected_input_sha256=inp_key,
+                expected_parent_artifact_digests=expected_parents,
+                stage_checkpoints=stage_checkpoints,
+            )
+            if art is not None:
+                was_reused = True
+                reused_stages.append(sid)
+
+        if art is None and not forced_invalidate and not was_reused:
+            reused_prior = _try_reuse_prior(
+                spec,
+                subject=norm_subject,
+                expected_projected_input_digest=inp_key,
+                prior_manifest=prior_manifest,
+                prior_artifacts=prior_map,
+            )
+            if reused_prior is not None:
+                prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
+                if prior_parents == sorted(set(expected_parents)):
+                    art = reused_prior
+                    was_reused = True
+                    reused_stages.append(sid)
+
+        if art is None:
+            if inv_reason is not None and inv_reason not in ("prior_held",):
+                invalidated_stages.append(sid)
+                invalidated_set.add(sid)
+                invalidated_builtin = True
             if mode == "live":
                 needs_cred = True
                 if sid == "integration":
@@ -1255,8 +1801,37 @@ def run_planning_workflow(
         builtin_outputs[sid] = art
         stage_outputs[sid] = art
         art_rel = f"stage-{sid}.json"
+        actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
         if out_path is not None:
-            write_exclusive(str(out_path / art_rel), canon(art))
+            if was_reused and sid in stage_checkpoints:
+                orig_mf = stage_checkpoints[sid]["manifest"]
+                if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
+                    mf_obj, _, _ = _persist_stage_manifest_and_artifact(
+                        out_path,
+                        stage_spec=spec,
+                        art=art,
+                        effective_recipe_sha256=orig_mf["effective_recipe_sha256"],
+                        input_sha256=orig_mf["input_sha256"],
+                        parent_artifact_digests=list(orig_mf["parent_artifact_digests"]),
+                        preserved_manifest=orig_mf,
+                        workspace_root=workspace_root,
+                        workspace_run_namespace=workspace_run_namespace,
+                    )
+                    stage_manifests[sid] = mf_obj
+                else:
+                    stage_manifests[sid] = orig_mf
+            else:
+                mf_obj, _, _ = _persist_stage_manifest_and_artifact(
+                    out_path,
+                    stage_spec=spec,
+                    art=art,
+                    effective_recipe_sha256=resolved["effective_recipe_sha256"],
+                    input_sha256=inp_key,
+                    parent_artifact_digests=actual_parents,
+                    workspace_root=workspace_root,
+                    workspace_run_namespace=workspace_run_namespace,
+                )
+                stage_manifests[sid] = mf_obj
         manifest_stages.append({
             "id": sid,
             "kind": spec["kind"],
@@ -1297,10 +1872,13 @@ def run_planning_workflow(
     }
     manifest["manifest_sha256"] = normalized_sha(manifest)
     if out_path is not None:
-        write_exclusive(str(out_path / "workflow-manifest.json"), canon(manifest))
+        write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), mode=0o600)
+        fsync_dir(str(out_path))
     return {
         "manifest": manifest,
         "stage_outputs": stage_outputs,
+        "stage_manifests": stage_manifests,
+        "invalidated_stages": invalidated_stages,
     }
 
 
