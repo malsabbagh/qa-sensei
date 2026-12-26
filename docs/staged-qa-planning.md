@@ -67,7 +67,9 @@ observation must carry matching subject and oracle digests. A missing,
 malformed or different value produces the corresponding
 `formal_subject_mismatch` or `formal_oracle_mismatch` reason and exit 2.
 These reasons identify the field and plan. Historical optional results may
-omit the pins. A required counterexample fails even if runtime behavior
+omit the pins. Any pin supplied by the observation or result must be a
+64-character lowercase hexadecimal digest. When both supply a pin, the
+values must match. A required counterexample fails even if runtime behavior
 passes. A proof about an abstract model cannot upgrade failed runtime checks
 or establish correspondence to the installed implementation.
 

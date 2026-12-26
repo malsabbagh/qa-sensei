@@ -289,8 +289,8 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
     oracle_bytes, ack = oracle_freeze(compiled["inventory"], compiled["draft"], approval, policy=policy, catalog=catalog)
     oracle_sha = ack["oracle_sha256"]
 
-    def proofs_for(export):
-        return [verify_formal_plan(plan, subject_digest=export["subject_digest"], oracle_sha256=oracle_sha)
+    def proofs_for(bound_plan):
+        return [verify_formal_plan(plan, subject_digest=bound_plan["subject_digest"], oracle_sha256=oracle_sha)
                 for plan in formal_plans] or None
 
     # 6. Execute REAL installed-package/1 native flows (faulty baseline, good candidate, landed)
@@ -301,18 +301,36 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
 
         bad_subj, bad_art, bad_wsha = _wheel_subject(bad_whl, label="faulty_zero_exit", op_id="live-bad")
         bad_rt = {"wheel_path": str(bad_whl), "lock_path": str(bad_lock), "dist_name": "ledger-cli", "version": "1.0.0", "module_name": "ledger_cli", "entry_point": "ledger-cli", **bad_art}
-        bad_pb, _, bad_psha = bind_plan(
+        bad_pb, bad_plan, bad_psha = bind_plan(
             oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-pre_merge", "story", "pre_merge",
             "live-run-bad", bad_subj, "installed-package/1", runtime_profile=bad_rt,
             task_id="live-77", suite="ledger-cli-v2",
         )
+        good_subj, good_art, good_wsha = _wheel_subject(good_whl, label="good", op_id="live-good")
+        good_rt = {"wheel_path": str(good_whl), "lock_path": str(good_lock), "dist_name": "ledger-cli", "version": "1.0.0", "module_name": "ledger_cli", "entry_point": "ledger-cli", **good_art}
+        good_pb, good_plan, good_psha = bind_plan(
+            oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-pre_merge", "story", "pre_merge",
+            "live-run-good", good_subj, "installed-package/1", runtime_profile=good_rt,
+            task_id="live-77", suite="ledger-cli-v2",
+        )
+
+        # Generate the candidate proofs once, before observing either outcome.
+        formal_results = proofs_for(good_plan) or []
         (tpath / "bad_plan.json").write_bytes(bad_pb)
         evidence.run_v2_plan(str(tpath / "bad_plan.json"), bad_psha, str(tpath / "bad_bundle"))
         evidence.export_v2(str(tpath / "bad_bundle"), str(tpath / "bad_export.json"), report_out=str(tpath / "bad_report.json"))
         bad_exp_bytes = (tpath / "bad_export.json").read_bytes()
         bad_exp_obj = json.loads(bad_exp_bytes)
         bad_rep_obj = json.loads((tpath / "bad_report.json").read_bytes())
-        bad_gate = evidence.gate_v2(bad_exp_obj, require_lineage=False, allow_unverified_lineage=True, formal_results=proofs_for(bad_exp_obj), oracle_bytes=oracle_bytes)
+        # First require the foreign proof to hold this failed observation.
+        cross_subject_gate = _cross_subject_gate(bad_exp_obj, formal_results, oracle_bytes)
+        # Then isolate the runtime failure with the baseline's own proof.
+        bad_gate = evidence.gate_v2(
+            bad_exp_obj, require_lineage=False, allow_unverified_lineage=True,
+            formal_results=proofs_for(bad_plan), oracle_bytes=oracle_bytes,
+        )
+        if bad_gate["exit_code"] != 1 or bad_gate["reasons"] != ["required_check_failed"]:
+            raise AssertionError(f"unexpected baseline gate result: {bad_gate['reasons']}")
 
         # 7. Live advisory Failure Analyst on verified faulty baseline report
         fa_out = run_failure_analyst(
@@ -323,13 +341,6 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             print(f"NOTE: failure_analysis status={fa_out['status']} hold_reasons={fa_out.get('hold_reasons')}", file=sys.stderr)
         fa_export_unchanged = (tpath / "bad_export.json").read_bytes() == bad_exp_bytes
 
-        good_subj, good_art, good_wsha = _wheel_subject(good_whl, label="good", op_id="live-good")
-        good_rt = {"wheel_path": str(good_whl), "lock_path": str(good_lock), "dist_name": "ledger-cli", "version": "1.0.0", "module_name": "ledger_cli", "entry_point": "ledger-cli", **good_art}
-        good_pb, _, good_psha = bind_plan(
-            oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-pre_merge", "story", "pre_merge",
-            "live-run-good", good_subj, "installed-package/1", runtime_profile=good_rt,
-            task_id="live-77", suite="ledger-cli-v2",
-        )
         (tpath / "good_plan.json").write_bytes(good_pb)
         evidence.run_v2_plan(str(tpath / "good_plan.json"), good_psha, str(tpath / "good_bundle"))
         evidence.export_v2(str(tpath / "good_bundle"), str(tpath / "good_export.json"), report_out=str(tpath / "good_report.json"))
@@ -344,12 +355,12 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             str(reloc / "export.json"), good_exp_sha, str(reloc / "bundle"), report_path=str(reloc / "report.json")
         )
         good_exp_obj = json.loads(raw_reloc)
-        formal_results = proofs_for(good_exp_obj) or []
+        if good_exp_obj["subject_digest"] != good_plan["subject_digest"]:
+            raise AssertionError("candidate observation differs from the bound plan")
         good_gate = evidence.gate_v2(
             good_exp_obj, require_lineage=False, allow_unverified_lineage=True,
             formal_results=formal_results or None, oracle_bytes=oracle_bytes,
         )
-        cross_subject_gate = _cross_subject_gate(bad_exp_obj, formal_results, oracle_bytes)
 
         wrong_sha_refused = False
         try:
@@ -472,7 +483,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             raise SystemExit("Compiled oracle missing required OBL-ledger-cli-v2-landed obligation")
 
         landed_subj, _, _ = _wheel_subject(good_whl, label="good-landed", op_id="live-landed")
-        landed_pb, _, landed_psha = bind_plan(
+        landed_pb, landed_plan, landed_psha = bind_plan(
             oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-landed", "story", "landed",
             "live-run-landed", landed_subj, "installed-package/1", runtime_profile=good_rt,
             task_id="live-77", suite="ledger-cli-v2",
@@ -494,13 +505,13 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         landed_verdict = landed_obj["verdict"]
         landed_gate_exit = evidence.gate_v2(
             landed_obj, require_lineage=False, allow_unverified_lineage=True,
-            formal_results=proofs_for(landed_obj),
+            formal_results=proofs_for(landed_plan),
             oracle_bytes=oracle_bytes,
         )["exit_code"]
         assert landed_verdict == "passed" and landed_gate_exit == 0
 
         landed_bad_subj, _, _ = _wheel_subject(bad_whl, label="faulty-landed", op_id="live-landed-bad")
-        landed_bad_pb, _, landed_bad_psha = bind_plan(
+        landed_bad_pb, landed_bad_plan, landed_bad_psha = bind_plan(
             oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-landed", "story", "landed",
             "live-run-landed-bad", landed_bad_subj, "installed-package/1", runtime_profile=bad_rt,
             task_id="live-77", suite="ledger-cli-v2",
@@ -516,7 +527,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         landed_faulty_verdict = landed_bad_obj["verdict"]
         landed_faulty_gate_exit = evidence.gate_v2(
             landed_bad_obj, require_lineage=False, allow_unverified_lineage=True,
-            formal_results=proofs_for(landed_bad_obj),
+            formal_results=proofs_for(landed_bad_plan),
             oracle_bytes=oracle_bytes,
         )["exit_code"]
         assert landed_faulty_verdict == "failed" and landed_faulty_gate_exit == 1

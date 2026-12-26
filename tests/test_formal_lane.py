@@ -236,6 +236,24 @@ class FormalLaneTests(unittest.TestCase):
         expected.update(required=False, plan_digest=optional["plan_digest"])
         self.assertEqual(check(report, optional)["exit_code"], 0)
         self.assertEqual(check(report, dict(optional, oracle_sha256="3" * 64))["exit_code"], 2)
+        for key, label in (("subject_digest", "subject"), ("oracle_sha256", "oracle")):
+            historical = {k: v for k, v in report.items() if k != key}
+            supplied = dict(optional, **{key: report[key]})
+            self.assertEqual(check(historical, optional)["exit_code"], 0)
+            self.assertEqual(check(historical, supplied)["exit_code"], 0)
+            self.assertEqual(check(report, supplied)["exit_code"], 0)
+            for value in (None, "", 0, 0.0, False, 1, [], {}, "bad", "4" * 63):
+                with self.subTest(optional_pin=key, value=value):
+                    malformed_report = dict(report, **{key: value})
+                    malformed_result = dict(optional, **{key: value})
+                    for source, proof in (
+                        (malformed_report, optional), (malformed_report, supplied),
+                        (historical, malformed_result), (report, malformed_result),
+                        (malformed_report, malformed_result),
+                    ):
+                        held = check(source, proof)
+                        self.assertEqual(held["exit_code"], 2)
+                        self.assertIn(f"formal_{label}_mismatch:{optional['plan_id']}", held["reasons"])
 
     def test_public_cli_reconciles_two_frozen_required_formal_obligations_strictly(self):
         """Round-2 P0-2: freeze 2 required formal obligations via public CLI & test all negative controls."""

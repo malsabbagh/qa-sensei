@@ -2029,11 +2029,16 @@ def gate_v2(
                 for field, label in (("subject_digest", "subject"), ("oracle_sha256", "oracle")):
                     actual = fres.get(field)
                     bound = report_or_export.get(field)
-                    if has_expected and effective_req:
-                        matches = isinstance(bound, str) and S64.fullmatch(bound) and actual == bound
-                    else:
-                        matches = actual is None or not bound or actual == bound
-                    if not matches:
+                    must_bind = has_expected and effective_req
+                    result_present = field in fres
+                    observation_present = field in report_or_export
+                    result_valid = isinstance(actual, str) and S64.fullmatch(actual)
+                    observation_valid = isinstance(bound, str) and S64.fullmatch(bound)
+                    if (
+                        ((must_bind or result_present) and not result_valid)
+                        or ((must_bind or observation_present) and not observation_valid)
+                        or (result_present and observation_present and actual != bound)
+                    ):
                         hold_reasons.append(f"formal_{label}_mismatch:{pid}")
 
                 formal_summary.append({

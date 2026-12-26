@@ -435,8 +435,8 @@ class TargetArchE2ETests(unittest.TestCase):
             )
             oracle_sha = ack["oracle_sha256"]
 
-            def proof_for(export):
-                result = verify_formal_plan(frozen_formal, subject_digest=export["subject_digest"],
+            def proof_for(bound_plan):
+                result = verify_formal_plan(frozen_formal, subject_digest=bound_plan["subject_digest"],
                                             oracle_sha256=oracle_sha)
                 self.assertEqual(result["status"], "proved_under_assumptions")
                 return result
@@ -458,11 +458,29 @@ class TargetArchE2ETests(unittest.TestCase):
                     "entry_point": "ledger-cli",
                     **bad_art,
                 }
-                bad_plan_bytes, _, bad_plan_sha = bind_plan(
+                bad_plan_bytes, bad_plan, bad_plan_sha = bind_plan(
                     oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-pre_merge",
                     "story", "pre_merge", "run-bad-pre", bad_subj, "installed-package/1",
                     runtime_profile=bad_rt, task_id="e2e", suite="ledger-cli-v2",
                 )
+                good_subj, good_art, _ = _build_wheel_subject(good_whl, label="good", op_id="op-good")
+                good_rt = {
+                    "wheel_path": str(good_whl),
+                    "lock_path": str(good_lock),
+                    "dist_name": "ledger-cli",
+                    "version": "1.0.0",
+                    "module_name": "ledger_cli",
+                    "entry_point": "ledger-cli",
+                    **good_art,
+                }
+                good_plan_bytes, good_plan, good_plan_sha = bind_plan(
+                    oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-pre_merge",
+                    "story", "pre_merge", "run-good-pre", good_subj, "installed-package/1",
+                    runtime_profile=good_rt, task_id="e2e", suite="ledger-cli-v2",
+                )
+
+                # Carry this exact proof through the negative and positive gates.
+                good_proof = proof_for(good_plan)
                 bad_plan_p = tpath / "bad_plan.json"
                 bad_plan_p.write_bytes(bad_plan_bytes)
                 bad_bundle = tpath / "bad_bundle"
@@ -474,14 +492,29 @@ class TargetArchE2ETests(unittest.TestCase):
                 bad_exp_obj = json.loads(bad_exp_bytes)
                 bad_rep_obj = json.loads(bad_rep_p.read_bytes())
                 self.assertEqual(bad_exp_obj["verdict"], "failed")
+                # Use the live qualification control without launching any planner.
+                from qualify_live_pipeline import _cross_subject_gate
+
+                self.assertNotEqual(good_proof["subject_digest"], bad_exp_obj["subject_digest"])
+                self.assertEqual(good_proof["oracle_sha256"], bad_exp_obj["oracle_sha256"])
+                swapped = _cross_subject_gate(bad_exp_obj, [good_proof], oracle_bytes)
+                self.assertEqual(swapped["exit_code"], 2)
+                self.assertCountEqual(swapped["reasons"], [
+                    "formal_subject_mismatch:FP-ledger-conservation", "required_check_failed",
+                ])
+                self.assertEqual(bad_exp_p.read_bytes(), bad_exp_bytes)
+                self.assertIsNone(_cross_subject_gate(bad_exp_obj, [], oracle_bytes))
+
+                # Only the baseline's own proof can isolate its runtime failure.
                 bad_gate = evidence.gate_v2(
                     bad_exp_obj,
                     require_lineage=False,
                     allow_unverified_lineage=True,
-                    formal_results=[proof_for(bad_exp_obj)],
+                    formal_results=[proof_for(bad_plan)],
                     oracle_bytes=oracle_bytes,
                 )
                 self.assertEqual(bad_gate["exit_code"], 1, bad_gate)
+                self.assertEqual(bad_gate["reasons"], ["required_check_failed"])
 
                 # Advisory Failure Analyst (#61) sees ONLY verified failed criteria & refs;
                 # cannot mutate native export bytes or gate verdict!
@@ -510,21 +543,6 @@ class TargetArchE2ETests(unittest.TestCase):
                 self.assertEqual(bad_exp_p.read_bytes(), bad_exp_bytes)
 
                 # Good candidate (`pre_merge`) AND `landed` obligation.
-                good_subj, good_art, _ = _build_wheel_subject(good_whl, label="good", op_id="op-good")
-                good_rt = {
-                    "wheel_path": str(good_whl),
-                    "lock_path": str(good_lock),
-                    "dist_name": "ledger-cli",
-                    "version": "1.0.0",
-                    "module_name": "ledger_cli",
-                    "entry_point": "ledger-cli",
-                    **good_art,
-                }
-                good_plan_bytes, _, good_plan_sha = bind_plan(
-                    oracle_bytes, oracle_sha, "OBL-ledger-cli-v2-pre_merge",
-                    "story", "pre_merge", "run-good-pre", good_subj, "installed-package/1",
-                    runtime_profile=good_rt, task_id="e2e", suite="ledger-cli-v2",
-                )
                 good_plan_p = tpath / "good_plan.json"
                 good_plan_p.write_bytes(good_plan_bytes)
                 good_bundle = tpath / "good_bundle"
@@ -562,7 +580,7 @@ class TargetArchE2ETests(unittest.TestCase):
                 )
                 self.assertEqual(rep_reloc["verdict"], "passed")
                 good_export = json.loads(raw_reloc)
-                good_proof = proof_for(good_export)
+                self.assertEqual(good_proof["subject_digest"], good_export["subject_digest"])
                 self.assertEqual(
                     evidence.gate_v2(
                         good_export,
@@ -573,19 +591,6 @@ class TargetArchE2ETests(unittest.TestCase):
                     )["exit_code"],
                     0,
                 )
-
-                # Use the live qualification control without launching any planner.
-                from qualify_live_pipeline import _cross_subject_gate
-
-                self.assertNotEqual(good_proof["subject_digest"], bad_exp_obj["subject_digest"])
-                self.assertEqual(good_proof["oracle_sha256"], bad_exp_obj["oracle_sha256"])
-                swapped = _cross_subject_gate(bad_exp_obj, [good_proof], oracle_bytes)
-                self.assertEqual(swapped["exit_code"], 2)
-                self.assertCountEqual(swapped["reasons"], [
-                    "formal_subject_mismatch:FP-ledger-conservation", "required_check_failed",
-                ])
-                self.assertEqual(bad_exp_p.read_bytes(), bad_exp_bytes)
-                self.assertIsNone(_cross_subject_gate(bad_exp_obj, [], oracle_bytes))
 
                 # Negative controls: wrong pinned export SHA, stale oracle pin, altered evidence log, skipped mandatory check.
                 with self.assertRaises(QAError) as ctx_oracle:
