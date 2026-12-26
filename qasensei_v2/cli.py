@@ -74,6 +74,7 @@ def is_v2_invocation(argv):
         "plan-integration",
         "compile-oracle",
         "plan-formal",
+        "formal-freeze",
         "formal-check",
         "explain-failure",
     ):
@@ -451,6 +452,7 @@ def _cmd_gate(rest):
     parser.add_argument("--subject", default=None)
     parser.add_argument("--stage", default=None)
     parser.add_argument("--operation-id", default=None)
+    parser.add_argument("--oracle", default=None)
     parser.add_argument("--formal-result", action="append", default=None)
     args = parser.parse_args(rest)
 
@@ -477,6 +479,7 @@ def _cmd_gate(rest):
         )
 
     require_lineage = not args.allow_unverified_lineage
+    oracle_bytes = read_regular(args.oracle, limit=CAP) if args.oracle else None
     formal_results = (
         [loads_strict(read_regular(p, limit=CAP)) for p in args.formal_result]
         if args.formal_result
@@ -487,6 +490,7 @@ def _cmd_gate(rest):
         require_lineage=require_lineage,
         allow_unverified_lineage=args.allow_unverified_lineage,
         formal_results=formal_results,
+        oracle_bytes=oracle_bytes,
     )
     emit(decision)
     return decision["exit_code"]
@@ -602,6 +606,9 @@ def _cmd_plan_verification(rest):
     parser.add_argument("--acceptance", required=True)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--profiles", required=True, help="Comma-separated qualified profile IDs")
+    parser.add_argument("--methods", default=None, help="JSON file containing requested passive QA P-Stack methods")
+    parser.add_argument("--policy-constraint", action="append", default=[])
+    parser.add_argument("--require-boundary-obligations", action="store_true", default=False)
     parser.add_argument("--request-id", default="req-verification-1")
     parser.add_argument("--operation-id", default="op-verification-1")
     parser.add_argument("--attempt-id", default="att-verification-1")
@@ -617,6 +624,7 @@ def _cmd_plan_verification(rest):
     acceptance_out = loads_strict(read_regular(args.acceptance, limit=CAP))
     subject = loads_strict(read_regular(args.subject, limit=CAP))
     profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
+    methods = loads_strict(read_regular(args.methods, limit=CAP)) if args.methods else None
     result = run_verification_stage(
         request_id=args.request_id,
         operation_id=args.operation_id,
@@ -624,6 +632,9 @@ def _cmd_plan_verification(rest):
         subject=subject,
         acceptance_output=acceptance_out,
         qualified_profiles=profiles,
+        requested_methods=methods,
+        policy_constraints=list(args.policy_constraint or []),
+        require_boundary_obligations=bool(args.require_boundary_obligations),
         route=route,
         mode="live",
     )
@@ -639,8 +650,11 @@ def _cmd_plan_prioritize(rest):
     parser.add_argument("--budget-seconds", type=int, default=None)
     parser.add_argument("--profiles", default=None)
     parser.add_argument("--risk-signals", default=None)
+    parser.add_argument("--mandatory-skip", action="append", default=[])
+    parser.add_argument("--out", default=None)
     args = parser.parse_args(rest)
 
+    from .common import canon, write_exclusive
     from .planner.risk_selection import prioritize_verification_checks
 
     ver_doc = loads_strict(read_regular(args.verification, limit=CAP))
@@ -656,7 +670,10 @@ def _cmd_plan_prioritize(rest):
         budget_seconds=args.budget_seconds,
         available_profiles=profiles,
         risk_signals=signals,
+        mandatory_skip_requests=list(args.mandatory_skip or []),
     )
+    if args.out:
+        write_exclusive(args.out, canon(result))
     emit(result)
     return 0 if result["status"] == "selected" else 2
 
@@ -668,6 +685,7 @@ def _cmd_plan_integration(rest):
     parser.add_argument("--subject", required=True)
     parser.add_argument("--contracts", default=None)
     parser.add_argument("--environments", default="", help="Comma-separated qualified environment/profile IDs")
+    parser.add_argument("--require-landed", action="store_true", default=False)
     parser.add_argument("--request-id", default="req-integration-1")
     parser.add_argument("--operation-id", default="op-integration-1")
     parser.add_argument("--attempt-id", default="att-integration-1")
@@ -694,6 +712,7 @@ def _cmd_plan_integration(rest):
         interface_contracts=contracts,
         qualified_environments=envs,
         route=route,
+        require_landed_scenario=bool(args.require_landed),
         mode="live",
     )
     if args.out:
@@ -708,6 +727,9 @@ def _cmd_compile_oracle(rest):
     parser.add_argument("--acceptance", required=True)
     parser.add_argument("--verification", required=True)
     parser.add_argument("--integration", default=None)
+    parser.add_argument("--formal-plan", action="append", default=None)
+    parser.add_argument("--risk-selection", default=None)
+    parser.add_argument("--check-overrides", default=None)
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--owner", default="qa-lead")
     parser.add_argument("--scope", default="story")
@@ -723,12 +745,22 @@ def _cmd_compile_oracle(rest):
     acc = loads_strict(read_regular(args.acceptance, limit=CAP))
     ver = loads_strict(read_regular(args.verification, limit=CAP))
     integ = loads_strict(read_regular(args.integration, limit=CAP)) if args.integration else None
+    formal_plans = (
+        [loads_strict(read_regular(p, limit=CAP)) for p in args.formal_plan]
+        if args.formal_plan
+        else None
+    )
+    risk_selection = loads_strict(read_regular(args.risk_selection, limit=CAP)) if args.risk_selection else None
+    check_overrides = loads_strict(read_regular(args.check_overrides, limit=CAP)) if args.check_overrides else None
     catalog = loads_strict(read_regular(args.catalog, limit=CAP))
     compiled = compile_plans_to_native(
         subject=subject,
         acceptance_output=acc,
         verification_output=ver,
         integration_output=integ,
+        formal_plans=formal_plans,
+        risk_selection=risk_selection,
+        check_overrides=check_overrides,
         catalog=catalog,
         owner=args.owner,
         scope=args.scope,
@@ -769,8 +801,10 @@ def _cmd_plan_formal(rest):
     parser.add_argument("--request-id", default="req-formal-1")
     parser.add_argument("--operation-id", default="op-formal-1")
     parser.add_argument("--attempt-id", default="att-formal-1")
+    parser.add_argument("--out", default=None)
     args = parser.parse_args(rest)
 
+    from .common import canon, write_exclusive
     from .planner import load_planner_config, resolve_stage_route
     from .planner.formal import run_formal_stage
 
@@ -792,8 +826,29 @@ def _cmd_plan_formal(rest):
         required=bool(args.required),
         mode="live",
     )
+    if args.out:
+        write_exclusive(args.out, canon(res))
     emit(res)
     return 0 if res["status"] in ("completed", "not_applicable") else 2
+
+
+def _cmd_formal_freeze(rest):
+    parser = _V2Parser(prog="qa-sensei formal-freeze")
+    parser.add_argument("--plan", required=True)
+    parser.add_argument("--reviewer", required=True)
+    parser.add_argument("--out", default=None)
+    args = parser.parse_args(rest)
+
+    from .common import canon, write_exclusive
+    from .planner.formal import freeze_formal_plan
+
+    doc = loads_strict(read_regular(args.plan, limit=CAP))
+    draft = doc.get("payload") if isinstance(doc, dict) and doc.get("schema") == "sensei.qa.stage-output/1.0" else doc
+    frozen = freeze_formal_plan(draft, reviewer=args.reviewer)
+    if args.out:
+        write_exclusive(args.out, canon(frozen))
+    emit(frozen)
+    return 0
 
 
 def _cmd_formal_check(rest):
@@ -801,12 +856,24 @@ def _cmd_formal_check(rest):
     parser.add_argument("--plan", required=True)
     parser.add_argument("--max-states", type=int, default=10000)
     parser.add_argument("--timeout-seconds", type=float, default=5.0)
+    parser.add_argument("--subject-digest", default=None)
+    parser.add_argument("--oracle-sha256", default=None)
+    parser.add_argument("--out", default=None)
     args = parser.parse_args(rest)
 
+    from .common import canon, write_exclusive
     from .planner.formal import verify_formal_plan
 
     plan = loads_strict(read_regular(args.plan, limit=CAP))
-    res = verify_formal_plan(plan, max_states=args.max_states, timeout_seconds=args.timeout_seconds)
+    res = verify_formal_plan(
+        plan,
+        max_states=args.max_states,
+        timeout_seconds=args.timeout_seconds,
+        subject_digest=args.subject_digest,
+        oracle_sha256=args.oracle_sha256,
+    )
+    if args.out:
+        write_exclusive(args.out, canon(res))
     emit(res)
     return 2 if res["gate_hold"] else 0
 
@@ -819,9 +886,11 @@ def _cmd_explain_failure(rest):
     parser.add_argument("--request-id", default="req-failure-1")
     parser.add_argument("--operation-id", default="op-failure-1")
     parser.add_argument("--attempt-id", default="att-failure-1")
+    parser.add_argument("--out", default=None)
     args = parser.parse_args(rest)
 
-    from .planner import BuiltinLocalSanitizer, load_planner_config, resolve_stage_route
+    from .common import canon, write_exclusive
+    from .planner import load_planner_config, resolve_stage_route
     from .planner.failure_analyst import run_failure_analyst
 
     config = load_planner_config(args.config)
@@ -835,9 +904,10 @@ def _cmd_explain_failure(rest):
         subject=subject,
         export_obj=export_obj,
         route=route,
-        sanitizer=BuiltinLocalSanitizer().sanitize,
         mode="live",
     )
+    if args.out:
+        write_exclusive(args.out, canon(result))
     emit(result)
     return 0
 
@@ -876,6 +946,8 @@ def _dispatch_v2(argv):
             return _cmd_compile_oracle(rest)
         if cmd == "plan-formal":
             return _cmd_plan_formal(rest)
+        if cmd == "formal-freeze":
+            return _cmd_formal_freeze(rest)
         if cmd == "formal-check":
             return _cmd_formal_check(rest)
         if cmd == "explain-failure":

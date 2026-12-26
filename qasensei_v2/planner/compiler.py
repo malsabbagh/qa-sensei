@@ -244,6 +244,7 @@ def compile_plans_to_native(
     stage: str = "pre_merge",
     integration_output: dict | None = None,
     formal_plans: list[dict] | None = None,
+    risk_selection: dict | None = None,
     check_overrides: dict[str, dict] | None = None,
     obligation_id: str | None = None,
     expected_verdict: str = "passed",
@@ -293,6 +294,14 @@ def compile_plans_to_native(
     if acc_payload["story_id"] != ver_payload["story_id"]:
         raise QAError("cross-plan story_id mismatch between acceptance and verification", code="cross_plan_swap")
 
+    boundary_obs = ver_payload.get("boundary_obligations") or []
+    if boundary_obs and integ is None:
+        raise QAError(
+            "verification plan declares mandatory boundary_obligations but integration plan was omitted",
+            code="missing_integration_plan",
+            details={"boundary_obligations": list(boundary_obs)},
+        )
+
     integ_payload = None
     if integ is not None:
         integ_payload = integ["payload"]
@@ -308,11 +317,11 @@ def compile_plans_to_native(
                     "not_applicable integration plan requires a nonempty reason",
                     code="missing_not_applicable_reason",
                 )
-            if ver_payload.get("boundary_obligations"):
+            if boundary_obs:
                 raise QAError(
                     "verification plan declares boundary_obligations but integration plan is not_applicable",
                     code="unresolved_integration_obligations",
-                    details={"boundary_obligations": list(ver_payload["boundary_obligations"])},
+                    details={"boundary_obligations": list(boundary_obs)},
                 )
         else:
             _check_no_commands(integ_payload, "integration_plan")
@@ -326,7 +335,8 @@ def compile_plans_to_native(
                     "applicable integration plan has no scenarios to compile",
                     code="unresolved_integration_scenario",
                 )
-            if not integ_payload.get("cleanup_steps"):
+            clean_steps = integ_payload.get("cleanup_steps")
+            if not isinstance(clean_steps, list) or not clean_steps or not all(isinstance(s, str) and s.strip() for s in clean_steps):
                 raise QAError(
                     "applicable integration plan must declare non-empty cleanup_steps",
                     code="unresolved_integration_scenario",
@@ -368,6 +378,21 @@ def compile_plans_to_native(
         })
         selected_criteria.append(cid)
 
+    # Apply #60 risk selection if provided (or embedded in verification plan).
+    # Mandatory (proof_tier='required') checks can NEVER be waived or dropped.
+    effective_risk = risk_selection if risk_selection is not None else ver_payload.get("risk_selection")
+    risk_deprioritized_decisions: list[dict] = []
+    deprioritized_opt_map: dict[str, str] = {}
+    if effective_risk is not None:
+        if not isinstance(effective_risk, dict) or effective_risk.get("status") != "selected":
+            raise QAError(
+                "risk_selection must be a selected sensei.qa.risk-selection/1.0 object",
+                code="risk_selection_hold",
+            )
+        for item in effective_risk.get("deprioritized_optional") or []:
+            if isinstance(item, dict) and isinstance(item.get("check_id"), str) and item["check_id"]:
+                deprioritized_opt_map[item["check_id"]] = str(item.get("reason") or "deferred_by_risk_selection")
+
     overrides = check_overrides or {}
     checks = []
     crit_to_checks: dict[str, list[str]] = {cid: [] for cid in selected_criteria}
@@ -376,6 +401,22 @@ def compile_plans_to_native(
 
     for chk in sorted(ver_payload["checks"], key=lambda c: c["check_id"]):
         chk_id = _sanitize_id(chk["check_id"], "CHK")
+        if chk["proof_tier"] == "optional" and (
+            chk["check_id"] in deprioritized_opt_map or chk_id in deprioritized_opt_map
+        ):
+            reason = deprioritized_opt_map.get(chk["check_id"]) or deprioritized_opt_map.get(chk_id)
+            opt_cids = sorted({_sanitize_id(cid, "C") for cid in chk["criterion_ids"] if _sanitize_id(cid, "C") in crit_to_checks})
+            risk_deprioritized_decisions.append({
+                "decision_ref": _sanitize_id(f"RISK-{chk_id}", "RISK"),
+                "kind": "risk_deprioritized_optional",
+                "status": "approved",
+                "check_id": chk_id,
+                "reason": reason,
+                "criterion_ids": opt_cids,
+                "scope": scope,
+                "stale": False,
+            })
+            continue
         prof_id = chk["profile"]
         if prof_id not in catalog_profiles:
             raise QAError(
@@ -451,8 +492,19 @@ def compile_plans_to_native(
         components = list(integ_payload.get("components") or [])
         setup_steps = list(integ_payload.get("setup_steps") or [])
         cleanup_steps = list(integ_payload.get("cleanup_steps") or [])
+        require_restart_obs = any(
+            any(tok in str(o).lower() for tok in ("persist", "durab", "restart", "storage", "datastore"))
+            for o in boundary_obs
+        )
+        has_compiled_restart_flow = False
         existing_ids = set(all_check_ids)
         for scenario in sorted(integ_payload["scenarios"], key=lambda s: s["scenario_id"]):
+            step_actions = [st.get("action") for st in (scenario.get("steps") or []) if isinstance(st, dict)]
+            w_idx = next((i for i, a in enumerate(step_actions) if a in ("write_note", "c_store_write", "ui_save")), None)
+            r_idx = next((i for i, a in enumerate(step_actions) if a in ("replace_service", "restart_service")), None)
+            rd_idx = next((i for i, a in enumerate(step_actions) if a in ("c_store_reconnect_read", "ui_reopen", "assert_persisted")), None)
+            if w_idx is not None and r_idx is not None and rd_idx is not None and w_idx < r_idx < rd_idx:
+                has_compiled_restart_flow = True
             sc_id = _sanitize_id(scenario["scenario_id"], "SC")
             chk_id = _sanitize_id(f"INT-{sc_id}", "INT")
             if chk_id in existing_ids:
@@ -505,11 +557,17 @@ def compile_plans_to_native(
 
             assertions = list(scenario.get("boundary_assertions") or [])
             ctrl = deepcopy(scenario.get("failure_restart_control") or {})
-            if not assertions:
+            if not assertions or not all(isinstance(a, str) and a.strip() for a in assertions):
                 raise QAError(
-                    f"integration scenario '{sc_id}' must declare at least one boundary_assertion",
+                    f"integration scenario '{sc_id}' must declare at least one nonempty boundary_assertion",
                     code="unresolved_integration_scenario",
                 )
+            for cfield in ("control_type", "description", "fails_when"):
+                if not isinstance(ctrl.get(cfield), str) or not ctrl[cfield].strip():
+                    raise QAError(
+                        f"integration scenario '{sc_id}' failure_restart_control.{cfield} must be nonempty",
+                        code="unresolved_integration_scenario",
+                    )
             assertions_sha = normalized_sha(assertions)
             ctrl_sha = normalized_sha(ctrl)
             sc_stage = scenario.get("stage", "pre_merge")
@@ -591,6 +649,12 @@ def compile_plans_to_native(
             for norm_cid in sc_criteria:
                 crit_to_checks_map.setdefault(norm_cid, set()).add(chk_id)
 
+        if require_restart_obs and not has_compiled_restart_flow:
+            raise QAError(
+                "persistence boundary obligation requires write -> restart/replace -> read verification order",
+                code="missing_restart_control",
+            )
+
         # Rebuild mappings sorted by criterion_id including compiled integration checks.
         mappings = [
             {"criterion_id": cid, "check_ids": sorted(crit_to_checks_map[cid])}
@@ -634,7 +698,7 @@ def compile_plans_to_native(
 
     # Bind optional/required FormalPlan/v1 obligations into oracle decisions (#78).
     # Formal proofs NEVER replace behavioral check coverage.
-    decisions: list[dict] = []
+    decisions: list[dict] = list(risk_deprioritized_decisions)
     formal_obligations: list[dict] = []
     if formal_plans:
         from .formal import CHECKER_ID, FORMAL_PLAN_SCHEMA, validate_formal_plan_draft

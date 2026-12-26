@@ -250,10 +250,18 @@ def verify_formal_plan(
     *,
     max_states: int = 10000,
     timeout_seconds: float = 5.0,
+    subject_digest: str | None = None,
+    oracle_sha256: str | None = None,
 ) -> dict:
     """Execute the pinned formal checker against a reviewed, frozen `FormalPlan/v1`."""
+    from ..common import S64
+
     if not isinstance(plan, dict) or plan.get("schema") != FORMAL_PLAN_SCHEMA:
         raise QAError(f"formal plan schema must be {FORMAL_PLAN_SCHEMA}", code="invalid_formal_plan")
+    if subject_digest is not None and (not isinstance(subject_digest, str) or not S64.fullmatch(subject_digest)):
+        raise QAError("subject_digest must be a 64-hex sha256", code="invalid_digest")
+    if oracle_sha256 is not None and (not isinstance(oracle_sha256, str) or not S64.fullmatch(oracle_sha256)):
+        raise QAError("oracle_sha256 must be a 64-hex sha256", code="invalid_digest")
     required = bool(plan.get("required", False))
     requested = bool(plan.get("requested", True))
     representation = plan.get("representation", "abstract_model")
@@ -267,7 +275,7 @@ def verify_formal_plan(
             "unsupported",
             "no_counterexample_within_bounds",
         )
-        return {
+        out = {
             "schema": FORMAL_RESULT_SCHEMA,
             "plan_id": plan["plan_id"],
             "criterion_id": plan["criterion_id"],
@@ -285,6 +293,11 @@ def verify_formal_plan(
             "reason": reason,
             "replaces_behavioral_qa": False,
         }
+        if subject_digest is not None:
+            out["subject_digest"] = subject_digest
+        if oracle_sha256 is not None:
+            out["oracle_sha256"] = oracle_sha256
+        return out
 
     if not requested:
         return _result("not_requested", reason="Formal verification was not requested for this property.")

@@ -2066,6 +2066,26 @@ def bind_plan(
         "deferred_work": oracle.get("deferred_work", []),
         "limits": limits,
     }
+    criterion_set = set(criterion_ids)
+    bound_formal_obligations = []
+    for dec in oracle.get("decisions", []):
+        if not isinstance(dec, dict) or dec.get("kind") != "formal_obligation":
+            continue
+        dec_cids = list(dec.get("criterion_ids") or [])
+        target_cid = dec_cids[0] if dec_cids else None
+        if target_cid not in criterion_set:
+            continue
+        bound_formal_obligations.append({
+            "plan_id": dec["plan_id"],
+            "criterion_id": target_cid,
+            "plan_digest": dec["plan_digest"],
+            "checker_id": dec["checker_id"],
+            "required": bool(dec.get("required", False)),
+            "representation": dec["representation"],
+            "decision_ref": dec["decision_ref"],
+        })
+    if bound_formal_obligations:
+        plan_dict["formal_obligations"] = bound_formal_obligations
     _try_contracts_validate("plan-v2", plan_dict)
 
     plan_bytes = canon(plan_dict)

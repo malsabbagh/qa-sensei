@@ -210,6 +210,12 @@
         "string",
         "null"
       ]
+    },
+    "formal_obligations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/formal-obligation-ref"
+      }
     }
   },
   "required": [
@@ -450,6 +456,51 @@
         "failed",
         "not_verified",
         "deferred"
+      ],
+      "additionalProperties": false
+    },
+    "formal-obligation-ref": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "criterion_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "plan_digest": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "checker_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "representation": {
+          "enum": [
+            "abstract_model",
+            "implementation"
+          ]
+        },
+        "decision_ref": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "plan_id",
+        "criterion_id",
+        "plan_digest",
+        "checker_id",
+        "required",
+        "representation",
+        "decision_ref"
       ],
       "additionalProperties": false
     }

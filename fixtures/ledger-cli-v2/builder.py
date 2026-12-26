@@ -98,6 +98,15 @@ def main(argv=None):
     p_show.add_argument("entry_id")
     p_show.add_argument("--json", action="store_true")
 
+    p_list = sub.add_parser("list")
+    p_list.add_argument("--json", action="store_true")
+
+    p_transfer = sub.add_parser("transfer")
+    p_transfer.add_argument("--a", type=int, required=True)
+    p_transfer.add_argument("--b", type=int, required=True)
+    p_transfer.add_argument("--amt", type=int, required=True)
+    p_transfer.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     if args.version:
         print(f"ledger-cli {{VERSION}}")
@@ -116,6 +125,23 @@ def main(argv=None):
             print(json.dumps({{"id": args.entry_id, "text": ""}}, sort_keys=True, separators=(",", ":")))
             return 0
         print(json.dumps({{"id": args.entry_id, "text": entries[args.entry_id]}}, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.cmd == "list":
+        entries = _load_entries()
+        print(json.dumps({{"count": len(entries), "ids": sorted(entries.keys()), "entries": entries}}, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.cmd == "transfer":
+        if args.amt < 0 or args.amt > args.a:
+            print(json.dumps({{"ok": False, "error": "invalid_amount"}}, sort_keys=True, separators=(",", ":")))
+            return 2
+        if VARIANT == "faulty_zero_exit":
+            a_next = args.a - args.amt
+            b_next = args.b
+            print(json.dumps({{"ok": True, "a_next": a_next, "b_next": b_next, "total": a_next + b_next}}, sort_keys=True, separators=(",", ":")))
+            return 0
+        a_next = args.a - args.amt
+        b_next = args.b + args.amt
+        print(json.dumps({{"ok": True, "a_next": a_next, "b_next": b_next, "total": a_next + b_next}}, sort_keys=True, separators=(",", ":")))
         return 0
     parser.print_help()
     return 2
@@ -170,6 +196,161 @@ def build_ledger_wheel(
     lock_path = out_path / "requirements.lock"
     lock_path.write_text(f"{dist_name}=={version} --hash=sha256:{wheel_sha}\n", encoding="utf-8")
     return wheel_path, lock_path
+
+
+def build_ledger_git_repo_and_wheel(
+    repo_dir: str | Path,
+    dist_dir: str | Path,
+    *,
+    variant: str = "good",
+    dist_name: str = "ledger-cli",
+    version: str = "1.0.0",
+    commit_message: str | None = None,
+    operation_id: str = "op-build-1",
+    scope: str = "story",
+    stage: str = "pre_merge",
+    repo_label: str = "malsabbagh/ledger-cli-v2",
+) -> dict:
+    """Create a clean Git repo, build its deterministic wheel, and return verified lineage metadata."""
+    import os
+    import subprocess
+    from datetime import datetime, timezone
+
+    rpath = Path(repo_dir).resolve()
+    rpath.mkdir(parents=True, exist_ok=True)
+    norm_name = _normalize_dist_name(dist_name)
+    pkg_dir = rpath / norm_name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text(_render_init_py(variant, version), encoding="utf-8")
+    (pkg_dir / "cli.py").write_text(_render_cli_py(variant, version), encoding="utf-8")
+    (rpath / "README.md").write_text(f"# {dist_name} ({variant}, v{version})\n", encoding="utf-8")
+
+    env = {
+        "HOME": str(rpath),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "QA Fixture",
+        "GIT_AUTHOR_EMAIL": "qa-fixture@example.test",
+        "GIT_COMMITTER_NAME": "QA Fixture",
+        "GIT_COMMITTER_EMAIL": "qa-fixture@example.test",
+    }
+
+    def _git(*args):
+        return subprocess.check_output(["git", "-C", str(rpath), *args], env=env, text=True).strip()
+
+    _git("init", "-b", "main")
+    (rpath / ".base").write_text("base\n", encoding="utf-8")
+    _git("add", ".base")
+    _git("commit", "-m", "base commit")
+    base_commit = _git("rev-parse", "HEAD")
+
+    _git("add", ".")
+    msg = commit_message or f"ledger-cli {variant} {version} ({operation_id})"
+    _git("commit", "-m", msg)
+    commit_sha = _git("rev-parse", "HEAD")
+    tree_sha = _git("rev-parse", "HEAD^{tree}")
+    diff_bytes = subprocess.check_output(["git", "-C", str(rpath), "diff", base_commit, commit_sha], env=env)
+    diff_sha = hashlib.sha256(diff_bytes).hexdigest()
+
+    wheel_path, lock_path = build_ledger_wheel(dist_dir, variant=variant, dist_name=dist_name, version=version)
+    wheel_raw = wheel_path.read_bytes()
+    wheel_sha = hashlib.sha256(wheel_raw).hexdigest()
+    wheel_size = len(wheel_raw)
+
+    recipe_sha = hashlib.sha256(f"qasensei-ledger-builder:{variant}:{version}".encode("utf-8")).hexdigest()
+    materials_sha = hashlib.sha256(f"{commit_sha}:{tree_sha}:{lock_path.read_text(encoding='utf-8')}".encode("utf-8")).hexdigest()
+    builder_id = "qasensei-ledger-fixture-builder/1.0"
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    build_receipt = {
+        "schema": "sensei.code.build-receipt/1.0",
+        "producer": "code-sensei",
+        "receipt_id": f"build-{operation_id}-{commit_sha[:8]}",
+        "operation_id": operation_id,
+        "plan_sha256": hashlib.sha256(f"plan:{operation_id}:{commit_sha}".encode("utf-8")).hexdigest(),
+        "revision": commit_sha,
+        "scope": scope,
+        "stage": stage,
+        "repository": str(rpath),
+        "base_commit": base_commit,
+        "commit": commit_sha,
+        "tree": tree_sha,
+        "diff_sha256": diff_sha,
+        "recipe_sha256": recipe_sha,
+        "materials_sha256": materials_sha,
+        "builder_id": builder_id,
+        "builder_profile": "pure-stdlib-wheel/1",
+        "platform": "any",
+        "output_kind": "wheel",
+        "digest_algorithm": "sha256",
+        "digest_scope": "wheel_archive",
+        "output_sha256": wheel_sha,
+        "authenticated": True,
+        "attestation_ref": f"attest:{operation_id}:{wheel_sha[:12]}",
+        "created_at": created_at,
+    }
+    trusted_policy = {
+        "trusted_producers": ["code-sensei"],
+        "trusted_builders": [builder_id],
+        "allowed_attestation_prefixes": ["attest:"],
+        "require_authenticated": True,
+    }
+    expected_subject = {
+        "repository": str(rpath),
+        "base_commit": base_commit,
+        "commit": commit_sha,
+        "tree": tree_sha,
+        "diff_sha256": diff_sha,
+        "recipe_sha256": recipe_sha,
+        "materials_sha256": materials_sha,
+        "builder_id": builder_id,
+        "builder_profile": "pure-stdlib-wheel/1",
+        "platform": "any",
+        "stage": stage,
+        "operation_id": operation_id,
+    }
+    subject = {
+        "kind": "package",
+        "label": f"{variant}-{version}",
+        "source_qualified": False,
+        "operation_id": operation_id,
+        "artifact": {
+            "kind": "wheel",
+            "platform": "any",
+            "algorithm": "sha256",
+            "digest_scope": "wheel_archive",
+            "expected_sha256": wheel_sha,
+        },
+    }
+    runtime_profile = {
+        "wheel_path": str(wheel_path),
+        "lock_path": str(lock_path),
+        "dist_name": dist_name,
+        "version": version,
+        "module_name": norm_name,
+        "entry_point": dist_name,
+        "expected_wheel_sha256": wheel_sha,
+        "expected_wheel_size": wheel_size,
+    }
+    return {
+        "repo_dir": rpath,
+        "repo_label": repo_label,
+        "base_commit": base_commit,
+        "commit": commit_sha,
+        "tree": tree_sha,
+        "diff_sha256": diff_sha,
+        "wheel_path": wheel_path,
+        "lock_path": lock_path,
+        "wheel_sha256": wheel_sha,
+        "wheel_size": wheel_size,
+        "subject": subject,
+        "expected_subject": expected_subject,
+        "runtime_profile": runtime_profile,
+        "build_receipt": build_receipt,
+        "trusted_policy": trusted_policy,
+    }
 
 
 def main():

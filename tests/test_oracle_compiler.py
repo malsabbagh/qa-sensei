@@ -442,6 +442,187 @@ class OracleCompilerTests(unittest.TestCase):
             )
         self.assertEqual(ctx_na.exception.code, "unresolved_integration_obligations")
 
+    def test_omitted_integration_refused_with_boundary_obligations_and_risk_selection_flows(self):
+        """Round-2 P0-1: missing IntegrationPlan refuses when boundary_obligations exist; #60 risk flows."""
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from qasensei_v2.common import canon, normalized_sha
+        from qasensei_v2.planner.envelope import build_stage_output
+        from qasensei_v2.planner.risk_selection import prioritize_verification_checks
+
+        subj, acc, ver_base, _ = _build_stage_chain(rev=1, total_expected=875)
+        vp = dict(ver_base["payload"])
+        vp["boundary_obligations"] = ["persist_across_subprocess_restart"]
+        # Add one optional check alongside the mandatory check to verify #60 risk selection flow.
+        opt_chk = dict(vp["checks"][0])
+        opt_chk["check_id"] = "CHK-opt-low"
+        opt_chk["proof_tier"] = "optional"
+        vp["checks"] = list(vp["checks"]) + [opt_chk]
+        ver = build_stage_output(
+            stage="verification",
+            request_id="req-v-b", operation_id="op-b", attempt_id="att-v-b",
+            subject=subj, projected_input={"story_id": vp["story_id"]},
+            sanitized_input_digest=normalized_sha(vp), prompt_version="verification-designer/1.0",
+            route=ver_base["route"], status="completed", payload_schema=vp["schema"],
+            payload=vp, parent_artifact_digest=acc["artifact_digest"],
+        )
+        catalog = {
+            "schema": "sensei.qa.profile-catalog/1.0",
+            "profiles": {
+                "fixture-double/1": {
+                    "profile_digest": normalized_sha({"p": "fixture-double/1"}),
+                    "requires_teardown": False,
+                    "max_timeout_seconds": 30,
+                    "qualified": True,
+                }
+            },
+        }
+        # API refusal when integration_output=None
+        with self.assertRaises(QAError) as ctx:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=None, catalog=catalog,
+            )
+        self.assertEqual(ctx.exception.code, "missing_integration_plan")
+
+        # Public CLI refusal when --integration omitted
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "s.json").write_bytes(canon(subj))
+            (t / "a.json").write_bytes(canon(acc))
+            (t / "v.json").write_bytes(canon(ver))
+            (t / "c.json").write_bytes(canon(catalog))
+            proc = subprocess.run(
+                [sys.executable, str(repo_root / "qasensei.py"), "compile-oracle",
+                 "--subject", str(t / "s.json"), "--acceptance", str(t / "a.json"),
+                 "--verification", str(t / "v.json"), "--catalog", str(t / "c.json"),
+                 "--out-dir", str(t / "out")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("missing_integration_plan", proc.stdout + proc.stderr)
+
+        # Clean persistence integration plan passes; blank cleanup or missing restart control refuses
+        crit_id = acc["payload"]["criteria"][0]["criterion_id"]
+
+        def _mk_int(steps, cleanup):
+            pl = {
+                "schema": "sensei.qa.integration-plan/1.0",
+                "story_id": vp["story_id"],
+                "applicability": "applicable",
+                "not_applicable_reason": None,
+                "parent_artifact_digest": ver["artifact_digest"],
+                "stage_scope": "pre_merge",
+                "components": ["app", "store"],
+                "setup_steps": ["init"],
+                "scenarios": [{
+                    "scenario_id": "SC-1",
+                    "criterion_ids": [crit_id],
+                    "profile": "fixture-double/1",
+                    "stage": "pre_merge",
+                    "steps": steps,
+                    "boundary_assertions": ["entry persists after restart"],
+                    "failure_restart_control": {
+                        "control_type": "memory_loss",
+                        "description": "loses entry on restart",
+                        "fails_when": "missing after restart",
+                    },
+                    "preserves_unrelated_data": True,
+                    "evidence_types": ["json_stdout"],
+                }],
+                "cleanup_steps": cleanup,
+            }
+            return build_stage_output(
+                stage="integration", request_id="req-i-b", operation_id="op-b", attempt_id="att-i-b",
+                subject=subj, projected_input={"story_id": vp["story_id"]},
+                sanitized_input_digest=normalized_sha(pl), prompt_version="integration-designer/1.0",
+                route=ver_base["route"], status="completed", payload_schema=pl["schema"],
+                payload=pl, parent_artifact_digest=ver["artifact_digest"],
+            )
+
+        with self.assertRaises(QAError) as ctx_clean:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=_mk_int([
+                    {"step_id": "s1", "action": "write_note", "target": "app", "criterion_ids": [crit_id], "expected_effect": "w"},
+                    {"step_id": "s2", "action": "restart_service", "target": "app", "criterion_ids": [crit_id], "expected_effect": "r"},
+                    {"step_id": "s3", "action": "assert_persisted", "target": "store", "criterion_ids": [crit_id], "expected_effect": "ok"},
+                ], ["   "]),
+                catalog=catalog,
+            )
+        self.assertEqual(ctx_clean.exception.code, "unresolved_integration_scenario")
+
+        with self.assertRaises(QAError) as ctx_rst:
+            compile_plans_to_native(
+                subject=subj, acceptance_output=acc, verification_output=ver,
+                integration_output=_mk_int([
+                    {"step_id": "s1", "action": "write_note", "target": "app", "criterion_ids": [crit_id], "expected_effect": "w"},
+                ], ["cleanup"]),
+                catalog=catalog,
+            )
+        self.assertEqual(ctx_rst.exception.code, "missing_restart_control")
+
+        # Risk selection drops deprioritized optional check into decisions, NEVER mandatory check
+        risk_res = prioritize_verification_checks(
+            vp,
+            risk_signals={
+                "CHK-ledger-behavioral": {"risk_score": 100, "estimated_cost_seconds": 10, "reason": "mandatory"},
+                "CHK-opt-low": {"risk_score": 5, "estimated_cost_seconds": 50, "reason": "low risk"},
+            },
+            budget_seconds=15,
+            mandatory_skip_requests=["CHK-ledger-behavioral"],
+        )
+        compiled_risk = compile_plans_to_native(
+            subject=subj, acceptance_output=acc, verification_output=ver,
+            integration_output=_mk_int([
+                {"step_id": "s1", "action": "write_note", "target": "app", "criterion_ids": [crit_id], "expected_effect": "w"},
+                {"step_id": "s2", "action": "restart_service", "target": "app", "criterion_ids": [crit_id], "expected_effect": "r"},
+                {"step_id": "s3", "action": "assert_persisted", "target": "store", "criterion_ids": [crit_id], "expected_effect": "ok"},
+            ], ["cleanup"]),
+            risk_selection=risk_res,
+            catalog=catalog,
+        )
+        cids = [c["check_id"] for c in compiled_risk["draft"]["checks"]]
+        self.assertIn("CHK-ledger-behavioral", cids)
+        self.assertIn("INT-SC-1", cids)
+        self.assertNotIn("CHK-opt-low", cids)
+        self.assertTrue(any(d.get("kind") == "risk_deprioritized_optional" and d.get("check_id") == "CHK-opt-low" for d in compiled_risk["draft"]["decisions"]))
+
+        # No boundary obligations + legitimate not_applicable with reason remains allowed
+        vp_no_b = dict(ver_base["payload"])
+        vp_no_b["boundary_obligations"] = []
+        ver_no_b = build_stage_output(
+            stage="verification", request_id="req-v-nb", operation_id="op-nb", attempt_id="att-v-nb",
+            subject=subj, projected_input={"story_id": vp_no_b["story_id"]},
+            sanitized_input_digest=normalized_sha(vp_no_b), prompt_version="verification-designer/1.0",
+            route=ver_base["route"], status="completed", payload_schema=vp_no_b["schema"],
+            payload=vp_no_b, parent_artifact_digest=acc["artifact_digest"],
+        )
+        na_pl = {
+            "schema": "sensei.qa.integration-plan/1.0",
+            "story_id": vp_no_b["story_id"],
+            "applicability": "not_applicable",
+            "not_applicable_reason": "Purely in-memory unit story with zero boundary crossings.",
+            "parent_artifact_digest": ver_no_b["artifact_digest"],
+            "stage_scope": "pre_merge",
+            "components": [], "setup_steps": [], "scenarios": [], "cleanup_steps": [],
+        }
+        na_out = build_stage_output(
+            stage="integration", request_id="req-i-nb", operation_id="op-nb", attempt_id="att-i-nb",
+            subject=subj, projected_input={"story_id": vp_no_b["story_id"]},
+            sanitized_input_digest=normalized_sha(na_pl), prompt_version="integration-designer/1.0",
+            route=ver_base["route"], status="not_applicable", payload_schema=na_pl["schema"],
+            payload=na_pl, parent_artifact_digest=ver_no_b["artifact_digest"],
+        )
+        ok_na = compile_plans_to_native(
+            subject=subj, acceptance_output=acc, verification_output=ver_no_b,
+            integration_output=na_out, catalog=catalog,
+        )
+        self.assertEqual(ok_na["compile_manifest"]["integration_status"], "not_applicable")
+
 
 if __name__ == "__main__":
     unittest.main()

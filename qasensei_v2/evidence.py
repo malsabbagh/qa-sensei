@@ -1,4 +1,5 @@
 """QA-Sensei v2 evidence bundle execution, capture inspection, offline verification, reporting, export, and gate."""
+from copy import deepcopy
 import html
 import os
 import stat
@@ -1234,6 +1235,8 @@ def build_report_v2(
         "next_unresolved_action": next_action,
         "error": receipt.get("error"),
     }
+    if isinstance(plan.get("formal_obligations"), list) and plan["formal_obligations"]:
+        report["formal_obligations"] = deepcopy(plan["formal_obligations"])
     return report
 
 
@@ -1531,6 +1534,8 @@ def export_v2(
         "marker_ref": marker_ref,
         "dependencies": dependencies,
     }
+    if isinstance(report_obj.get("formal_obligations"), list) and report_obj["formal_obligations"]:
+        export_obj["formal_obligations"] = deepcopy(report_obj["formal_obligations"])
 
     proj = check_manager_projection(report_obj, export_obj)
     if not proj["representable"]:
@@ -1723,12 +1728,90 @@ def verify_export_v2(
     return raw_export, export_obj, report_obj
 
 
+def _extract_expected_formal_obligations(
+    report_or_export,
+    *,
+    oracle=None,
+    oracle_bytes=None,
+    expected_formal_obligations=None,
+):
+    """Resolve frozen expected formal obligations and any oracle-identity errors."""
+    errors = []
+    if oracle_bytes is not None:
+        actual_sha = sha256_bytes(oracle_bytes)
+        if report_or_export.get("oracle_sha256") != actual_sha:
+            errors.append("formal_oracle_mismatch")
+        try:
+            oracle = loads_strict(oracle_bytes)
+        except QAError:
+            errors.append("formal_oracle_invalid")
+            return None, errors
+    if oracle is not None:
+        if not isinstance(oracle, dict) or oracle.get("schema") != "sensei.qa.oracle/1.0":
+            errors.append("formal_oracle_invalid")
+            return None, errors
+        if oracle_bytes is None:
+            actual_sha = sha256_bytes(canon(oracle))
+            if report_or_export.get("oracle_sha256") and report_or_export.get("oracle_sha256") != actual_sha:
+                errors.append("formal_oracle_mismatch")
+        exp_criteria = None
+        if isinstance(report_or_export.get("criteria"), list):
+            exp_criteria = {
+                c["criterion_id"] for c in report_or_export["criteria"]
+                if isinstance(c, dict) and isinstance(c.get("criterion_id"), str)
+            }
+        elif isinstance(report_or_export.get("obligation_id"), str) and report_or_export["obligation_id"]:
+            obl_id = report_or_export["obligation_id"]
+            obl_entry = next(
+                (o for o in (oracle.get("obligations") or []) if isinstance(o, dict) and o.get("obligation_id") == obl_id),
+                None,
+            )
+            if obl_entry is not None:
+                obl_check_ids = set(obl_entry.get("check_ids") or [])
+                exp_criteria = {
+                    cov["criterion_id"]
+                    for cov in (oracle.get("coverage") or [])
+                    if isinstance(cov, dict)
+                    and cov.get("criterion_plan_status") == "mapped"
+                    and set(cov.get("check_ids") or []) & obl_check_ids
+                }
+        extracted = []
+        for dec in oracle.get("decisions") or []:
+            if not isinstance(dec, dict) or dec.get("kind") != "formal_obligation":
+                continue
+            dec_cids = list(dec.get("criterion_ids") or [])
+            cid = dec_cids[0] if dec_cids else None
+            if exp_criteria is not None and cid not in exp_criteria:
+                continue
+            extracted.append({
+                "plan_id": dec.get("plan_id"),
+                "criterion_id": cid,
+                "plan_digest": dec.get("plan_digest"),
+                "checker_id": dec.get("checker_id"),
+                "required": bool(dec.get("required", False)),
+                "representation": dec.get("representation"),
+                "decision_ref": dec.get("decision_ref"),
+            })
+        return extracted, errors
+    if expected_formal_obligations is not None:
+        if not isinstance(expected_formal_obligations, list):
+            errors.append("invalid_expected_formal_obligations")
+            return None, errors
+        return list(expected_formal_obligations), errors
+    if isinstance(report_or_export.get("formal_obligations"), list):
+        return list(report_or_export["formal_obligations"]), errors
+    return None, errors
+
+
 def gate_v2(
     report_or_export,
     *,
     require_lineage=True,
     allow_unverified_lineage=False,
     formal_results=None,
+    expected_formal_obligations=None,
+    oracle=None,
+    oracle_bytes=None,
 ):
     """Evaluate gate decision in exact #19 precedence order and emit ALL reasons."""
     if not isinstance(report_or_export, dict):
@@ -1812,22 +1895,62 @@ def gate_v2(
     elif verdict != "passed":
         hold_reasons.append("invalid_verdict")
 
-    # 6. Optional/required formal-verification results (#78).
+    # 6. Optional/required formal-verification results (#78, round-2 P0-2).
+    # Reconciles supplied results strictly against the frozen expected set.
     # Formal proofs NEVER override failed or incomplete behavioral QA.
+    valid_formal_statuses = (
+        "proved_under_assumptions",
+        "no_counterexample_within_bounds",
+        "counterexample",
+        "unknown_timeout",
+        "unsupported",
+        "not_requested",
+    )
+    expected_obs, oracle_errs = _extract_expected_formal_obligations(
+        report_or_export,
+        oracle=oracle,
+        oracle_bytes=oracle_bytes,
+        expected_formal_obligations=expected_formal_obligations,
+    )
+    hold_reasons.extend(oracle_errs)
     formal_summary = None
-    if formal_results is not None:
-        if not isinstance(formal_results, list):
+    has_expected = isinstance(expected_obs, list) and len(expected_obs) > 0
+    if has_expected or formal_results is not None:
+        expected_map = {}
+        if has_expected:
+            for idx, ob in enumerate(expected_obs):
+                if (
+                    not isinstance(ob, dict)
+                    or not isinstance(ob.get("plan_id"), str)
+                    or not ob["plan_id"]
+                    or not isinstance(ob.get("criterion_id"), str)
+                    or not ob["criterion_id"]
+                    or not isinstance(ob.get("plan_digest"), str)
+                    or not S64.fullmatch(ob["plan_digest"])
+                    or not isinstance(ob.get("checker_id"), str)
+                    or not ob["checker_id"]
+                    or not isinstance(ob.get("required"), bool)
+                ):
+                    hold_reasons.append(f"invalid_expected_formal_obligation:{idx}")
+                    continue
+                if ob["plan_id"] in expected_map:
+                    hold_reasons.append(f"duplicate_expected_formal_obligation:{ob['plan_id']}")
+                    continue
+                expected_map[ob["plan_id"]] = ob
+
+        required_pids = {pid for pid, ob in expected_map.items() if ob["required"] is True}
+        formal_summary = []
+        seen_pids = set()
+        seen_digests = set()
+
+        if formal_results is None:
+            for pid in sorted(required_pids):
+                hold_reasons.append(f"formal_missing_required:{pid}")
+        elif not isinstance(formal_results, list):
             hold_reasons.append("invalid_formal_results")
+            for pid in sorted(required_pids):
+                hold_reasons.append(f"formal_missing_required:{pid}")
         else:
-            formal_summary = []
-            valid_formal_statuses = (
-                "proved_under_assumptions",
-                "no_counterexample_within_bounds",
-                "counterexample",
-                "unknown_timeout",
-                "unsupported",
-                "not_requested",
-            )
             for idx, fres in enumerate(formal_results):
                 if not isinstance(fres, dict) or fres.get("schema") != "sensei.qa.formal-result/1.0":
                     hold_reasons.append(f"invalid_formal_result:{idx}")
@@ -1835,31 +1958,68 @@ def gate_v2(
                 if fres.get("replaces_behavioral_qa") is not False:
                     hold_reasons.append(f"formal_replaces_behavioral_refused:{fres.get('plan_id', idx)}")
                     continue
+                pid = fres.get("plan_id")
                 p_digest = fres.get("plan_digest")
                 checker_id = fres.get("checker_id")
-                if not isinstance(p_digest, str) or not S64.fullmatch(p_digest) or not isinstance(checker_id, str) or not checker_id:
+                if not isinstance(pid, str) or not pid or not isinstance(p_digest, str) or not S64.fullmatch(p_digest) or not isinstance(checker_id, str) or not checker_id:
                     hold_reasons.append(f"invalid_formal_provenance:{fres.get('plan_id', idx)}")
                     continue
                 f_status = fres.get("status")
-                f_req = bool(fres.get("required", False))
                 if f_status not in valid_formal_statuses:
-                    hold_reasons.append(f"invalid_formal_status:{fres.get('plan_id', idx)}")
+                    hold_reasons.append(f"invalid_formal_status:{pid}")
                     continue
+                if pid in seen_pids or p_digest in seen_digests:
+                    hold_reasons.append(f"formal_duplicate_result:{pid}")
+                    continue
+                seen_pids.add(pid)
+                seen_digests.add(p_digest)
+
+                if has_expected:
+                    exp = expected_map.get(pid)
+                    if exp is None:
+                        hold_reasons.append(f"formal_unexpected_plan:{pid}")
+                        continue
+                    if p_digest != exp["plan_digest"]:
+                        hold_reasons.append(f"formal_digest_mismatch:{pid}")
+                    if fres.get("criterion_id") != exp["criterion_id"]:
+                        hold_reasons.append(f"formal_criterion_mismatch:{pid}")
+                    if checker_id != exp["checker_id"]:
+                        hold_reasons.append(f"formal_checker_mismatch:{pid}")
+                    if type(fres.get("required")) is not bool or fres["required"] != exp["required"]:
+                        hold_reasons.append(f"formal_required_mismatch:{pid}")
+                    if exp.get("representation") is not None and fres.get("representation") != exp["representation"]:
+                        hold_reasons.append(f"formal_representation_mismatch:{pid}")
+                    if fres.get("subject_digest") is not None and report_or_export.get("subject_digest") and fres["subject_digest"] != report_or_export["subject_digest"]:
+                        hold_reasons.append(f"formal_subject_mismatch:{pid}")
+                    if fres.get("oracle_sha256") is not None and report_or_export.get("oracle_sha256") and fres["oracle_sha256"] != report_or_export["oracle_sha256"]:
+                        hold_reasons.append(f"formal_oracle_mismatch:{pid}")
+                    effective_req = exp["required"]
+                else:
+                    if fres.get("subject_digest") is not None and report_or_export.get("subject_digest") and fres["subject_digest"] != report_or_export["subject_digest"]:
+                        hold_reasons.append(f"formal_subject_mismatch:{pid}")
+                    if fres.get("oracle_sha256") is not None and report_or_export.get("oracle_sha256") and fres["oracle_sha256"] != report_or_export["oracle_sha256"]:
+                        hold_reasons.append(f"formal_oracle_mismatch:{pid}")
+                    effective_req = bool(fres.get("required", False))
+
                 formal_summary.append({
-                    "plan_id": fres.get("plan_id"),
+                    "plan_id": pid,
                     "criterion_id": fres.get("criterion_id"),
                     "plan_digest": p_digest,
                     "checker_id": checker_id,
                     "status": f_status,
-                    "required": f_req,
+                    "required": effective_req,
                     "implementation_proof_claimed": bool(fres.get("implementation_proof_claimed", False)),
                     "replaces_behavioral_qa": False,
                 })
-                if f_req:
+                if effective_req:
                     if f_status == "counterexample":
-                        fail_reasons.append("formal_counterexample")
+                        fail_reasons.append(f"formal_counterexample:{pid}")
                     elif f_status in ("unknown_timeout", "unsupported", "no_counterexample_within_bounds", "not_requested"):
-                        hold_reasons.append(f"formal_required_{f_status}")
+                        hold_reasons.append(f"formal_required_{f_status}:{pid}")
+
+            if has_expected:
+                for pid in sorted(required_pids - seen_pids):
+                    hold_reasons.append(f"formal_missing_required:{pid}")
 
     # Precedence: holds (2) > verified failure (1) > incomplete (2) > pass (0).
     if hold_reasons:
