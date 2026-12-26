@@ -135,3 +135,27 @@ the checkout with `manager-sensei` verified absent (`standalone_manager_absent: 
   `docs/browser-journey-profile.md`).
 - Authorized Daybreak evaluation remains open under `#63` (no Daybreak
   binary/service is present on the qualification host).
+
+## Round-2 installed CLI & Manager `#120` qualification receipt (P0-1, P0-2, P1-1)
+
+Executed on December 25, 2026 via the ordinary installed `qa-sensei` CLI
+executable in a fresh isolated virtual environment outside the checkout
+(`standalone_manager_absent_during_qa: true`).
+
+- **Wheel SHA-256:** `e8f113b1a5902164fc97628c1f5ae373d63215cd09c1fb1451b15b2e441266fc`
+- **Before-fix P0 reproductions on `60b5f0c`:**
+  - P0-1: `VerificationPlan` with `boundary_obligations: ["persist_across_subprocess_restart"]` and `integration_output=None` compiled with `integration_status: "not_provided"` and `compiled_integration_check_ids: []`. Now refused with `missing_integration_plan` (API and `compile-oracle` CLI).
+  - P0-2: `gate_v2` with passing export and omitted `formal_results=None` exited `0`; caller flipping `required: false` with `status: "unknown_timeout"` exited `0`; `compile-oracle --help` had no `--formal-plan` flag. Now `compile-oracle --formal-plan`, `formal-freeze`, `formal-check --subject-digest/--oracle-sha256`, and `gate --format 2 --oracle` strictly reconcile exact frozen formal obligations and reject missing, duplicate, swapped, stale, and `required`-flipped results.
+- **Public CLI live stages (`0` repairs, `0` replay calls, `cost_usd: null`):**
+  - `plan-acceptance` (`gemma4:latest`): `544`/`1691`/`2235` tokens, `artifact_digest: 098853a708838f13988bc5392243713842ac144790daef538f5a88cd21474988`
+  - `plan-verification` (`gemma4:latest`, selective passive P-Stack pins `pstack.principle-prove-it-works` `2ac11df6babf4f17fbc9ea1b163c79c4ee6efbfdc2ef123555c79f96f79ff6a3` & `pstack.principle-test-behavior-not-implementation` `f78945a89702b4b17b6537930a6df3aacfdd561ea22b09b4a78c0fc4ba608c21`): `1067`/`2177`/`3244` tokens, `artifact_digest: 85f778e619ae00459193b81295fb1a41d86c5efee8eeb7311c562e3275231cf7`
+  - `plan-integration --require-landed` (override `qwen2.5-coder:14b`): `777`/`937`/`1714` tokens, `scenario_count: 2` (`INT-scenario1`, `INT-scenario2`), `artifact_digest: 441ac8a2b6e081f1999ddf7c3b6309ad55ebed454f4f28c8dfc0ea2ebb173a89`
+  - `plan-formal` ×2 (`gemma4:latest`): `FP-ledger-conservation` (`618`/`917`/`1535` tokens, `artifact_digest: bc5e3c0000796f26aae8fe74cea8fe2a22603c57b30e8403225d094500c3092a`), `FP-ledger-count-monotone` (`591`/`840`/`1431` tokens, `artifact_digest: a22d611d4fce1e065923908840f7338fd3d3440d253edcb92e83f470bd094300`)
+  - `explain-failure` (`gemma4:latest`): `784`/`1251`/`2035` tokens, `export_unchanged: true`, `artifact_digest: 3d16aa35d09de7c29ce3b47766a57a7721619517992fb65ae361ad617ed2f479` (fixed pre-existing `BuiltinLocalSanitizer().sanitize` `AttributeError` in `qasensei_v2/cli.py`).
+- **Frozen oracle & distinct checks:** `design_sha256: af16e1c297fe7055832efde739900252f0f15a3da0fa8d6574225b3a075c4a31`, `oracle_sha256: 12a90d05b1fe827a5b90034b684eb09edbc127ea51b1cbfedd7dc6d3a4812192`, `distinct_expected_count: 4`, `formal_obligation_count: 2`, `ignored_mandatory_waive_attempts: ["CHK-C1-PERSIST-REQUIRED"]`.
+- **Real `installed-package/1` executions (`lineage_status: "verified"`, `--require-lineage`, `source_qualified: false` for wheel-only subjects):**
+  - Faulty baseline (`pre_merge`): `failed`, gate exit `1`, `export_sha256: b1e03fca21a477ea76fc365c7809e0bd3a0a9b87da4f89d3ee26a08477cb5423`
+  - Good candidate (`pre_merge`): `passed`, gate exit `0`, `export_sha256: 8f02d124517635edbd0d9d2d97f8dd423c11edeee14d77e57ce5865513586c82` (5 passing checks)
+  - Separately built landed artifact (`landed`): `passed`, gate exit `0`, `export_sha256: ec202ee536450d5135d0210f81f586a99edc05956b2a7d0da6be59dfba149c56`
+- **All 8 installed-CLI negative controls `true`:** `missing_formal_list_held`, `missing_one_formal_held`, `duplicate_formal_held`, `flipped_required_held`, `counterexample_fails_passing_candidate`, `stale_oracle_pin_refused`, `tampered_evidence_refused`, `wrong_export_sha_refused`.
+- **ManagerSensei `#120` `delivery_ledger` consumption (`origin/main` `35feb06`, exact unmodified exports):** `good_exact_export` → `verified` (`qa_export_status: "verified"`, `failed_joins: []`); `unverified_export` → `held` (`ledger_qa_export_unverified:OBL-S1-QA`); `failed_export` → `failed` (`ledger_behavioral_check_failed:OBL-S1-QA:C-1`); `wrong_repo` → `held` (`ledger_repository_mismatch:OBL-S1-QA`).

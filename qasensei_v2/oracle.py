@@ -2066,6 +2066,52 @@ def bind_plan(
         "deferred_work": oracle.get("deferred_work", []),
         "limits": limits,
     }
+    criterion_set = set(criterion_ids)
+    bound_formal_obligations = []
+    for dec in oracle.get("decisions", []):
+        if not isinstance(dec, dict) or dec.get("kind") != "formal_obligation":
+            continue
+        dec_cids = dec.get("criterion_ids")
+        if not isinstance(dec_cids, list) or not dec_cids or not isinstance(dec_cids[0], str) or not dec_cids[0]:
+            raise QAError(
+                "formal_obligation decision must declare a nonempty criterion_ids list",
+                code="invalid_formal_obligation",
+            )
+        target_cid = dec_cids[0]
+        if target_cid not in criterion_set:
+            continue
+        for key in ("plan_id", "checker_id", "decision_ref"):
+            if not isinstance(dec.get(key), str) or not dec[key]:
+                raise QAError(
+                    f"formal_obligation decision missing valid '{key}'",
+                    code="invalid_formal_obligation",
+                )
+        if not isinstance(dec.get("plan_digest"), str) or not S64.fullmatch(dec["plan_digest"]):
+            raise QAError(
+                "formal_obligation decision missing valid 64-hex 'plan_digest'",
+                code="invalid_formal_obligation",
+            )
+        if dec.get("representation") not in ("abstract_model", "implementation"):
+            raise QAError(
+                "formal_obligation decision has invalid 'representation'",
+                code="invalid_formal_obligation",
+            )
+        if type(dec.get("required", False)) is not bool:
+            raise QAError(
+                "formal_obligation decision 'required' must be a boolean",
+                code="invalid_formal_obligation",
+            )
+        bound_formal_obligations.append({
+            "plan_id": dec["plan_id"],
+            "criterion_id": target_cid,
+            "plan_digest": dec["plan_digest"],
+            "checker_id": dec["checker_id"],
+            "required": bool(dec.get("required", False)),
+            "representation": dec["representation"],
+            "decision_ref": dec["decision_ref"],
+        })
+    if bound_formal_obligations:
+        plan_dict["formal_obligations"] = bound_formal_obligations
     _try_contracts_validate("plan-v2", plan_dict)
 
     plan_bytes = canon(plan_dict)

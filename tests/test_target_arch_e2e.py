@@ -470,7 +470,13 @@ class TargetArchE2ETests(unittest.TestCase):
                 bad_exp_obj = json.loads(bad_exp_bytes)
                 bad_rep_obj = json.loads(bad_rep_p.read_bytes())
                 self.assertEqual(bad_exp_obj["verdict"], "failed")
-                bad_gate = evidence.gate_v2(bad_exp_obj, require_lineage=False, allow_unverified_lineage=True, formal_results=[formal_res])
+                bad_gate = evidence.gate_v2(
+                    bad_exp_obj,
+                    require_lineage=False,
+                    allow_unverified_lineage=True,
+                    formal_results=[formal_res],
+                    oracle_bytes=oracle_bytes,
+                )
                 self.assertEqual(bad_gate["exit_code"], 1, bad_gate)
 
                 # Advisory Failure Analyst (#61) sees ONLY verified failed criteria & refs;
@@ -552,7 +558,13 @@ class TargetArchE2ETests(unittest.TestCase):
                 )
                 self.assertEqual(rep_reloc["verdict"], "passed")
                 self.assertEqual(
-                    evidence.gate_v2(json.loads(raw_reloc), require_lineage=False, allow_unverified_lineage=True, formal_results=[formal_res])["exit_code"],
+                    evidence.gate_v2(
+                        json.loads(raw_reloc),
+                        require_lineage=False,
+                        allow_unverified_lineage=True,
+                        formal_results=[formal_res],
+                        oracle_bytes=oracle_bytes,
+                    )["exit_code"],
                     0,
                 )
 
