@@ -264,12 +264,37 @@ def qualify(wheel, root):
         ev = checked["evidence"]
         export = relocated / ev["export"]
         pin_rc = subject["builds"]["checkout"]["receipt"]
+        probe_repo = "qa-sensei/probe"
+        probe_kind = "bundled_probe"
+        probe_ref = digest([probe_repo, probe_kind, probe_sha])[:40]
         probe_rc = {
-            **pin_rc,
+            "schema": "sensei.code.build-receipt/1.0",
+            "repository": probe_repo,
+            "probe_source": probe_kind,
+            "base_commit": probe_ref,
+            "commit": probe_ref,
+            "tree": probe_ref,
+            "diff_sha256": digest([probe_kind, probe_sha]),
             "materials_sha256": digest([subject["snapshot"][0], pin_rc["output_sha256"],
                                         mode, checked["request_id"]]),
             "output_sha256": probe_sha,
+            "recipe_sha256": digest(["qa-r6-probe", f"SOURCE_DATE_EPOCH={SOURCE_DATE_EPOCH}",
+                                     "python -m build --wheel --no-isolation"]),
+            "builder_id": pin_rc["builder_id"],
+            "builder_profile": pin_rc["builder_profile"],
+            "producer": pin_rc["producer"],
+            "stage": pin_rc["stage"],
             "operation_id": pin_rc["operation_id"] + "-" + mode,
+            "output_kind": "wheel",
+            "platform": "py3-none-any",
+            "digest_scope": "wheel_archive",
+            "digest_algorithm": "sha256",
+            "bound_candidate_repository": pin_rc["repository"],
+            "bound_candidate_base_commit": pin_rc["base_commit"],
+            "bound_candidate_commit": pin_rc["commit"],
+            "bound_candidate_tree": pin_rc["tree"],
+            "bound_candidate_diff_sha256": pin_rc["diff_sha256"],
+            "bound_candidate_wheel_sha256": pin_rc["output_sha256"],
         }
         rc_path = save(build_root / "probe-receipt.json", probe_rc)
         trust = save(build_root / "trust.json", {

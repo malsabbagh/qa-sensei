@@ -425,17 +425,24 @@ def _sources(base, subject, out):
     return candidates
 
 
+PROBE_REPOSITORY = "qa-sensei/probe"
+PROBE_SOURCE_KIND = "bundled_probe"
+PROBE_RECIPE_SHA256 = digest(["qa-r6-probe", "SOURCE_DATE_EPOCH=1766707200", "python -m build --wheel --no-isolation"])
+
+
 def _make_probe_receipt(cand_rc, pin, probe_sha, mode, request_id):
+    probe_ref = digest([PROBE_REPOSITORY, PROBE_SOURCE_KIND, probe_sha])[:40]
     return {
         "schema": "sensei.code.build-receipt/1.0",
-        "repository": cand_rc["repository"],
-        "base_commit": cand_rc["base_commit"],
-        "commit": cand_rc["commit"],
-        "tree": cand_rc["tree"],
-        "diff_sha256": cand_rc["diff_sha256"],
+        "repository": PROBE_REPOSITORY,
+        "probe_source": PROBE_SOURCE_KIND,
+        "base_commit": probe_ref,
+        "commit": probe_ref,
+        "tree": probe_ref,
+        "diff_sha256": digest([PROBE_SOURCE_KIND, probe_sha]),
         "materials_sha256": digest([pin, cand_rc["output_sha256"], mode, request_id]),
         "output_sha256": probe_sha,
-        "recipe_sha256": cand_rc["recipe_sha256"],
+        "recipe_sha256": PROBE_RECIPE_SHA256,
         "builder_id": cand_rc["builder_id"],
         "builder_profile": cand_rc["builder_profile"],
         "producer": cand_rc["producer"],
@@ -445,6 +452,12 @@ def _make_probe_receipt(cand_rc, pin, probe_sha, mode, request_id):
         "platform": "py3-none-any",
         "digest_scope": "wheel_archive",
         "digest_algorithm": "sha256",
+        "bound_candidate_repository": cand_rc["repository"],
+        "bound_candidate_base_commit": cand_rc["base_commit"],
+        "bound_candidate_commit": cand_rc["commit"],
+        "bound_candidate_tree": cand_rc["tree"],
+        "bound_candidate_diff_sha256": cand_rc["diff_sha256"],
+        "bound_candidate_wheel_sha256": cand_rc["output_sha256"],
     }
 
 

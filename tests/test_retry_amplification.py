@@ -9,12 +9,16 @@ import tempfile
 import unittest
 
 from qasensei_v2.architecture.intake import (
+    _validate_local,
     audit_refs,
     extract_retry_estimates,
     validate_baseline,
 )
 from qasensei_v2.architecture.retry import (
+    PROBE_REPOSITORY,
+    PROBE_SOURCE_KIND,
     TRACE_SCHEMA,
+    _make_probe_receipt,
     bind_request_id,
     expected_verdict,
     freeze_retry,
@@ -23,6 +27,7 @@ from qasensei_v2.architecture.retry import (
     verify_frozen_retry,
 )
 from qasensei_v2.common import QAError, canon, normalized_sha as digest, sha256_bytes
+from qasensei_v2.contracts import InvalidV2
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCH_PKG = ROOT / "qasensei_v2/architecture"
@@ -152,6 +157,64 @@ class R6SchemaAndInteropTests(unittest.TestCase):
             bad["report_digest"] = digest(bad)
             with self.assertRaises(QAError):
                 audit_refs(base, bad["snapshot"], req, bad)
+
+    def test_validate_local_rejects_non_local_and_malformed_refs(self):
+        defs = {"ok": {"type": "string"}}
+        _validate_local({"$ref": "#/$defs/ok"}, "hello", "root", defs)
+        for bad_ref in (
+            "https://example.invalid/schema.json",
+            "file:///etc/passwd",
+            "#/properties/foo",
+            "#/$defs/",
+            "#/$defs/nested/path",
+            "#/$defs/missing",
+            123,
+        ):
+            with self.subTest(bad_ref=bad_ref):
+                with self.assertRaises(InvalidV2):
+                    _validate_local({"$ref": bad_ref}, "hello", "root", defs)
+                with self.assertRaises(InvalidV2):
+                    _validate_local({"anyOf": [{"$ref": bad_ref}]}, "hello", "root", defs)
+
+    def test_probe_receipt_preserves_distinct_probe_and_candidate_provenance(self):
+        pin = {"repo_id": "checkout", "commit": "a" * 40, "tree": "b" * 40}
+        cand_rc = {
+            "schema": "sensei.code.build-receipt/1.0",
+            "repository": "checkout",
+            "base_commit": "0" * 40,
+            "commit": "a" * 40,
+            "tree": "b" * 40,
+            "diff_sha256": "c" * 64,
+            "materials_sha256": digest(pin),
+            "output_sha256": "d" * 64,
+            "recipe_sha256": "e" * 64,
+            "builder_id": "local",
+            "builder_profile": "offline-wheel",
+            "producer": "operator",
+            "stage": "pre_merge",
+            "operation_id": "op-1",
+            "output_kind": "wheel",
+            "platform": "py3-none-any",
+            "digest_scope": "wheel_archive",
+            "digest_algorithm": "sha256",
+        }
+        probe_sha = "f" * 64
+        probe_rc = _make_probe_receipt(cand_rc, pin, probe_sha, "retryable_503", "req-1")
+        self.assertEqual(probe_rc["repository"], PROBE_REPOSITORY)
+        self.assertEqual(probe_rc["probe_source"], PROBE_SOURCE_KIND)
+        self.assertNotEqual(probe_rc["repository"], cand_rc["repository"])
+        self.assertNotEqual(probe_rc["base_commit"], cand_rc["base_commit"])
+        self.assertNotEqual(probe_rc["commit"], cand_rc["commit"])
+        self.assertNotEqual(probe_rc["tree"], cand_rc["tree"])
+        self.assertNotEqual(probe_rc["diff_sha256"], cand_rc["diff_sha256"])
+        self.assertNotEqual(probe_rc["recipe_sha256"], cand_rc["recipe_sha256"])
+        self.assertEqual(probe_rc["output_sha256"], probe_sha)
+        self.assertEqual(probe_rc["bound_candidate_repository"], cand_rc["repository"])
+        self.assertEqual(probe_rc["bound_candidate_base_commit"], cand_rc["base_commit"])
+        self.assertEqual(probe_rc["bound_candidate_commit"], cand_rc["commit"])
+        self.assertEqual(probe_rc["bound_candidate_tree"], cand_rc["tree"])
+        self.assertEqual(probe_rc["bound_candidate_diff_sha256"], cand_rc["diff_sha256"])
+        self.assertEqual(probe_rc["bound_candidate_wheel_sha256"], cand_rc["output_sha256"])
 
 
 class R6OracleAndTraceTests(unittest.TestCase):

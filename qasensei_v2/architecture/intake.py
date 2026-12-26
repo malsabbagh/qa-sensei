@@ -50,12 +50,13 @@ def _validate_local(schema, value, path, defs):
     """Validate JSON Schema subset including local $defs/$ref, if/then/else, and not."""
     if "$ref" in schema:
         ref = schema["$ref"]
-        if isinstance(ref, str) and ref.startswith("#/$defs/"):
-            target = ref.split("/", 2)[2]
-            if target not in defs:
-                raise InvalidV2(f"{path} references unknown $def: {target}")
+        prefix = "#/$defs/"
+        if isinstance(ref, str) and ref.startswith(prefix):
+            target = ref[len(prefix):]
+            if not target or "/" in target or target not in defs:
+                raise InvalidV2(f"{path} references unknown or invalid local $def: {ref!r}")
             return _validate_local(defs[target], value, path, defs)
-        return _validate(schema, value, path)
+        raise InvalidV2(f"{path} contains unsupported non-local $ref: {ref!r}")
     if "anyOf" in schema:
         last_error = None
         for branch in schema["anyOf"]:
