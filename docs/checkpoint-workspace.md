@@ -11,9 +11,16 @@ Opt-in durable workspace and checkpoint binding for QA-Sensei under
 | Contract version | `1.0.0` |
 | Layout version | `1` |
 | Contract repo | `malsabbagh/manager-sensei` |
-| Pinned commit | `bf936723402630a60f0321dff69dc9d5fb17d28f` |
-| Golden fixture `MANIFEST.json` SHA-256 | `584dc8d27c5d8ce72bed08627381fc5aaebee57e47be092ccd1ebe33d7e5f075` |
+| Pinned commit | `1ce904f3471917408730f88abbf3dc196a73770b` |
+| Golden fixture `MANIFEST.json` SHA-256 | `5af54ac7cc1795439a9379892eb1add813ba78fc6784bcf37a017dd4b5ebb3dd` |
 | Runtime dependencies | None (pure Python stdlib >= 3.11) |
+
+The [merged Manager manifest](https://github.com/malsabbagh/manager-sensei/blob/1ce904f3471917408730f88abbf3dc196a73770b/fixtures/workspace-v1/MANIFEST.json)
+includes a checkpoint with the wrong run namespace. The standalone test
+uses that exact fixture, checks the collision refusal and restores the one
+changed field to reproduce the valid Manager checkpoint. This checks the
+shared data format. Cross-product restart remains tracked in
+[Manager #126](https://github.com/malsabbagh/manager-sensei/issues/126).
 
 No peer CLI (`manager-sensei`, `code-sensei`, `review-sensei`) is required.
 When no workspace root is configured, all existing v1 and v2 standalone CLI

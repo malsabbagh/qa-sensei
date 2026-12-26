@@ -1,0 +1,67 @@
+{
+  "acknowledgment_state": "acknowledged",
+  "authority_mode": "native_authoritative",
+  "contains_raw_prompt": false,
+  "contains_secrets": false,
+  "contract_version": "1.0.0",
+  "correlation_id": "CORR-notes-001",
+  "effect_certainty": "confirmed",
+  "execution_state": "completed",
+  "freshness": {
+    "mode": "fresh_readback",
+    "observed_at": "2026-12-25T21:00:00Z"
+  },
+  "input_refs": [
+    {
+      "bytes": 103,
+      "classification": "immutable_snapshot",
+      "contains_raw_prompt": false,
+      "contains_secrets": false,
+      "kind": "design_doc",
+      "media_type": "application/json",
+      "producer": "manager-sensei",
+      "producer_run_id": "run-001",
+      "provenance": "operator_supplied",
+      "relative_path": "artifacts/sha256/8ef3420b1129b53bb4465b170d1015eb70696b53fc594baac5babaad585d219c",
+      "schema": "sensei.workspace.artifact-ref/1.0",
+      "schema_version": "sensei.workspace.design/1.0",
+      "sha256": "8ef3420b1129b53bb4465b170d1015eb70696b53fc594baac5babaad585d219c",
+      "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213"
+    }
+  ],
+  "native_operation_id": "H-S1",
+  "native_sequence": 3,
+  "next_safe_action": "replay",
+  "output_refs": [
+    {
+      "bytes": 76,
+      "classification": "redacted_export",
+      "contains_raw_prompt": false,
+      "contains_secrets": false,
+      "kind": "planner_stage_artifact",
+      "media_type": "application/json",
+      "producer": "manager-sensei",
+      "producer_run_id": "run-001",
+      "provenance": "manager_planner",
+      "relative_path": "artifacts/sha256/485f3beb228b2ec2f0c00c1baf1196cdb9ce848b01ac4f467e4cb2341617c090",
+      "schema": "sensei.workspace.artifact-ref/1.0",
+      "schema_version": "DeliveryPlan/v1",
+      "sha256": "485f3beb228b2ec2f0c00c1baf1196cdb9ce848b01ac4f467e4cb2341617c090",
+      "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213"
+    }
+  ],
+  "product": "manager-sensei",
+  "record_authority": "immutable_export",
+  "recorded_at": "2026-12-25T21:00:00Z",
+  "redacted_reason": "manager-sensei stage initiative:story state=acknowledged",
+  "repository_id": "github:malsabbagh/notes-demo",
+  "revision": 1,
+  "run_id": "run-001",
+  "run_namespace": "wrong--000000000000",
+  "schema": "sensei.workspace.checkpoint/1.0",
+  "stage_id": "initiative:story",
+  "story_id": "S1",
+  "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
+  "workspace_id": "ws-sensei-golden-001",
+  "writer_eligibility": "eligible_native_owner"
+}
