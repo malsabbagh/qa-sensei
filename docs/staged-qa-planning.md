@@ -79,6 +79,42 @@ A landed-only plan is legal when its declared scope is `landed`. With
 mapping digest in frozen setup metadata. Its cold CLI probe makes one JSON
 observation per phase. The mapping identifier is never a runtime command.
 
+## Native integration observations
+
+For an applicable boundary, the catalog entry must be explicitly qualified.
+The compiler binds each read step and its assertion in `setup.assertions_by_step`.
+The installed runner stores the expected and actual JSON by step ID under
+`observations` in the check receipt. Both sets must match exactly. Later output
+cannot erase a failed read. The compiler rejects an override that would replace
+an action, an expectation, mandatory cleanup or the comparison method.
+
+For a CLI persistence check, use `write_note`, `restart_service` and
+`assert_persisted`. The write step's `expected_effect` is the text to store.
+Each operation runs in a fresh process against the same isolated data directory.
+To check an append, put `seed_data` before the write. An explicit
+`assert_unrelated_preserved` reads that earlier row by its own ID. With
+`preserves_unrelated_data` enabled the compiler supplies a separate seed or read
+when omitted. Named reads must follow the append in the same check. An
+additional write, an unbound seed or an unnamed read in that group is
+refused before dispatch. Reusing a row ID fails. A registered architecture JSON
+probe instead uses a fixed argument vector and the operator's exact expected
+object.
+
+A live service or browser journey currently reports one persisted value per
+check. The compiler holds unsupported extra assertions, including a request for
+a separate unrelated-row read on those profiles. Run the real Linux opt-in
+matrices before claiming host qualification. Fixture-double results are
+synthetic.
+
+Run `python -m unittest discover -s tests -p test_integration_observations.py`
+to exercise six good and faulty wheel bindings with two reads in one check,
+then six more with independent mandatory checks. The two exit-zero faults
+alter only the latest read or only the prior row. Both the pre-merge and
+landed gates must fail on the matching observation while the other passes.
+Each case builds from its own local Git commit. The export and gate check
+the exact source, wheel, plan and oracle against a local operator receipt.
+These isolated builds carry no CodeSensei attestation or hosted merge.
+
 ## Real installed-wheel live qualification receipt (`#58`, `#76`, `#77`, `#78`)
 
 Executed on December 25, 2026 in a fresh isolated virtual environment outside

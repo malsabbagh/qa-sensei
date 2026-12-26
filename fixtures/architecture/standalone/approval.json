@@ -1,9 +1,9 @@
 {
   "schema": "sensei.qa.architecture-approval/1.0",
-  "preview_sha256": "4e17ee6d3b59936bf557be28be855958ae7ac6ec5acd63d2c162702b27612e23",
+  "preview_sha256": "b70303117ea78f90712a9edc325933925e54f9d529648ef178eb195ba1b8c016",
   "designs": {
-    "candidate": "87a52a1c5387f4075023ea9dfbb904167eb7826c792addada1e9e91d00960299",
-    "observation": "fb00d5816e22b873262d0c3c0597d52bf5b7dbf5314985e091b9c084a26c6287"
+    "candidate": "60585f32f5be37bb960cbea2d486983125421f9a739702fe1e624d3b175b0241",
+    "observation": "83d7f06f1cb881fcbdf0731c9626e2f3985977a9582fd2567651656b20d93913"
   },
   "approver": "Qualification control",
   "approval_ref": "test-fixture-only-89",

@@ -27,7 +27,7 @@ from ..oracle import (
     oracle_preview,
 )
 from .envelope import verify_upstream_chain
-from .integration import _check_no_commands, validate_integration_plan
+from .integration import _OBSERVATIONS, _check_no_commands, validate_integration_plan
 
 COMPILE_MANIFEST_SCHEMA = "sensei.qa.compile-manifest/1.0"
 
@@ -36,151 +36,154 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 # Closed allowlisted translation from IntegrationPlan/v1 structured step actions
 # into each target native profile's ALLOWLISTED_ACTIONS. Unlisted actions/profiles
 # fail closed as `unresolved_integration_scenario`.
-_INTEGRATION_ACTION_MAP: dict[str, dict[str, str | None]] = {
-    "fixture-double/1": {
-        "arrange": "arrange",
-        "seed_data": "arrange",
-        "write_note": "write_note",
-        "c_store_write": "write_note",
-        "c_store_reconnect_read": "reconnect_read",
-        "ui_save": "ui_save",
-        "ui_reload": "ui_reload",
-        "ui_reopen": "ui_reopen",
-        "replace_service": "replace_service",
-        "restart_service": "replace_service",
-        "assert_persisted": "reconnect_read",
-        "assert_json": "assert_json",
-        "assert_unrelated_preserved": "assert_json",
-        "teardown": "teardown",
-    },
-    "container-service/1": {
-        "arrange": "preflight",
-        "seed_data": "start_service",
-        "write_note": "c_store_write",
-        "c_store_write": "c_store_write",
-        "c_store_reconnect_read": "c_store_reconnect_read",
-        "ui_save": "c_store_write",
-        "ui_reload": "c_store_reconnect_read",
-        "ui_reopen": "c_store_reconnect_read",
-        "replace_service": "replace_service",
-        "restart_service": "replace_service",
-        "assert_persisted": "c_store_reconnect_read",
-        "assert_json": "assert_json",
-        "assert_unrelated_preserved": "assert_json",
-        "teardown": "teardown",
-    },
-    "installed-package/1": {
-        "arrange": "cli_boot",
-        "seed_data": "cli_add",
-        "write_note": "cli_add",
-        "c_store_write": "cli_add",
-        "c_store_reconnect_read": "cli_show",
-        "ui_save": "cli_add",
-        "ui_reload": "cli_show",
-        "ui_reopen": "cli_show",
-        "replace_service": "cli_boot",
-        "restart_service": "cli_boot",
-        "assert_persisted": "cli_show",
-        "assert_json": "assert_json",
-        "assert_unrelated_preserved": "assert_json",
-        "teardown": None,  # Handled by installed-package/1 lifecycle finally block + teardown spec
-    },
-    "browser-journey/1": {
-        "arrange": "open_clean_context",
-        "seed_data": "fill",
-        "write_note": "submit_once",
-        "c_store_write": "submit_once",
-        "c_store_reconnect_read": "assert_visible_text",
-        "ui_save": "submit_once",
-        "ui_reload": "reload",
-        "ui_reopen": "reopen_route",
-        "replace_service": "replace_service",
-        "restart_service": "replace_service",
-        "assert_persisted": "assert_visible_text",
-        "assert_json": "assert_json",
-        "assert_unrelated_preserved": "assert_visible_text",
-        "teardown": "teardown",
-    },
+_FIXTURE_ACTIONS = {
+    "arrange": "arrange",
+    "seed_data": "arrange",
+    "write_note": "write_note",
+    "c_store_write": "write_note",
+    "c_store_reconnect_read": "reconnect_read",
+    "ui_save": "ui_save",
+    "ui_reload": "ui_reload",
+    "ui_reopen": "ui_reopen",
+    "replace_service": "replace_service",
+    "restart_service": "replace_service",
+    "assert_persisted": "reconnect_read",
+    "assert_json": "assert_json",
+    "assert_unrelated_preserved": "assert_json",
+    "teardown": "teardown",
 }
 
 
-def _compile_integration_actions(scenario: dict, prof_id: str, prof_entry: dict) -> list[dict]:
-    """Translate structured IntegrationPlan steps into allowlisted native profile actions."""
-    sc_id = scenario["scenario_id"]
-    if prof_id not in ALLOWLISTED_ACTIONS or prof_id not in _INTEGRATION_ACTION_MAP:
-        raise QAError(
-            f"integration scenario '{sc_id}' uses unrepresentable profile '{prof_id}'",
-            code="unresolved_integration_scenario",
-            details={"scenario_id": sc_id, "profile": prof_id},
-        )
-    if prof_entry.get("qualified") is False:
-        raise QAError(
-            f"integration scenario '{sc_id}' requires unqualified profile '{prof_id}'",
-            code="unresolved_integration_scenario",
-            details={"scenario_id": sc_id, "profile": prof_id},
-        )
-    profile_map = _INTEGRATION_ACTION_MAP[prof_id]
+def _unresolved(scenario: dict, message: str):
+    raise QAError(f"integration scenario {scenario['scenario_id']!r}: {message}",
+                  code="unresolved_integration_scenario")
+
+
+def _installed_observations(sc: dict, override: dict) -> tuple[list[dict], dict]:
+    """Bind each required read to a specific row. No model-provided argv or shell."""
+    from ..profiles.installed_package import CORE_PROBES
+
+    steps = sc["steps"]
+    names = [step["action"] for step in steps]
+    if names == ["assert_json"]:
+        args = CORE_PROBES.get(steps[0]["target"])
+        expected = override.get("expected")
+        if not args or not isinstance(expected, dict) or not expected or sc["preserves_unrelated_data"]:
+            _unresolved(sc, "a registered JSON probe with exact operator expectations is required")
+        return [{"action": "assert_json", "op": "argv", "args": list(args), "parse_json": True}], expected
+
+    sequence = list(steps)
+    actions = []
+    if sequence[0]["action"] == "arrange":
+        actions.append({"action": "cli_boot", "op": "version"})
+        sequence.pop(0)
+    if sequence and sequence[-1]["action"] == "teardown":
+        sequence.pop()
+    seed = None
+    if sequence and sequence[0]["action"] == "seed_data":
+        seed = sequence.pop(0)["expected_effect"]
+    if not sequence or sequence[0]["action"] not in ("write_note", "c_store_write"):
+        _unresolved(sc, "expected an installed CLI write before reading")
+    text = sequence.pop(0)["expected_effect"]
+    preserve = sc["preserves_unrelated_data"] or "assert_unrelated_preserved" in names
+    if seed is not None or preserve:
+        seed = seed or "qa-unrelated-" + normalized_sha(sc)[:16]
+        if seed == text:
+            _unresolved(sc, "seed and new entry need distinct contents")
+        actions.append({"action": "cli_add", "op": "add", "text": seed, "capture_seed": True})
+    actions.append({"action": "cli_add", "op": "add", "text": text})
+    if sequence and sequence[0]["action"] in ("replace_service", "restart_service"):
+        actions.append({"action": "cli_boot", "op": "version"})
+        sequence.pop(0)
+
+    observations = {}
+    seen = set()
+
+    def add_read(step_id, ref, value):
+        if ref in seen or step_id in observations:
+            _unresolved(sc, "two assertions cannot reuse the same row or observation ID")
+        seen.add(ref)
+        actions.append({"action": "cli_show", "op": "show", "note_id": ref, "observe_as": step_id})
+        observations[step_id] = {"id": ref, "text": value}
+
+    for step in sequence:
+        if step["action"] in ("assert_persisted", "c_store_reconnect_read"):
+            add_read(step["step_id"], "$last_id", text)
+        elif step["action"] == "assert_unrelated_preserved":
+            add_read(step["step_id"], "$seed_id", seed)
+        else:
+            _unresolved(sc, f"cannot execute {step['action']!r} as an installed CLI read")
+    if preserve and "$seed_id" not in seen:
+        add_read("preserve_unrelated", "$seed_id", seed)
+    return actions, {"observations": observations}
+
+
+def _compile_integration_actions(scenario: dict, prof_id: str, prof_entry: dict, override: dict) -> tuple[list[dict], dict]:
+    """Use the same catalog and allowlist for generated and operator-specified actions."""
+    if not isinstance(override, dict):
+        _unresolved(scenario, "override must be an object")
+    if prof_id not in ALLOWLISTED_ACTIONS or prof_entry.get("qualified") is not True:
+        _unresolved(scenario, "profile must be explicitly qualified")
     allowed_set = ALLOWLISTED_ACTIONS[prof_id]
     if isinstance(prof_entry.get("allowed_actions"), list):
         allowed_set = allowed_set & frozenset(prof_entry["allowed_actions"])
+    if prof_id == "installed-package/1":
+        actions, expected = _installed_observations(scenario, override)
+    else:
+        actions, expected = _profile_observations(scenario, prof_id, prof_entry)
+    if any(a["action"] not in allowed_set for a in actions):
+        _unresolved(scenario, "profile cannot execute all required actions")
+    if override.get("actions", actions) != actions or override.get("expected", expected) != expected:
+        _unresolved(scenario, "an override cannot replace the required observations")
+    if override.get("comparator", "exact_json") != "exact_json":
+        _unresolved(scenario, "all observed values require exact comparison")
+    return actions, expected
 
-    compiled_actions: list[dict] = []
-    for step in scenario.get("steps") or []:
-        if not isinstance(step, dict):
-            raise QAError(
-                f"integration scenario '{sc_id}' has non-object step",
-                code="unresolved_integration_scenario",
-            )
-        src_action = step.get("action")
-        if src_action not in profile_map:
-            raise QAError(
-                f"integration scenario '{sc_id}' step '{step.get('step_id')}' action "
-                f"{src_action!r} cannot be mapped to profile '{prof_id}'",
-                code="unresolved_integration_scenario",
-                details={"scenario_id": sc_id, "action": src_action, "profile": prof_id},
-            )
-        native_action = profile_map[src_action]
-        if native_action is None:
-            continue
-        if native_action not in allowed_set:
-            raise QAError(
-                f"mapped action {native_action!r} is not allowlisted for profile '{prof_id}'",
-                code="unresolved_integration_scenario",
-                details={"scenario_id": sc_id, "action": native_action, "profile": prof_id},
-            )
-        if prof_id == "installed-package/1":
-            if native_action == "cli_boot":
-                compiled_actions.append({"action": native_action, "op": "version"})
-            elif native_action == "cli_add":
-                compiled_actions.append({
-                    "action": native_action,
-                    "op": "add",
-                    "text": str(step.get("expected_effect") or sc_id),
-                })
-            elif native_action in ("cli_show", "assert_json"):
-                compiled_actions.append({
-                    "action": native_action,
-                    "op": "show",
-                    "note_id": "$last_id",
-                })
-            else:
-                raise QAError(
-                    f"unhandled installed-package/1 action mapping: {native_action!r}",
-                    code="unresolved_integration_scenario",
-                )
-        else:
-            compiled_actions.append({"action": native_action})
 
-    if not compiled_actions:
-        raise QAError(
-            f"integration scenario '{sc_id}' produced zero executable actions for '{prof_id}'",
-            code="unresolved_integration_scenario",
-            details={"scenario_id": sc_id, "profile": prof_id},
-        )
-    if prof_id != "installed-package/1" and prof_entry.get("requires_teardown") and "teardown" in allowed_set:
-        if not any(a.get("action") == "teardown" for a in compiled_actions):
-            compiled_actions.append({"action": "teardown"})
-    return compiled_actions
+def _profile_observations(sc: dict, profile: str, entry: dict) -> tuple[list[dict], dict]:
+    """Emit only journeys that the selected runner can actually execute and report."""
+    if len(sc["boundary_assertions"]) != 1:
+        _unresolved(sc, "profile exposes only one read per scenario")
+    names = [step["action"] for step in sc["steps"]]
+    if profile == "fixture-double/1":
+        # These are synthetic checks. Do not translate a requested live profile into a fixture.
+        actions = [_FIXTURE_ACTIONS[name] for name in names]
+        if entry.get("requires_teardown") and "teardown" not in actions:
+            actions.append("teardown")
+        expected = {field: deepcopy(sc[field]) for field in (
+            "scenario_id", "boundary_assertions", "failure_restart_control", "preserves_unrelated_data")}
+        return [{"action": name} for name in actions], expected
+
+    if sc["preserves_unrelated_data"] or profile not in ("container-service/1", "browser-journey/1"):
+        _unresolved(sc, "profile cannot represent all required observations")
+    if names[0] == "arrange":
+        names.pop(0)
+    if names and names[-1] == "teardown":
+        names.pop()
+    if len(names) < 2:
+        _unresolved(sc, "a native write and persistence read are required")
+    first, *middle, last = names
+    replace = any(action in ("replace_service", "restart_service") for action in middle)
+    if profile == "container-service/1":
+        if (first not in ("write_note", "c_store_write") or last not in ("assert_persisted", "c_store_reconnect_read")
+                or (middle and not (len(middle) == 1 and replace))):
+            _unresolved(sc, "unsupported container write, replace and read sequence")
+        actions = ["c_store_write"] + (["replace_service"] if replace else []) + ["c_store_reconnect_read"]
+        if entry.get("requires_teardown"):
+            actions.append("teardown")
+    else:
+        if middle and middle[0] == "ui_reload":
+            middle.pop(0)
+        if (first != "ui_save" or last not in ("ui_reopen", "assert_persisted")
+                or (last == "ui_reopen" and not replace) or (middle and not (len(middle) == 1 and replace))):
+            _unresolved(sc, "unsupported browser save, reload and reopen sequence")
+        actions = ["open_clean_context", "navigate", "fill", "submit_once", "capture_id", "reload"]
+        if replace:
+            actions += ["close_context", "replace_service", "open_clean_context", "reopen_route"]
+        actions += ["assert_visible_text", "close_context"]
+    write = next(step for step in sc["steps"] if step["action"] == first)
+    expected = {"found": True, "same_id": True, "text": write["expected_effect"]}
+    return [{"action": name} for name in actions], expected
 
 
 def _sanitize_id(raw: str, prefix: str) -> str:
@@ -491,9 +494,6 @@ def compile_plans_to_native(
     }
 
     if integ_payload is not None and integ["status"] == "completed":
-        components = list(integ_payload.get("components") or [])
-        setup_steps = list(integ_payload.get("setup_steps") or [])
-        cleanup_steps = list(integ_payload.get("cleanup_steps") or [])
         # Revalidate persisted envelopes as strictly as live designer output.
         try:
             validate_integration_plan(
@@ -516,102 +516,51 @@ def compile_plans_to_native(
                 )
             existing_ids.add(chk_id)
             prof_id = scenario["profile"]
-            if prof_id not in catalog_profiles:
-                raise QAError(
-                    f"integration scenario '{sc_id}' profile '{prof_id}' missing from native catalog",
-                    code="unresolved_integration_scenario",
-                    details={"scenario_id": sc_id, "profile": prof_id},
-                )
             prof_entry = catalog_profiles[prof_id]
             prof_digest = prof_entry["profile_digest"]
             ovr = overrides.get(chk_id, {})
-            if "actions" in ovr:
-                # Explicitly overridden actions must still pass allowlist checks in oracle_preview.
-                actions = deepcopy(ovr["actions"])
-            else:
-                actions = _compile_integration_actions(scenario, prof_id, prof_entry)
+            actions, expected = _compile_integration_actions(scenario, prof_id, prof_entry, ovr)
 
-            # Validate every scenario/step criterion maps to the inventory.
-            sc_criteria: list[str] = []
-            for raw_cid in scenario.get("criterion_ids") or []:
-                norm_cid = _sanitize_id(raw_cid, "C")
-                if norm_cid not in crit_to_checks:
-                    raise QAError(
-                        f"integration scenario '{sc_id}' references unknown criterion '{raw_cid}'",
-                        code="unknown_criterion_id",
-                    )
-                sc_criteria.append(norm_cid)
-            for step in scenario.get("steps") or []:
-                for raw_cid in step.get("criterion_ids") or []:
-                    norm_cid = _sanitize_id(raw_cid, "C")
-                    if norm_cid not in crit_to_checks:
-                        raise QAError(
-                            f"integration scenario '{sc_id}' step '{step.get('step_id')}' references unknown criterion '{raw_cid}'",
-                            code="unknown_criterion_id",
-                        )
-                    if norm_cid not in sc_criteria:
-                        sc_criteria.append(norm_cid)
-            if not sc_criteria:
-                raise QAError(
-                    f"integration scenario '{sc_id}' maps zero criteria",
-                    code="unresolved_integration_scenario",
-                )
-
-            assertions = list(scenario.get("boundary_assertions") or [])
-            ctrl = deepcopy(scenario.get("failure_restart_control") or {})
-            if not assertions or not all(isinstance(a, str) and a.strip() for a in assertions):
-                raise QAError(
-                    f"integration scenario '{sc_id}' must declare at least one nonempty boundary_assertion",
-                    code="unresolved_integration_scenario",
-                )
-            for cfield in ("control_type", "description", "fails_when"):
-                if not isinstance(ctrl.get(cfield), str) or not ctrl[cfield].strip():
-                    raise QAError(
-                        f"integration scenario '{sc_id}' failure_restart_control.{cfield} must be nonempty",
-                        code="unresolved_integration_scenario",
-                    )
+            # Validation ensures every step is a subset and every criterion has a read.
+            sc_criteria = [_sanitize_id(cid, "C") for cid in scenario["criterion_ids"]]
+            if any(cid not in crit_to_checks for cid in sc_criteria):
+                raise QAError("scenario criterion missing from inventory", code="unknown_criterion_id")
+            assertions = list(scenario["boundary_assertions"])
+            ctrl = deepcopy(scenario["failure_restart_control"])
             assertions_sha = normalized_sha(assertions)
             ctrl_sha = normalized_sha(ctrl)
-            sc_stage = scenario.get("stage", "pre_merge")
-            if sc_stage not in ("pre_merge", "landed"):
-                raise QAError(
-                    f"integration scenario '{sc_id}' has invalid stage {sc_stage!r}",
-                    code="unresolved_integration_scenario",
-                )
+            sc_stage = scenario["stage"]
 
-            # Always bind scenario identity, assertions digest, control digest, and cleanup into setup.
-            default_setup = {
+            # Bind each original step and assertion to its native observation before freeze.
+            reads = [step for step in scenario["steps"] if step["action"] in _OBSERVATIONS]
+            setup = {
                 "integration_scenario_id": sc_id,
                 "integration_stage": sc_stage,
-                "components": components,
-                "setup_steps": setup_steps,
-                "cleanup_steps": cleanup_steps,
+                "integration_steps": deepcopy(scenario["steps"]),
+                "assertions_by_step": {step["step_id"]: assertion
+                                       for step, assertion in zip(reads, assertions, strict=True)},
+                "components": list(integ_payload["components"]),
+                "setup_steps": list(integ_payload["setup_steps"]),
+                "cleanup_steps": list(integ_payload["cleanup_steps"]),
                 "boundary_assertions": assertions,
                 "boundary_assertions_sha256": assertions_sha,
                 "failure_restart_control": ctrl,
                 "failure_restart_control_sha256": ctrl_sha,
-                "preserves_unrelated_data": bool(scenario.get("preserves_unrelated_data", True)),
+                "preserves_unrelated_data": scenario["preserves_unrelated_data"],
             }
-            setup = {**deepcopy(ovr.get("setup", {})), **default_setup}
-            default_expected = {
-                "scenario_id": sc_id,
-                "boundary_assertions": assertions,
-                "failure_restart_control": ctrl,
-                "preserves_unrelated_data": bool(scenario.get("preserves_unrelated_data", True)),
-            }
-            expected = deepcopy(ovr.get("expected", default_expected))
+            replace = any(a["action"] == "replace_service" for a in actions)
+            if prof_id == "container-service/1":
+                setup["container_check"] = "C-restart" if replace else "C-store"
+            elif prof_id == "browser-journey/1":
+                setup["include_replace"] = replace
+            if "setup" in ovr:
+                _unresolved(scenario, "integration setup is determined by the selected profile")
             effects = deepcopy(ovr.get("effects", _default_effects_for_profile(prof_id)))
             timeout_seconds = ovr.get("timeout_seconds", min(30, prof_entry.get("max_timeout_seconds", 60)))
-            has_teardown_action = any(a.get("action") == "teardown" for a in actions)
-            requires_teardown = bool(prof_entry.get("requires_teardown"))
-            allowed_actions = ALLOWLISTED_ACTIONS.get(prof_id, frozenset({"assert_json", "teardown"}))
-            default_teardown = (
-                {"action": "teardown", "required": True}
-                if requires_teardown and "teardown" in allowed_actions and (has_teardown_action or prof_id == "installed-package/1")
-                else {}
-            )
-            teardown = deepcopy(ovr.get("teardown", default_teardown))
-            ev_types = list(scenario.get("evidence_types") or ["json_stdout"])
+            teardown = {"action": "teardown", "required": True} if prof_entry.get("requires_teardown") else {}
+            if ovr.get("teardown", teardown) != teardown:
+                _unresolved(scenario, "cannot change mandatory cleanup")
+            ev_types = list(scenario["evidence_types"])
 
             checks.append({
                 "check_id": chk_id,
@@ -625,7 +574,7 @@ def compile_plans_to_native(
                 "inputs": deepcopy(ovr.get("inputs", [])),
                 "outputs": deepcopy(ovr.get("outputs", [])),
                 "expected": expected,
-                "comparator": ovr.get("comparator", "subset_json"),
+                "comparator": "exact_json",
                 "required_evidence": ev_types,
                 "effects": effects,
                 "timeout_seconds": timeout_seconds,

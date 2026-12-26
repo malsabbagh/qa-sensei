@@ -312,9 +312,10 @@ class TargetArchE2ETests(unittest.TestCase):
                         "steps": [
                             {"step_id": "S1", "action": "write_note", "target": "ledger-cli", "criterion_ids": ["C-persist"], "expected_effect": "entry survived"},
                             {"step_id": "S2", "action": "restart_service", "target": "ledger-cli", "criterion_ids": ["C-persist"], "expected_effect": "fresh process"},
-                            {"step_id": "S3", "action": "assert_persisted", "target": "filesystem_datastore", "criterion_ids": ["C-persist", "C-preserve"], "expected_effect": "entry survived"},
+                            {"step_id": "S3", "action": "assert_persisted", "target": "filesystem_datastore", "criterion_ids": ["C-persist"], "expected_effect": "entry survived"},
+                            {"step_id": "S4", "action": "assert_unrelated_preserved", "target": "filesystem_datastore", "criterion_ids": ["C-preserve"], "expected_effect": "prior entry unchanged"},
                         ],
-                        "boundary_assertions": ["persisted entry survives fresh subprocess restart"],
+                        "boundary_assertions": ["persisted entry survives fresh subprocess restart", "prior entry unchanged"],
                         "failure_restart_control": {
                             "control_type": "restart_persistence",
                             "description": "add in proc 1, show in fresh proc 2",
@@ -414,12 +415,6 @@ class TargetArchE2ETests(unittest.TestCase):
                             {"action": "cli_show", "op": "show", "note_id": "$last_id"},
                         ],
                         "expected": {"id": "$last_id", "text": "optional check"},
-                    },
-                    "INT-SC-persist-pre": {
-                        "expected": {"id": "$last_id", "text": "entry survived"},
-                    },
-                    "INT-SC-persist-landed": {
-                        "expected": {"id": "$last_id", "text": "landed entry survived"},
                     },
                 },
             )

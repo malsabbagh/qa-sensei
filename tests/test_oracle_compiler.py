@@ -287,6 +287,7 @@ class OracleCompilerTests(unittest.TestCase):
 
         policy = _load(NOTES_V2 / "policy.json")
         catalog = _load(NOTES_V2 / "catalog.json")
+        catalog["profiles"]["fixture-double/1"]["qualified"] = True
         subj, acc, ver_base, _ = _build_stage_chain(rev=1, total_expected=875)
 
         # Build a verification output that explicitly declares a boundary obligation.

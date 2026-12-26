@@ -42,6 +42,12 @@ from ..contracts import validate_v2
 
 PROFILE_ID = "installed-package/1"
 PROFILE_VERSION = "1.0.0"
+CORE_PROBES = {
+    "core-candidate-schema/1": ["schema", "candidate"],
+    "core-observation-schema/1": ["schema", "observation"],
+    "core-status/1": ["status", "--json"],
+    "core-capabilities/1": ["capabilities", "--json"],
+}
 JOURNAL_SCHEMA = "sensei.qa.installed-package-journal/1.0"
 MAX_WHEEL_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_LOCK_BYTES = 256 * 1024  # 256 KiB
@@ -315,6 +321,8 @@ def _validate_check_actions(check):
         _refuse(f"check {check.get('id')} must declare structured actions", reason="missing_check_actions")
 
     normalized = []
+    observation_ids = set()
+    seed_declared = False
     for idx, act in enumerate(raw_actions):
         if isinstance(act, str):
             if _SHELL_META_RE.search(act):
@@ -354,7 +362,49 @@ def _validate_check_actions(check):
             )
         else:
             _refuse(f"check {check.get('id')} has unsupported action op {op!r}", reason="unsupported_action_op")
+        if "capture_seed" in act:
+            if op != "add" or seed_declared or act["capture_seed"] is not True:
+                _refuse("invalid seed capture", reason="invalid_action")
+            seed_declared = True
+            normalized[-1]["capture_seed"] = True
+        if "observe_as" in act:
+            key = act["observe_as"]
+            if (op != "show" or not isinstance(key, str) or not key.strip()
+                    or key in observation_ids or act["note_id"] not in ("$last_id", "$seed_id")):
+                _refuse("invalid or duplicate integration observation", reason="invalid_action")
+            observation_ids.add(key)
+            normalized[-1]["observe_as"] = key
+
+    if seed_declared and not observation_ids:
+        _refuse("captured seed needs a named observation", reason="invalid_action")
+    if observation_ids:
+        _validate_named_reads(normalized, check.get("expected"), observation_ids)
     return normalized
+
+
+def _validate_named_reads(actions, expected, observation_ids):
+    """A named read must observe this check's append, never an earlier check or an earlier write."""
+    if (not isinstance(expected, dict) or set(expected) != {"observations"}
+            or not isinstance(expected["observations"], dict)
+            or set(expected["observations"]) != observation_ids):
+        _refuse("each read needs one expectation", reason="invalid_action")
+    written, seen = set(), set()
+    for act in actions:
+        if act["op"] == "add":
+            row = "$seed_id" if act.get("capture_seed") else "$last_id"
+            if row in written or "$last_id" in written:
+                _refuse("named reads require one append after any seed", reason="invalid_action")
+            written.add(row)
+        elif act["op"] == "show":
+            row = act["note_id"]
+            if "observe_as" not in act or row in seen or row not in written or "$last_id" not in written:
+                _refuse("named read needs a distinct row after the append", reason="invalid_action")
+            seen.add(row)
+            want = expected["observations"][act["observe_as"]]
+            if not isinstance(want, dict) or want.get("id") != row or not isinstance(want.get("text"), str):
+                _refuse("invalid read expectation", reason="invalid_action")
+        elif act["op"] != "version" or seen:
+            _refuse("unexpected operation in named reads", reason="invalid_action")
 
 
 def _validate_and_extract_config(plan, bundle_dir):
@@ -1355,6 +1405,11 @@ def run_installed_package_plan(plan, bundle_dir, captures_dir=None):
                             c_started = now_iso()
                             expected_raw = spec.get("expected") if isinstance(spec.get("expected"), dict) else {}
                             expected = _resolve_expected(expected_raw, last_id)
+                            observations = {}
+                            seed_id = None
+                            collect_reads = any("observe_as" in action for action in actions)
+                            if collect_reads:
+                                last_id = None  # Never borrow a row from an earlier check.
                             combined_out = bytearray()
                             combined_err = bytearray()
                             exit_code = 0
@@ -1376,6 +1431,8 @@ def run_installed_package_plan(plan, bundle_dir, captures_dir=None):
                                 op = act["op"]
                                 if op == "show":
                                     nid = last_id if act["note_id"] == "$last_id" else act["note_id"]
+                                    if "observe_as" in act and act["note_id"] == "$seed_id":
+                                        nid = seed_id
                                     if not isinstance(nid, str) or not nid:
                                         status = "blocked"
                                         reported_status = "blocked"
@@ -1433,12 +1490,29 @@ def run_installed_package_plan(plan, bundle_dir, captures_dir=None):
                                         reason = "invalid_json_output"
                                         break
                                     observed = parsed
-                                    if op == "add" and isinstance(parsed.get("id"), str):
+                                    if "observe_as" in act:
+                                        key = act["observe_as"]
+                                        observations[key] = parsed
+                                        expected["observations"][key]["id"] = nid
+                                    elif op == "add" and collect_reads:
+                                        row_id = parsed.get("id")
+                                        if not isinstance(row_id, str) or not row_id:
+                                            status, reason = "failed", "missing_note_id"
+                                            break
+                                        if act.get("capture_seed"):
+                                            seed_id = row_id
+                                        else:
+                                            last_id = row_id
+                                    elif op == "add" and isinstance(parsed.get("id"), str):
                                         last_id = parsed["id"]
                                         expected = _resolve_expected(expected_raw, last_id)
                                 else:
                                     observed = {"stdout": out.decode("utf-8", "replace").strip()}
 
+                            if collect_reads:
+                                observed = {"observations": observations}
+                                if status == "passed" and seed_id is not None and seed_id == last_id:
+                                    status, reason = "failed", "reused_note_id"
                             if status == "passed" and expected and canon_no_lf(observed) != canon_no_lf(expected):
                                 reported_status = "passed"
                                 status = "failed"

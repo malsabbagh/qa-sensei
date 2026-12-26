@@ -2,6 +2,8 @@
 
 Variants:
 - good: atomically persists entries to `$NOTES_DATA_DIR/ledger.json` across fresh CLI processes.
+- faulty_prior: new records survive but each append changes older entries.
+- faulty_latest: prior records survive but the newest row reads back incorrectly.
 - faulty_zero_exit: exits 0 on `add` and `show`, stores entries only in process memory so
   fresh subprocess `show` returns `{"found": false, "id": ..., "text": ""}` (zero-exit failure).
 """
@@ -13,7 +15,7 @@ import re
 import zipfile
 
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
-VARIANTS = ("good", "faulty_zero_exit")
+VARIANTS = ("good", "faulty_zero_exit", "faulty_prior", "faulty_latest")
 
 
 def _normalize_dist_name(name: str) -> str:
@@ -114,6 +116,8 @@ def main(argv=None):
     if args.cmd == "add":
         entries = _load_entries()
         eid = f"entry-{{len(entries) + 1}}"
+        if VARIANT == "faulty_prior":
+            entries = {{key: "changed" for key in entries}}
         entries[eid] = args.text
         _save_entries(entries)
         print(json.dumps({{"id": eid, "text": args.text}}, sort_keys=True, separators=(",", ":")))
@@ -124,6 +128,8 @@ def main(argv=None):
             # Zero-exit behavioral failure in faulty_zero_exit variant!
             print(json.dumps({{"id": args.entry_id, "text": ""}}, sort_keys=True, separators=(",", ":")))
             return 0
+        if VARIANT == "faulty_latest" and len(entries) > 1 and args.entry_id == f"entry-{{len(entries)}}":
+            entries[args.entry_id] = "changed"
         print(json.dumps({{"id": args.entry_id, "text": entries[args.entry_id]}}, sort_keys=True, separators=(",", ":")))
         return 0
     if args.cmd == "list":

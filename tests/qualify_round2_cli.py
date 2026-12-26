@@ -36,6 +36,8 @@ import subprocess
 import sys
 import tempfile
 
+from qasensei_v2.profiles.installed_package import _runner_sha256
+
 
 def _canon(obj) -> bytes:
     return (json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
@@ -81,16 +83,14 @@ def _cli_json(cli_bin: str, args: list[str], *, expect_rc: int | None = 0) -> tu
 
 
 def _build_distinct_overrides(ver_payload: dict, int_payload: dict) -> dict:
-    """Assign DISTINCT criterion-specific executable checks to every check and scenario."""
-    import re as _re
-    def _sid(raw: str, prefix: str) -> str:
-        c = _re.sub(r"[^A-Za-z0-9._:/-]", "-", raw.strip())
-        return c if (c and c[0].isalnum()) else f"{prefix}-{c}"
+    """Bind component checks without replacing the compiled integration journeys."""
+    from qasensei_v2.planner.compiler import _installed_observations, _sanitize_id
+
     overrides: dict[str, dict] = {}
     pre_items: list[tuple[str, str]] = []
-    land_items: list[tuple[str, str]] = []
+    integration_adds = {}
     for chk in ver_payload["checks"]:
-        cid = _sid(chk["check_id"], "CHK")
+        cid = _sanitize_id(chk["check_id"], "CHK")
         joined = " ".join(
             [cid, chk.get("independent_observable", ""), json.dumps(chk.get("expected_observable", {}))]
         ).lower()
@@ -100,57 +100,60 @@ def _build_distinct_overrides(ver_payload: dict, int_payload: dict) -> dict:
             pre_items.append((cid, "list"))
         else:
             pre_items.append((cid, "show"))
+    # Keep the compiler's real integration actions and account for their writes
+    # when an independent verification check lists all rows in the same store.
     for sc in int_payload["scenarios"]:
-        sc_id = sc["scenario_id"]
-        chk_id = _sid(f"INT-{sc_id}", "INT")
-        stage = sc.get("stage", "pre_merge")
-        if stage == "landed":
-            land_items.append((chk_id, "list"))
-        else:
-            pre_items.append((chk_id, "show"))
+        if sc["stage"] == "pre_merge":
+            cid = _sanitize_id("INT-" + _sanitize_id(sc["scenario_id"], "SC"), "INT")
+            actions, _ = _installed_observations(sc, {})
+            integration_adds[cid] = [a["text"] for a in actions if a["op"] == "add"]
+            pre_items.append((cid, "integration"))
 
     # installed-package/1 shares one isolated data_dir across checks in sorted check_id order.
-    # Compute exact cumulative ledger state for each list check per obligation run.
-    for items, prefix in ((pre_items, "pre"), (land_items, "land")):
-        running: dict[str, str] = {}
-        for cid, kind in sorted(items, key=lambda pair: pair[0]):
-            if kind == "transfer":
-                overrides[cid] = {
-                    "actions": [
-                        {"action": "cli_boot", "op": "version"},
-                        {"action": "cli_show", "op": "argv", "args": ["transfer", "--a", "10", "--b", "5", "--amt", "4", "--json"], "parse_json": True},
-                    ],
-                    "expected": {"ok": True, "a_next": 6, "b_next": 9, "total": 15},
-                }
-            elif kind == "list":
-                t1 = f"{prefix}-{cid}-1"
-                t2 = f"{prefix}-{cid}-2"
-                running[f"entry-{len(running) + 1}"] = t1
-                running[f"entry-{len(running) + 1}"] = t2
-                overrides[cid] = {
-                    "actions": [
-                        {"action": "cli_boot", "op": "version"},
-                        {"action": "cli_add", "op": "add", "text": t1},
-                        {"action": "cli_add", "op": "add", "text": t2},
-                        {"action": "cli_show", "op": "argv", "args": ["list", "--json"], "parse_json": True},
-                    ],
-                    "expected": {
-                        "count": len(running),
-                        "ids": sorted(running.keys()),
-                        "entries": dict(running),
-                    },
-                }
-            else:
-                txt = f"{prefix}-{cid}-persisted"
-                running[f"entry-{len(running) + 1}"] = txt
-                overrides[cid] = {
-                    "actions": [
-                        {"action": "cli_boot", "op": "version"},
-                        {"action": "cli_add", "op": "add", "text": txt},
-                        {"action": "cli_show", "op": "show", "note_id": "$last_id"},
-                    ],
-                    "expected": {"id": "$last_id", "text": txt},
-                }
+    running: dict[str, str] = {}
+    prefix = "pre"
+    for cid, kind in sorted(pre_items):
+        if kind == "integration":
+            for text in integration_adds[cid]:
+                running[f"entry-{len(running) + 1}"] = text
+            continue
+        if kind == "transfer":
+            overrides[cid] = {
+                "actions": [
+                    {"action": "cli_boot", "op": "version"},
+                    {"action": "cli_show", "op": "argv", "args": ["transfer", "--a", "10", "--b", "5", "--amt", "4", "--json"], "parse_json": True},
+                ],
+                "expected": {"ok": True, "a_next": 6, "b_next": 9, "total": 15},
+            }
+        elif kind == "list":
+            t1 = f"{prefix}-{cid}-1"
+            t2 = f"{prefix}-{cid}-2"
+            running[f"entry-{len(running) + 1}"] = t1
+            running[f"entry-{len(running) + 1}"] = t2
+            overrides[cid] = {
+                "actions": [
+                    {"action": "cli_boot", "op": "version"},
+                    {"action": "cli_add", "op": "add", "text": t1},
+                    {"action": "cli_add", "op": "add", "text": t2},
+                    {"action": "cli_show", "op": "argv", "args": ["list", "--json"], "parse_json": True},
+                ],
+                "expected": {
+                    "count": len(running),
+                    "ids": sorted(running.keys()),
+                    "entries": dict(running),
+                },
+            }
+        else:
+            txt = f"{prefix}-{cid}-persisted"
+            running[f"entry-{len(running) + 1}"] = txt
+            overrides[cid] = {
+                "actions": [
+                    {"action": "cli_boot", "op": "version"},
+                    {"action": "cli_add", "op": "add", "text": txt},
+                    {"action": "cli_show", "op": "show", "note_id": "$last_id"},
+                ],
+                "expected": {"id": "$last_id", "text": txt},
+            }
     return overrides
 
 
@@ -312,7 +315,7 @@ def run_round2_qualification(cli_bin: str, config_path: str, fixtures_root: Path
             "schema": "sensei.qa.profile-catalog/1.0",
             "profiles": {
                 "installed-package/1": {
-                    "profile_digest": _norm_sha({"profile": "installed-package/1", "version": "1.0.0"}),
+                    "profile_digest": _runner_sha256(),
                     "requires_teardown": True,
                     "max_timeout_seconds": 60,
                     "qualified": True,
@@ -701,7 +704,7 @@ def run_persona_qualification(cli_bin: str, config_path: str, fixtures_root: Pat
             "schema": "sensei.qa.profile-catalog/1.0",
             "profiles": {
                 "installed-package/1": {
-                    "profile_digest": _norm_sha({"profile": "installed-package/1", "version": "1.0.0"}),
+                    "profile_digest": _runner_sha256(),
                     "requires_teardown": True,
                     "max_timeout_seconds": 60,
                     "qualified": True,
