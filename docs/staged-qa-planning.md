@@ -43,6 +43,36 @@ to work without credentials, network access, or ManagerSensei.
 7. `qa-sensei planner-replay`:
    offline zero-call verification of any frozen `stage-output/1.0` artifact.
 
+## Required formal evidence
+
+Freeze the reviewed formal plans into the oracle before binding a candidate.
+For each required plan, run `formal-check` using the subject digest from the
+bound plan and the SHA-256 of the exact frozen oracle bytes. Supply that oracle
+and every required result to the gate. Repeat for each new subject, including
+a separate landed artifact.
+
+```sh
+qa-sensei formal-check --plan frozen-transfer.json \
+  --subject-digest "$SUBJECT_DIGEST" --oracle-sha256 "$ORACLE_SHA256" \
+  --out transfer-result.json
+qa-sensei gate --format 2 --export export.json --oracle oracle.json \
+  --formal-result transfer-result.json
+```
+
+A standalone checker can analyze a plan without a subject or oracle. Its
+result alone cannot qualify an observation. The gate evaluates a report
+or export against the required plans selected by the frozen oracle or a
+caller-supplied expected set. For each required plan, the result and
+observation must carry matching subject and oracle digests. A missing,
+malformed or different value produces the corresponding
+`formal_subject_mismatch` or `formal_oracle_mismatch` reason and exit 2.
+These reasons identify the field and plan. Historical optional results may
+omit the pins. Any pin supplied by the observation or result must be a
+64-character lowercase hexadecimal digest. When both supply a pin, the
+values must match. A required counterexample fails even if runtime behavior
+passes. A proof about an abstract model cannot upgrade failed runtime checks
+or establish correspondence to the installed implementation.
+
 ## Mandatory boundaries in each phase
 
 Pass `--require-landed` to both `plan-integration` and `compile-oracle`
