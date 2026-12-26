@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
 import os
 from pathlib import Path
@@ -46,8 +48,20 @@ def _sync_run_ancestry(path, root):
         path = path.parent
 
 
+@dataclass(frozen=True)
+class _Admission:
+    root: Path
+    owner: str
+    stages: os.stat_result | None
+
+
+# Pin the writer for this invocation, including nested planner calls. A marker
+# found later at the same pathname cannot grant a different writer permission.
+_admission = ContextVar("planner_writer_admission", default=None)
+
+
 @contextmanager
-def _writer(root):
+def _writer(root, owner):
     try:
         import fcntl
     except ImportError as exc:
@@ -63,17 +77,36 @@ def _writer(root):
         except BlockingIOError as exc:
             raise QAError("Another process owns the planner run writer lock.",
                           code="concurrent_writer_conflict") from exc
-        yield
+        try:
+            stages = (root / "stages").lstat()
+        except FileNotFoundError:
+            stages = None  # A run interrupted before its first intent is recoverable.
+        token = _admission.set(_Admission(root, owner, stages))
+        try:
+            yield
+        finally:
+            _admission.reset(token)
     finally:
         os.close(fd)
 
 
 def _owner_digest(root):
-    file_id = root.stat()
-    return normalized_sha({"path": str(root.resolve()), "device": file_id.st_dev, "inode": file_id.st_ino})
+    file_id = root.lstat()
+    if not stat.S_ISDIR(file_id.st_mode):
+        raise NotADirectoryError(root)
+    return normalized_sha({"path": str(root), "device": file_id.st_dev, "inode": file_id.st_ino})
 
 
 def read_run(root, operation_id):
+    writer = _admission.get()
+    if writer is not None and root == writer.root and writer.stages is not None:
+        # Do not reinterpret a vanished journal as a first, pre-send resume.
+        try:
+            current = (root / "stages").lstat()
+        except FileNotFoundError as exc:
+            raise reconciliation_required(None, "resume_directory_disappeared") from exc
+        if not os.path.samestat(writer.stages, current):
+            raise reconciliation_required(None, "resume_directory_disappeared")
     path = Path(check_path_no_symlink(str(root), RUN_FILE))
     if not os.path.lexists(path):
         return None
@@ -119,24 +152,44 @@ def planner_writer(fn):
                 raise QAError("Planner output directory already exists.", code="output_exists") from None
         if root.is_symlink() or not root.is_dir():
             raise QAError("Planner output must be a real directory.", code="unsafe_path")
-        root = root.resolve()
+        # Resolve parent aliases once, keeping the admitted leaf for no-follow checks.
+        root = root.absolute()
+        root = root.parent.resolve() / root.name
+        try:
+            owner = _owner_digest(root)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise reconciliation_required(None, "original_run_directory_unavailable") from exc
         record = read_run(root, operation_id)
-        owner = _owner_digest(root)
         if record and (record["owner_sha256"] != owner
                        or (record["mode"] == "projection" and not separate_source)):
             raise reconciliation_required(None, "planner_copy_is_not_original_writer")
-        with _writer(root):
+        with _writer(root, owner):
             if new_root:
                 run = {"schema": RUN_SCHEMA, "operation_id": operation_id, "owner_sha256": owner,
                        "mode": "projection" if separate_source else "native_writer"}
                 write_exclusive(str(root / RUN_FILE), canon(run), mode=0o600)
                 _sync_run_ancestry(root, root)
+            kwargs["out_dir"] = root
             return fn(**kwargs)
     return wrapped
 
 
 def _attempt_dir(root, stage_id):
     return Path(check_path_no_symlink(str(root), f"stages/{stage_id}/attempts"))
+
+
+def _read_attempt(path):
+    # Validate the opened file itself, not just its directory entry. A hard
+    # link can otherwise share a mutable journal record with another pathname.
+    check_path_no_symlink(str(path.parent), path.name)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise QAError("Invalid planner attempt file.", code="unsafe_path")
+        data = stream.read(ATTEMPT_CAP + 1)
+    if len(data) > ATTEMPT_CAP:
+        raise QAError("Planner attempt exceeds the byte limit.", code="byte_limit_exceeded")
+    return data
 
 
 def latest_attempt(root, stage_id):
@@ -150,13 +203,14 @@ def latest_attempt(root, stage_id):
         key=lambda p: p.name,
     )
     for number, path in enumerate(paths, 1):
-        if path.name != f"{number:08}.json" or path.is_symlink() or not path.is_file():
+        info = path.lstat()
+        if path.name != f"{number:08}.json" or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise reconciliation_required(stage_id, "invalid_attempt_history")
     if not paths:
         return None, None  # No exclusive intent was published, so no send could occur.
     path = paths[-1]
     try:
-        record = loads_strict(read_regular(str(path), limit=ATTEMPT_CAP))
+        record = loads_strict(_read_attempt(path))
         if not isinstance(record, dict):
             raise ValueError
         fields = {"schema", "binding", "attempt_id", "prior_projection", "status",
@@ -196,10 +250,7 @@ class StageAttempt:
     """One writer's attempt, committed before its first provider dispatch."""
 
     def __init__(self, root, binding, *, latest_path=None, prior_projection=None, replay_source=None):
-        directory = _attempt_dir(root, binding["stage_id"])
-        number = int(latest_path.stem) + 1 if latest_path else 1
-        self.root = root.resolve()
-        self.path = directory / f"{number:08}.json"
+        self.root = root
         self.intent = {
             "schema": ATTEMPT_SCHEMA,
             "binding": binding,
@@ -211,6 +262,10 @@ class StageAttempt:
             "manifest": None,
         }
         self.started = False
+        self._require_original_run()
+        directory = _attempt_dir(self.root, binding["stage_id"])
+        number = int(latest_path.stem) + 1 if latest_path else 1
+        self.path = directory / f"{number:08}.json"
 
     @property
     def attempt_id(self):
@@ -222,11 +277,15 @@ class StageAttempt:
 
     def _require_original_run(self):
         sid = self.intent["binding"]["stage_id"]
+        writer = _admission.get()
         try:
-            marker = read_run(self.root, self.intent["binding"]["operation_id"])
-            matches = (marker is not None and marker["mode"] == "native_writer"
-                       and marker["owner_sha256"] == _owner_digest(self.root))
-        except FileNotFoundError:
+            matches = (writer is not None and self.root == writer.root
+                       and _owner_digest(self.root) == writer.owner)
+            if matches:
+                marker = read_run(self.root, self.intent["binding"]["operation_id"])
+                matches = (marker is not None and marker["mode"] == "native_writer"
+                           and marker["owner_sha256"] == writer.owner)
+        except (FileNotFoundError, NotADirectoryError):
             matches = False
         if not matches:
             raise reconciliation_required(sid, "original_run_directory_unavailable",
@@ -260,7 +319,7 @@ class StageAttempt:
         self._require_original_run()
         completed = {**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest}
         try:
-            existing = read_regular(str(self.path), limit=ATTEMPT_CAP)
+            existing = _read_attempt(self.path)
         except FileNotFoundError:
             # Local no-send outcomes (including explicit prior reuse) can be
             # committed without ever manufacturing a dispatch intent.
@@ -269,6 +328,9 @@ class StageAttempt:
                                               attempt_id=self.attempt_id) from None
             self._write(completed, replace=False)
             return
+        except (OSError, QAError) as exc:
+            raise reconciliation_required(self.intent["binding"]["stage_id"], "invalid_attempt_record",
+                                          attempt_id=self.attempt_id) from exc
         if existing == self._serialized(completed):
             _sync_run_ancestry(self.path.parent, self.root)
         elif existing == self._serialized(self.intent):

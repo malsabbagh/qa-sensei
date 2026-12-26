@@ -225,6 +225,82 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 self.assertFalse(path.exists())
                 self.assertTrue((moved / attempts.RUN_FILE).exists())
 
+    def test_linked_attempt_history_is_refused_before_replay(self):
+        for link in ("symlink", "hardlink"):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "original"
+                _run(path, _fake_transport([]))
+                record = path / "stages/acceptance/attempts/00000001.json"
+                saved = path.with_name("saved-record")
+                if link == "symlink":
+                    record.rename(saved)
+                    record.symlink_to(saved)
+                else:
+                    os.link(record, saved)
+                frozen = saved.read_bytes()
+                calls = []
+                with self.assertRaises(QAError) as exc:
+                    _run(path, _fake_transport(calls), resume=True)
+                self.assertEqual(exc.exception.code, "planner_reconciliation_required")
+                self.assertEqual(exc.exception.details["reason"], "invalid_attempt_history")
+                self.assertEqual(saved.read_bytes(), frozen)
+                self.assertEqual(calls, [])
+
+    def test_replaced_writer_cannot_use_another_valid_marker(self):
+        for boundary in ("construction", "before_send"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "original"
+                other = path.with_name("other")
+                moved = path.with_name("moved")
+                calls = []
+                # Both directories have a real native marker for this operation.
+                with patch.object(attempts.StageAttempt, "before_send", side_effect=OSError("stop")):
+                    with self.assertRaisesRegex(OSError, "stop"):
+                        _run(other, _fake_transport(calls))
+                target, name = ((workflow, "_stage_dispatch") if boundary == "construction"
+                                else (attempts.StageAttempt, "before_send"))
+                original = getattr(target, name)
+
+                def relocate(*args, **kwargs):
+                    if not path.is_symlink():
+                        path.rename(moved)
+                        path.symlink_to(other, target_is_directory=True)
+                    return original(*args, **kwargs)
+
+                with patch.object(target, name, relocate), self.assertRaises(QAError) as exc:
+                    _run(path, _fake_transport(calls))
+                self.assertEqual(exc.exception.code, "planner_reconciliation_required")
+                self.assertEqual(exc.exception.details["reason"], "original_run_directory_unavailable")
+                self.assertEqual(calls, [])
+                self.assertTrue(path.is_symlink())
+                self.assertFalse((other / "stages").exists())
+                self.assertFalse((moved / "stages").exists())
+
+    def test_existing_stage_tree_disappearing_during_resume_holds_without_send(self):
+        for boundary in ("inspection", "iteration"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "original"
+                self._child(path, "after_intent", want=73)
+                stages = path / "stages"
+                retained = path.with_name("retained")
+                calls = []
+                target, name = ((workflow, "_inspect_resumable_stages") if boundary == "inspection"
+                                else (Path, "iterdir"))
+                original = getattr(target, name)
+
+                def relocate(directory, *args, **kwargs):
+                    if directory.resolve() == (path if boundary == "inspection" else stages).resolve() and stages.exists():
+                        stages.rename(retained)
+                    return original(directory, *args, **kwargs)
+
+                with patch.object(target, name, relocate), self.assertRaises(QAError) as exc:
+                    _run(path, _fake_transport(calls), resume=True)
+                self.assertEqual(exc.exception.code, "planner_reconciliation_required")
+                self.assertEqual(exc.exception.details["reason"], "resume_directory_disappeared")
+                self.assertEqual(calls, [])
+                self.assertFalse(stages.exists())
+                self.assertTrue((retained / "acceptance/attempts/00000001.json").is_file())
+
     def test_separate_projection_cannot_populate_another_native_writer(self):
         with tempfile.TemporaryDirectory() as td:
             source = Path(td) / "original"
