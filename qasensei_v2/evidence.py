@@ -168,7 +168,9 @@ def _normalize_plan_checks(plan):
     for item in checks:
         if not isinstance(item, dict):
             raise QAError("invalid plan check", code="invalid_plan")
-        cid = item.get("id") or item.get("check_id")
+        cid = item.get("id", item.get("check_id"))
+        if "check_id" in item and item["check_id"] != cid:
+            raise QAError("conflicting plan check IDs", code="invalid_plan")
         if not isinstance(cid, str) or not cid or cid in seen:
             raise QAError("missing or duplicate plan check ID", code="invalid_plan")
         if not check_prerequisites(item) <= seen:

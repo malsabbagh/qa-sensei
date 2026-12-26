@@ -1766,14 +1766,25 @@ def _is_pre_merge_proof_ref(value) -> bool:
 
 
 def _execution_order(selected):
-    """Topologically order approved checks, breaking ties by the existing ID order."""
+    """Run the lexicographically smallest ready check ID at every step.
+
+    Binding is capped at MAX_CHECKS (32). Scanning this bounded set keeps
+    the tie-break deterministic when a newly ready ID sorts before earlier ones.
+    """
     by_id = {item["check_id"]: item for item in selected}
     if len(by_id) != len(selected):
         raise QAError("duplicate check in obligation", code="duplicate_id")
     pending = {cid: check_prerequisites(item) for cid, item in by_id.items()}
     for cid, deps in pending.items():
-        if deps - by_id.keys():
-            raise QAError(f"missing prerequisite for {cid}", code="missing_reference")
+        missing = sorted(deps - by_id.keys())
+        if missing:
+            # An obligation runs in isolation. Never borrow the producer's
+            # state from another run or implicitly enlarge this selection.
+            raise QAError(
+                f"selected obligation lacks prerequisites for {cid}: {', '.join(missing)}",
+                code="missing_reference",
+                details={"consumer_id": cid, "missing_prerequisite_ids": missing},
+            )
     while pending:
         ready = min((cid for cid, deps in pending.items() if not deps), default=None)
         if ready is None:
