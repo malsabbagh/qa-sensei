@@ -1564,8 +1564,13 @@ def verify_export_v2(
     build_receipt=None,
     trusted_policy=None,
     expected_subject=None,
+    return_report_bytes=False,
 ):
-    """Verify export bytes, bundle, report, handoff pins, captures, and optional linked verification."""
+    """Verify export bytes, bundle, report, handoff pins, captures, and optional linked verification.
+
+    The third result defaults to the parsed report. For checkpoint retention,
+    return_report_bytes yields the exact bytes checked against the export instead.
+    """
     if not isinstance(export_sha256, str) or not S64.fullmatch(export_sha256):
         raise QAError("export_sha256 must be a 64-hex sha256", code="invalid_export_sha256")
 
@@ -1725,7 +1730,7 @@ def verify_export_v2(
                 details={"field": field},
             )
 
-    return raw_export, export_obj, report_obj
+    return raw_export, export_obj, raw_report if return_report_bytes else report_obj
 
 
 def _extract_expected_formal_obligations(

@@ -3167,7 +3167,7 @@ def _transfer_pins(conn, attempt):
     return pins
 
 
-def _read_pinned_gate(rdir, pins, verdict):
+def _read_pinned_gate(rdir, pins, verdict, *, plan_format):
     if "gate_sha256" not in pins:
         _require("gate_skipped" in pins and pins["gate_skipped"] == pins.get("export_sha256"),
                  "integrity_failure", "Missing gate decision.")
@@ -3177,7 +3177,10 @@ def _read_pinned_gate(rdir, pins, verdict):
     raw = read_regular(str(rdir / "artifacts" / "sha256" / digest), limit=CAP)
     _require(sha256_bytes(raw) == digest, "integrity_failure", "Mismatched gate decision.")
     gate = loads_strict(raw)
-    _require(isinstance(gate, dict) and is_int(gate.get("exit_code")) and gate["exit_code"] in (0, 1, 2)
+    _require(isinstance(gate, dict) and plan_format in (1, 2)
+             and gate.get("schema") == f"sensei.qa.gate/{plan_format}.0",
+             "integrity_failure", "Gate schema disagrees with the plan format.")
+    _require(is_int(gate.get("exit_code")) and gate["exit_code"] in (0, 1, 2)
              and gate.get("verdict") == verdict, "integrity_failure", "Gate disagrees with export.")
     return gate
 
@@ -3205,7 +3208,7 @@ def _verify_acknowledged_gate(conn, rdir, attempt):
         pins["gate_sha256"] = event["artifact_refs"][0]
     _require(pins.get("export_sha256") == attempt["export_sha256"],
              "integrity_failure", "Staged export pin differs from acknowledgment.")
-    gate = _read_pinned_gate(rdir, pins, attempt["gate_verdict"])
+    gate = _read_pinned_gate(rdir, pins, attempt["gate_verdict"], plan_format=attempt["plan_format"])
     _require(attempt["gate_exit_code"] == (gate["exit_code"] if gate else None),
              "integrity_failure", "Acknowledgment disagrees with original gate.")
 
@@ -3224,18 +3227,18 @@ def _recover_transfer(conn, rdir, attempt, pins):
 
     meta = _get_meta(conn)
     if attempt["plan_format"] == 2:
-        # Retain exactly the export returned by verification. Native reports
-        # are canonical, so their verified object must reproduce the pinned bytes.
-        exp_bytes, exported, report = evidence.verify_export_v2(
+        # Compare the same bytes the verifier read against the independent
+        # report pin, then retain them without reopening or reserializing.
+        exp_bytes, exported, rep_bytes = evidence.verify_export_v2(
             attempt["export_path"], pins["export_sha256"], attempt["bundle_path"],
             report_path=attempt["report_path"],
+            return_report_bytes=True,
             expected_pins={
                 "plan_sha256": attempt["plan_sha256"],
                 "oracle_sha256": attempt["oracle_sha256"],
                 "subject_digest": attempt["subject_ref"],
             },
         )
-        rep_bytes = canon(report)
         _require(sha256_bytes(rep_bytes) == pins["report_sha256"], "integrity_failure",
                  "Verified report differs from its staged bytes.")
     else:
@@ -3258,7 +3261,7 @@ def _recover_transfer(conn, rdir, attempt, pins):
         rep_bytes = None
     _require(exported.get("verdict") in ("passed", "failed", "incomplete"),
              "invalid_export", "Missing or invalid native verdict.")
-    gate = _read_pinned_gate(rdir, pins, exported["verdict"])
+    gate = _read_pinned_gate(rdir, pins, exported["verdict"], plan_format=attempt["plan_format"])
     out_refs, gate_ref = _export_artifacts(rdir, meta, attempt, exp_bytes, rep_bytes, gate)
     _acknowledge_export(conn, rdir, attempt, out_refs, gate_ref, gate, recovered=True)
     return {

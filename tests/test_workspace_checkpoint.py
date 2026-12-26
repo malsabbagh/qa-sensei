@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from unittest import mock
 
 from qasensei_v2 import evidence, oracle, workspace as ws
@@ -806,22 +807,84 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 self.assertIsNone(attempt["gate_exit_code"])
                 self.assertFalse(Path(attempt["export_path"]).exists())
 
+    def _stage_interrupted_v2_export(self, root, *, do_gate=True):
+        fix = _make_fixture_oracle_and_plan(root / "input")
+        ns = ws.init_workspace_run(
+            root, repository_id="sample", native_run_id="lost",
+            oracle_path=str(fix["oracle_path"]), oracle_sha256=fix["oracle_sha256"],
+            plan_path=str(fix["plan_path"]), plan_sha256=fix["plan_sha256"],
+        )["run_namespace"]
+        with self.assertRaises(QAError) as err:
+            ws.run_workspace_attempt(root, ns, do_gate=do_gate, fault_inject="after_export_lost_ack")
+        self.assertEqual(err.exception.code, "simulated_interrupt")
+        return ns, ws.run_directory(root, ns)
+
+    def _replace_fixture_pin(self, rdir, kind, raw):
+        digest = sha256_bytes(raw)
+        locator = f"artifacts/sha256/{digest}"
+        (rdir / locator).write_bytes(raw)
+        with closing(sqlite3.connect(rdir / ws.INDEX_DB_REL)) as conn, conn:
+            changed = conn.execute("UPDATE pins SET sha256=?, locator=? WHERE kind=?", (digest, locator, kind))
+            self.assertEqual(changed.rowcount, 1)
+
+    def test_recovery_binds_verified_report_bytes_to_the_independent_pin(self):
+        for matching in (False, True):
+            with self.subTest(matching=matching), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ns, rdir = self._stage_interrupted_v2_export(root)
+                attempt = ws.inspect_workspace_run(root, ns)["attempts"][0]
+                report_path = Path(attempt["report_path"])
+                export_path = Path(attempt["export_path"])
+                # Both forms parse to the same object. The export names the exact
+                # published bytes, while the separate report pin may still disagree.
+                raw = report_path.read_bytes() + b"\n"
+                report_path.write_bytes(raw)
+                exported = json.loads(export_path.read_bytes())
+                exported["report_ref"].update(sha256=sha256_bytes(raw), bytes=len(raw))
+                export_path.write_bytes(canon(exported))
+                self._replace_fixture_pin(rdir, "export_sha256", export_path.read_bytes())
+                if matching:
+                    self._replace_fixture_pin(rdir, "report_sha256", raw)
+                with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
+                    result = ws.reconcile_workspace_run(root, ns)
+                self.assertEqual(result["checks_dispatched"], 0)
+                stored = ws.inspect_workspace_run(root, ns)["attempts"][0]
+                if matching:
+                    self.assertEqual(result["action"], "recovered_export_ack")
+                    self.assertEqual(stored["report_sha256"], sha256_bytes(raw))
+                else:
+                    self.assertEqual(result["action"], "held")
+                    self.assertIsNone(stored["report_sha256"])
+
+    def test_gate_schema_must_match_the_plan_on_recovery_and_replay(self):
+        for schema, replay in ((None, False), ("sensei.qa.gate/1.0", False), ("unknown", True)):
+            with self.subTest(schema=schema, replay=replay), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                ns, rdir = self._stage_interrupted_v2_export(root)
+                if replay:
+                    self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "recovered_export_ack")
+                with closing(sqlite3.connect(rdir / ws.INDEX_DB_REL)) as conn:
+                    locator, = conn.execute("SELECT locator FROM pins WHERE kind='gate_sha256'").fetchone()
+                gate = json.loads((rdir / locator).read_bytes())
+                if schema is None:
+                    del gate["schema"]
+                else:
+                    gate["schema"] = schema
+                self._replace_fixture_pin(rdir, "gate_sha256", canon(gate))
+                with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
+                    result = ws.reconcile_workspace_run(root, ns)
+                    self.assertEqual((result["action"], result["checks_dispatched"]), ("held", 0))
+                    with self.assertRaises(QAError) as err:
+                        ws.run_workspace_attempt(root, ns)
+                    self.assertEqual(err.exception.code, "attempt_held")
+
     def test_lost_ack_missing_gate_or_replaced_files_hold_but_explicit_skip_survives(self):
         for case in ("missing_gate", "missing_pin", "missing_report_pin", "partial", "legacy_partial",
                      "report", "export", "skip", "after_ack", "legacy_gate", "ambiguous_ack"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
-                fix = _make_fixture_oracle_and_plan(root / "input")
-                ns = ws.init_workspace_run(
-                    root, repository_id="sample", native_run_id="lost",
-                    oracle_path=str(fix["oracle_path"]), oracle_sha256=fix["oracle_sha256"],
-                    plan_path=str(fix["plan_path"]), plan_sha256=fix["plan_sha256"],
-                )["run_namespace"]
-                with self.assertRaises(QAError) as err:
-                    ws.run_workspace_attempt(root, ns, do_gate=case != "skip", fault_inject="after_export_lost_ack")
-                self.assertEqual(err.exception.code, "simulated_interrupt")
+                ns, rdir = self._stage_interrupted_v2_export(root, do_gate=case != "skip")
                 view = ws.inspect_workspace_run(root, ns)
-                rdir = ws.run_directory(root, ns)
                 if case in ("after_ack", "legacy_gate", "ambiguous_ack"):
                     self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "recovered_export_ack")
                 if case in ("legacy_gate", "ambiguous_ack", "legacy_partial"):
