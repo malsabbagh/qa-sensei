@@ -82,6 +82,21 @@ def _wheel_subject(wheel_path: Path, *, label: str, op_id: str) -> tuple[dict, d
     return subj, {"expected_wheel_sha256": wsha, "expected_wheel_size": wsize}, wsha
 
 
+def _cross_subject_gate(faulty_export, candidate_proofs, oracle_bytes):
+    """Keep the oracle fixed and change only which subject supplied the proof."""
+    if not candidate_proofs:
+        return None  # No formal stage, so no cross-subject result to claim.
+    swapped = evidence.gate_v2(
+        faulty_export, require_lineage=False, allow_unverified_lineage=True,
+        formal_results=candidate_proofs, oracle_bytes=oracle_bytes,
+    )
+    expected = {f"formal_subject_mismatch:{proof['plan_id']}" for proof in candidate_proofs}
+    expected.add("required_check_failed")
+    if swapped["exit_code"] != 2 or set(swapped["reasons"]) != expected:
+        raise AssertionError(f"unexpected cross-subject gate result: {swapped['reasons']}")
+    return {"exit_code": swapped["exit_code"], "reasons": swapped["reasons"]}
+
+
 def _stage_summary(out: dict, replay_calls: int) -> dict:
     return {
         "status": out["status"],
@@ -278,7 +293,6 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         return [verify_formal_plan(plan, subject_digest=export["subject_digest"], oracle_sha256=oracle_sha)
                 for plan in formal_plans] or None
 
-
     # 6. Execute REAL installed-package/1 native flows (faulty baseline, good candidate, landed)
     with tempfile.TemporaryDirectory() as tmp:
         tpath = Path(tmp)
@@ -329,8 +343,13 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         raw_reloc, _, rep_reloc = evidence.verify_export_v2(
             str(reloc / "export.json"), good_exp_sha, str(reloc / "bundle"), report_path=str(reloc / "report.json")
         )
-        formal_results = proofs_for(json.loads(raw_reloc)) or []
-        good_gate = evidence.gate_v2(json.loads(raw_reloc), require_lineage=False, allow_unverified_lineage=True, formal_results=formal_results or None, oracle_bytes=oracle_bytes)
+        good_exp_obj = json.loads(raw_reloc)
+        formal_results = proofs_for(good_exp_obj) or []
+        good_gate = evidence.gate_v2(
+            good_exp_obj, require_lineage=False, allow_unverified_lineage=True,
+            formal_results=formal_results or None, oracle_bytes=oracle_bytes,
+        )
+        cross_subject_gate = _cross_subject_gate(bad_exp_obj, formal_results, oracle_bytes)
 
         wrong_sha_refused = False
         try:
@@ -381,7 +400,6 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         assert stale_oracle_refused, "stale oracle_sha256 pin must be refused with pin_mismatch"
 
         # #59 Formal gate negative controls (proved never upgrades failed QA; counterexample fails; bounded-only holds)
-        good_exp_obj = json.loads(raw_reloc)
         base_fr = formal_results[0] if formal_results else {
             "schema": "sensei.qa.formal-result/1.0",
             "plan_id": "FP-ledger-cli-conservation",
@@ -604,6 +622,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             "deprioritized_optional": risk_res["deprioritized_optional"],
         },
         "formal_results": formal_results,
+        "formal_cross_subject_gate": cross_subject_gate,
         "formal_controls": formal_controls,
         "live_sanitization_probe": {
             "status": san_out["status"],

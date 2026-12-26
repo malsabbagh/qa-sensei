@@ -561,16 +561,31 @@ class TargetArchE2ETests(unittest.TestCase):
                     str(reloc / "export.json"), good_exp_sha, str(reloc / "bundle"), report_path=str(reloc / "report.json")
                 )
                 self.assertEqual(rep_reloc["verdict"], "passed")
+                good_export = json.loads(raw_reloc)
+                good_proof = proof_for(good_export)
                 self.assertEqual(
                     evidence.gate_v2(
-                        json.loads(raw_reloc),
+                        good_export,
                         require_lineage=False,
                         allow_unverified_lineage=True,
-                        formal_results=[proof_for(json.loads(raw_reloc))],
+                        formal_results=[good_proof],
                         oracle_bytes=oracle_bytes,
                     )["exit_code"],
                     0,
                 )
+
+                # Use the live qualification control without launching any planner.
+                from qualify_live_pipeline import _cross_subject_gate
+
+                self.assertNotEqual(good_proof["subject_digest"], bad_exp_obj["subject_digest"])
+                self.assertEqual(good_proof["oracle_sha256"], bad_exp_obj["oracle_sha256"])
+                swapped = _cross_subject_gate(bad_exp_obj, [good_proof], oracle_bytes)
+                self.assertEqual(swapped["exit_code"], 2)
+                self.assertCountEqual(swapped["reasons"], [
+                    "formal_subject_mismatch:FP-ledger-conservation", "required_check_failed",
+                ])
+                self.assertEqual(bad_exp_p.read_bytes(), bad_exp_bytes)
+                self.assertIsNone(_cross_subject_gate(bad_exp_obj, [], oracle_bytes))
 
                 # Negative controls: wrong pinned export SHA, stale oracle pin, altered evidence log, skipped mandatory check.
                 with self.assertRaises(QAError) as ctx_oracle:

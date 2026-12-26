@@ -422,7 +422,14 @@ class FormalLaneTests(unittest.TestCase):
                         args.extend(["--oracle-sha256", oracle_sha])
                     generated = _run(args)
                     self.assertEqual(generated.returncode, 0, generated.stderr + generated.stdout)
-                    self.assertTrue(set(missing).isdisjoint(json.loads(unbound.read_bytes())))
+                    emitted = json.loads(unbound.read_bytes())
+                    self.assertEqual(emitted["status"], fr2_obj["status"])
+                    self.assertEqual(emitted["plan_digest"], fr2_obj["plan_digest"])
+                    for field in ("subject_digest", "oracle_sha256"):
+                        if field in missing:
+                            self.assertNotIn(field, emitted)
+                        else:
+                            self.assertEqual(emitted[field], fr2_obj[field])
                     g = _gate(t / "pass_exp.json", ["--formal-result", str(t / "fr1.json"),
                                                       "--formal-result", str(unbound)])
                     self.assertEqual(g.returncode, 2, g.stdout)

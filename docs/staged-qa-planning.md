@@ -59,12 +59,17 @@ qa-sensei gate --format 2 --export export.json --oracle oracle.json \
   --formal-result transfer-result.json
 ```
 
-Missing, malformed or mismatched identities on either side hold the gate
-with exit 2. Standalone checks can still emit unbound results for analysis.
-Historical optional evidence may omit these fields. A required counterexample
-fails the gate even when runtime behavior passes. A proof about an abstract
-model never upgrades failed runtime checks or establishes correspondence to
-the installed implementation.
+A standalone checker can analyze a plan without a subject or oracle. Its
+result alone cannot qualify an observation. The gate evaluates a report
+or export against the required plans selected by the frozen oracle or a
+caller-supplied expected set. For each required plan, the result and
+observation must carry matching subject and oracle digests. A missing,
+malformed or different value produces the corresponding
+`formal_subject_mismatch` or `formal_oracle_mismatch` reason and exit 2.
+These reasons identify the field and plan. Historical optional results may
+omit the pins. A required counterexample fails even if runtime behavior
+passes. A proof about an abstract model cannot upgrade failed runtime checks
+or establish correspondence to the installed implementation.
 
 ## Mandatory boundaries in each phase
 
