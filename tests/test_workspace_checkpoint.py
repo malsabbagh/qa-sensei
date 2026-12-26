@@ -1013,11 +1013,21 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             self.assertEqual(rep["checks_dispatched"], 0)
             self.assertEqual(rep["export_sha256"], res["export_sha256"])
 
-            # Missing export_sha256 on acknowledged attempt must hold explicitly, never replay unverified.
+            # Missing export_sha256 on acknowledged attempt must hold explicitly on both reconcile and replay.
             db_path = ws.run_directory(root, ns) / ws.INDEX_DB_REL
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("UPDATE attempts SET export_sha256=NULL WHERE attempt_id=?", (res["attempt_id"],))
+                conn.commit()
+            finally:
+                conn.close()
+            rec_missing = ws.reconcile_workspace_run(root, ns)
+            self.assertEqual(rec_missing["action"], "held")
+            self.assertEqual(rec_missing["next_safe_action"], "hold")
+            # Restore acknowledged state and verify run_workspace_attempt replay also holds explicitly.
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("UPDATE attempts SET acknowledgment_state='acknowledged', next_safe_action='replay' WHERE attempt_id=?", (res["attempt_id"],))
                 conn.commit()
             finally:
                 conn.close()

@@ -3251,9 +3251,13 @@ def _reconcile_attempt_locked(
             return _hold_missing_native(conn, rdir, attempt, "Native bundle missing for acknowledged attempt; holding.")
         try:
             _verify_native_bundle_any(bpath, expected_format=attempt["plan_format"])
-            if attempt["export_path"] and attempt["export_sha256"]:
-                exp_bytes = read_regular(attempt["export_path"], limit=CAP)
-                _require(sha256_bytes(exp_bytes) == attempt["export_sha256"], "export_sha256_mismatch", "Export digest mismatch.")
+            if not attempt["export_path"] or not attempt["export_sha256"]:
+                raise QAError(
+                    "Acknowledged attempt missing export_path or export_sha256.",
+                    code="missing_native_state",
+                )
+            exp_bytes = read_regular(attempt["export_path"], limit=CAP)
+            _require(sha256_bytes(exp_bytes) == attempt["export_sha256"], "export_sha256_mismatch", "Export digest mismatch.")
         except (QAError, FileNotFoundError) as exc:
             code = exc.code if isinstance(exc, QAError) else "missing_native_state"
             return _hold_missing_native(conn, rdir, attempt, f"Acknowledged native evidence unavailable or corrupt: {code}")
