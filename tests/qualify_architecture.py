@@ -105,6 +105,7 @@ def qualify(wheel, root):
     results = {"qa_wheel_sha256": sha(wheel.read_bytes()), "frozen_sha256": frozen_sha,
                "approved_baseline": APPROVED, "python": sys.version, "runs": {}}
     for label in ("conforming", "faulted"):
+        assert git(repo, "rev-parse", "HEAD").decode().strip() == BASE
         if label == "faulted":
             path = repo / "qasensei.py"
             src = path.read_text()
@@ -137,6 +138,14 @@ def qualify(wheel, root):
             stale["builds"]["qa"]["wheel"] = prior["builds"]["qa"]["wheel"]
             run(save(build_root / "stale.json", stale), root / "old-wheel", code=2)
             assert not (root / "old-wheel").exists()
+        run(subject_path, repo / "inside-source", code=2)
+        assert not (repo / "inside-source").exists()
+        for key in ("recipe_sha256", "builder_id", "builder_profile", "producer"):
+            changed = json.loads(subject_path.read_bytes())
+            changed["builds"]["qa"]["receipt"][key] = "0" * 64 if key == "recipe_sha256" else "different"
+            target = build_root / ("unapproved-" + key)
+            run(save(target.with_suffix(".json"), changed), target, code=2)
+            assert not target.exists()
         dirty = repo / "untracked"
         dirty.touch()
         run(subject_path, root / "dirty", code=2)
@@ -177,6 +186,16 @@ def qualify(wheel, root):
         assert all(c["status"] == expected and c["observed"]["type"] ==
                    ("object" if expected == "passed" else "null") for c in ev["checks"])
         export = relocated / ev["export"]
+        # Even a link to the original, intact proof cannot substitute for the rule directory.
+        proof = export.parent
+        moved = build_root / "moved-proof"
+        proof.rename(moved)
+        proof.symlink_to(moved, target_is_directory=True)
+        try:
+            call(*verify, "pre_merge", code=2)
+        finally:
+            proof.unlink()
+            moved.rename(proof)
         original = export.read_bytes()
         export.write_bytes(original + b" ")
         call(*verify, "pre_merge", code=2)

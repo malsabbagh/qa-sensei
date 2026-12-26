@@ -60,6 +60,10 @@ distribution, module, entry point, version and builder pins. Only
 The fixed operations are `core-status/1` (`status --json`),
 `core-capabilities/1` (`capabilities --json`), `core-candidate-schema/1`
 (`schema candidate`) and `core-observation-schema/1` (`schema observation`).
+These names select command arguments. Expectations are exact JSON observations,
+including ordinary objects such as `{"ready":true}` for a status command.
+The adapter does not interpret them as schema definitions. Review the positive
+and negative values against the intended project contract before approving.
 Arbitrary argv, profile substitutions and waivers are refused. No provider is called.
 
 An independent reviewer must check that each operation actually exercises its rule,
@@ -124,7 +128,13 @@ from the request. A Manager QA follow-up adds `--manager M --manager-sha256 SHA`
 A proposal or its approval gives no authority to run checks. Both Review objects
 must match the exact baseline and vector. Their closed v1 schemas and
 [golden examples](../fixtures/architecture/review-v1/) are vendored for offline use.
-QA checks the source anchors for a run and retains the original evaluation instant.
+Each Review request covers one primary repository. A complete report for it
+does not cover peer-owned rules. QA lists obligations across the whole baseline.
+The native candidate check compares every tracked file and its mode against
+the pinned Git tree before and after execution, regardless of Review coverage.
+Rule scopes guide Review. They are not additional frozen source files that
+must stay identical across revisions. QA checks the report's source anchors
+for a run and retains the original evaluation instant.
 An approved exception is advisory and expires at the stated UTC second. It never
 removes a mandatory check. Only new producer evidence can describe a new evaluation.
 QA does not independently reproduce Review's analysis.

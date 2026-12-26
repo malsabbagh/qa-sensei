@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from qasensei_v2.architecture.design import freeze, preview, verify_frozen
-from qasensei_v2.architecture.execution import _check, _project, _subject, run, verify
+from qasensei_v2.architecture.execution import _check, _plan, _project, _subject, run, verify
 from qasensei_v2.architecture.intake import audit_refs, inventory, obligation, validate_baseline
 from qasensei_v2.common import QAError, canon, normalized_sha as digest, sha256_bytes
 
@@ -281,6 +281,9 @@ class ArchitectureDesign(unittest.TestCase):
             root = Path(td)
             (root / "stdout").write_bytes(canon(check["observed"]))
             self.assertEqual(_check(root, spec, check)["status"], "failed")
+            failed = dict(check, observed=spec["expected"], reported_status="failed", reason="reported_failed")
+            (root / "stdout").write_bytes(canon(failed["observed"]))
+            self.assertEqual(_check(root, spec, failed)["status"], "incomplete")
             for value in ({}, {"different": False}, {"ready": True}, {"ready": None}):
                 self.assertEqual(_check(root, spec, dict(check, observed=value))["status"], "incomplete")
             with self.assertRaises(QAError):
@@ -297,6 +300,14 @@ class ArchitectureDesign(unittest.TestCase):
         subject = dict(schema="sensei.qa.architecture-subject/1.0", snapshot=[pin], stage="pre_merge",
                        repositories={"qa": "/qa"}, builds={"qa": dict(wheel="/a.whl", lock="/lock", receipt=receipt)})
         _subject(self.base, subject)
+        rule, item = self.base["rules"][0], self.mapping["mappings"][0]
+        receipt["recipe_sha256"] = item["recipe_sha256"]
+        ctx = {"subject": subject, "candidates": {"qa": deepcopy(receipt)}}
+        frozen = self.frozen()
+        for field in ("recipe_sha256", "builder_id", "builder_profile", "producer"):
+            with self.subTest(field=field), patch.dict(receipt, {field: "0" * 64}):
+                with self.assertRaisesRegex(QAError, "unapproved builder, recipe or source"):
+                    _plan(ctx, frozen, rule, item)
         with patch.dict(receipt, repository="other"):
             with self.assertRaises(QAError):
                 _subject(self.base, subject)
