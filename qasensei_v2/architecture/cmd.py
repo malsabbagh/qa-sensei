@@ -51,6 +51,8 @@ def dispatch(argv, parser_class):
             sub.add_argument("--index", type=Path, required=True)
             sub.add_argument("--index-sha256", required=True)
             sub.add_argument("--stage", choices=("pre_merge", "landed"), required=True)
+    flags = [arg.partition("=")[0] for arg in argv if arg.startswith("--")]
+    require(len(flags) == len(set(flags)), "duplicate architecture option")
     args = parser.parse_args(argv)
     try:
         emit(_invoke(args))
@@ -69,8 +71,10 @@ def _invoke(args):
         return run(args.out, frozen, args.frozen_sha256, subject, args.subject_sha256, _audit(args))
     if args.operation == "inventory":
         audit = _audit(args)
+        request = audit["request"]
+        require(request is None or isinstance(request, dict), "invalid request")
         base = (loads_strict(read_regular(args.baseline)) if args.baseline
-                else (audit["request"] or {}).get("baseline"))
+                else (request or {}).get("baseline"))
         return inventory(base, args.approved_baseline, loads_strict(read_regular(args.snapshot)), **audit)
     base = loads_strict(read_regular(args.baseline))
     mapping = loads_strict(read_regular(args.mapping))

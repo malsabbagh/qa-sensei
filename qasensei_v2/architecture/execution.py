@@ -25,6 +25,7 @@ def _subject(base, subject):
             "unexpected stage, repository or build")
     for path in repos.values():
         require(Path(string(path)).is_absolute(), "absolute repository paths required")
+    require(len(set(repos.values())) == len(repos), "duplicate repository location")
     for repo, build in builds.items():
         closed(build, "wheel lock receipt")
         require(all(Path(string(build[k])).is_absolute() for k in ("wheel", "lock")),
@@ -48,6 +49,8 @@ def _sources(base, subject, report, out):
     pins = _subject(base, subject)
     repos = subject["repositories"]
     candidates = {}
+    require(len({Path(path).resolve() for path in repos.values()}) == len(repos),
+            "ambiguous repository location")
     for repo, path in repos.items():
         require(not out.resolve().is_relative_to(Path(path).resolve()), "output inside source")
         pin = pins[repo]
@@ -59,9 +62,12 @@ def _sources(base, subject, report, out):
             require(candidate["diff_sha256"] == rc["diff_sha256"] and fp(build["wheel"])[0] == rc["output_sha256"],
                     "source diff or wheel mismatch")
         candidates[repo] = candidate
+    checked_documents = set()
     for rule in base["rules"]:
         doc = rule["document"]
-        if doc["repo_id"] in repos:
+        key = digest(doc)
+        if doc["repo_id"] in repos and key not in checked_documents:
+            checked_documents.add(key)
             raw = _run_git(repos[doc["repo_id"]], ["--no-replace-objects", "cat-file", "blob",
                                                  doc["commit"] + ":" + doc["path"]])
             require(sha256_bytes(raw) == doc["sha256"], "policy document mismatch")
@@ -70,11 +76,12 @@ def _sources(base, subject, report, out):
             for anchor in row["evidence"]:
                 repo = anchor["repo_id"]
                 require(repo in repos, "missing referenced evidence repository")
-                path = Path(repos[repo]) / anchor["path"]
-                raw = read_regular(path)
-                oid = _run_git(repos[repo], ["hash-object", "--no-filters", "--", anchor["path"]])
-                require(oid.decode().strip() == anchor["blob"]
-                        and max(1, len(raw.splitlines())) >= anchor["end_line"], "stale evidence anchor")
+                # Resolve against the exact Git tree, never ignored local files.
+                ref = pins[repo]["commit"] + ":" + anchor["path"]
+                oid = _run_git(repos[repo], ["--no-replace-objects", "rev-parse", "--verify", ref])
+                require(oid.decode().strip() == anchor["blob"], "stale evidence blob")
+                raw = read_regular(Path(repos[repo]) / anchor["path"])
+                require(max(1, len(raw.splitlines())) >= anchor["end_line"], "stale evidence lines")
     return candidates
 
 
@@ -112,13 +119,22 @@ def _plan(ctx, frozen, rule, item):
     return plan, {"build_receipt": rc, "trusted_policy": policy, "expected_subject": rc}
 
 
+def _present(expected, observed):
+    """A missing field or null placeholder cannot witness a behavioral mismatch."""
+    if isinstance(expected, dict):
+        return (isinstance(observed, dict) and expected.keys() <= observed.keys()
+                and all(_present(v, observed[k]) for k, v in expected.items()))
+    return observed is not None or expected is None
+
+
 def _check(bundle, spec, check):
     expected, observed = spec["expected"], check["observed"]
     require(check["id"] == spec["id"] and check["required"] is True
             and check["check_spec_sha256"] == digest(spec) and canon(check["expected"]) == canon(expected)
             and spec["required"] is True, "wrong mandatory check")
     complete = (check["exit_code"] == 0 and not check["timeout"] and not check["output_capped"]
-                and check["reported_status"] == "passed" and observed.keys() == expected.keys())
+                and check["reported_status"] == "passed" and observed.keys() == expected.keys()
+                and _present(expected, observed))
     if complete:
         try:
             stdout = loads_strict(read_regular(bundle / check["stdout"]["path"]))

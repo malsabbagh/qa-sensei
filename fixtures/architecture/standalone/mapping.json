@@ -1,0 +1,237 @@
+{
+  "author": "QA contract fixture",
+  "baseline_digest": "e31b522fcb8c9018313f5d46155b0f88749de98055d3a83cc01c2ed532bcd91e",
+  "mappings": [
+    {
+      "builder_id": "local",
+      "builder_profile": "offline-wheel",
+      "dist_name": "qa-sensei",
+      "entry_point": "qa-sensei",
+      "expected": {
+        "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+        "$id": "urn:qasensei:schema:1.0:candidate",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "base_commit": {
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          },
+          "commit": {
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          },
+          "diff_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "dirty": {
+            "const": false
+          },
+          "environment_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "fixture_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "repository": {
+            "pattern": "^/",
+            "type": "string"
+          },
+          "schema": {
+            "const": "sensei.candidate/1.0"
+          },
+          "tree": {
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          },
+          "untracked_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "repository",
+          "base_commit",
+          "commit",
+          "tree",
+          "diff_sha256",
+          "dirty",
+          "untracked_sha256",
+          "fixture_sha256",
+          "environment_sha256"
+        ],
+        "type": "object"
+      },
+      "fixture": "core-candidate-schema/1",
+      "module_name": "qasensei",
+      "negative": {
+        "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+        "$id": "urn:qasensei:schema:1.0:candidate",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "base_commit": {
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          },
+          "commit": {
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          },
+          "diff_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "dirty": {
+            "const": false
+          },
+          "environment_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "fixture_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "repository": {
+            "pattern": "^/",
+            "type": "string"
+          },
+          "schema": {
+            "const": "sensei.candidate/1.0"
+          },
+          "tree": {
+            "maxLength": 40,
+            "pattern": "^[0-9a-f]{40}$",
+            "type": "string"
+          },
+          "untracked_sha256": {
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "repository",
+          "base_commit",
+          "commit",
+          "tree",
+          "diff_sha256",
+          "dirty",
+          "untracked_sha256",
+          "fixture_sha256",
+          "environment_sha256"
+        ],
+        "type": "null"
+      },
+      "producer": "operator",
+      "profile": "installed-package/1",
+      "recipe_sha256": "89627375d8c51733743c59ebd9a0a24852df0663673a4b445d7135d1b8e9c04f",
+      "rule_id": "candidate",
+      "version": "0.1.0a2"
+    },
+    {
+      "builder_id": "local",
+      "builder_profile": "offline-wheel",
+      "dist_name": "qa-sensei",
+      "entry_point": "qa-sensei",
+      "expected": {
+        "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+        "$id": "urn:qasensei:schema:1.0:observation",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "effects": {
+            "items": {},
+            "type": "array"
+          },
+          "observed": {
+            "type": "object"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "blocked",
+              "skipped",
+              "flaky",
+              "not_run"
+            ]
+          },
+          "version": {
+            "const": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "status",
+          "observed",
+          "effects"
+        ],
+        "type": "object"
+      },
+      "fixture": "core-observation-schema/1",
+      "module_name": "qasensei",
+      "negative": {
+        "$comment": "Native JSON uses UTF-8, unique keys, finite numbers and integer tokens for integer fields. The CLI additionally checks byte limits, linked records, hashes and execution identity.",
+        "$id": "urn:qasensei:schema:1.0:observation",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "effects": {
+            "items": {},
+            "type": "array"
+          },
+          "observed": {
+            "type": "object"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "failed",
+              "blocked",
+              "skipped",
+              "flaky",
+              "not_run"
+            ]
+          },
+          "version": {
+            "const": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "status",
+          "observed",
+          "effects"
+        ],
+        "type": "null"
+      },
+      "producer": "operator",
+      "profile": "installed-package/1",
+      "recipe_sha256": "89627375d8c51733743c59ebd9a0a24852df0663673a4b445d7135d1b8e9c04f",
+      "rule_id": "observation",
+      "version": "0.1.0a2"
+    }
+  ],
+  "schema": "sensei.qa.architecture-mapping/1.0"
+}

@@ -11,7 +11,9 @@ from ..planner.verification import VERIFICATION_PLAN_SCHEMA, validate_verificati
 from ..profiles.installed_package import PROFILE_ID, _runner_sha256
 from .intake import closed, obligation, require, string, unique, validate_baseline
 
-FIXTURES = {"core-status/1": ["status", "--json"],
+FIXTURES = {"core-candidate-schema/1": ["schema", "candidate"],
+            "core-observation-schema/1": ["schema", "observation"],
+            "core-status/1": ["status", "--json"],
             "core-capabilities/1": ["capabilities", "--json"]}
 POLICY = {
     "schema": "sensei.qa.policy/1.0",

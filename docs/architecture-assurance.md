@@ -1,0 +1,155 @@
+# Independent architecture obligations
+
+`qa-sensei architecture` is an opt-in, local consumer of an approved architecture-baseline/v1.
+It can exercise named JSON operations of a dependency-free Python wheel through its
+installed entry point. QA never runs an audit, accepts prose as a command,
+changes an approved rule or closes a finding. The existing v1 commands, default
+profile and runtime dependencies are unchanged.
+
+## Try the installed standalone pilot
+
+From a full clone containing commit `60b5f0c2ea7472ed5a7d6ff82d26ba133d1c3696`,
+use Python 3.11.4+ with Git, venv, ensurepip, pip, build and setuptools 77+
+on macOS or Linux. Use a new output directory for each run.
+
+```sh
+python3 -m build --no-isolation --sdist --wheel
+python3 -I tests/qualify_architecture.py --wheel dist/*.whl --out artifacts-pilot
+```
+
+The pilot installs a QA wheel with no sibling tools, verifies a fixed **test-only**
+approval and freezes both native oracles before preparing the candidate. It builds
+two real QA wheels from Git archives. The deliberate local mutation makes the
+candidate schema depend on Manager. Without Manager the command still exits zero
+and emits the wrong JSON type. The unrelated observation schema stays correct.
+Both expectations come from checked-in v1 contracts. The source of the independence
+requirement is the pinned DESIGN.md. The approval files in
+[the standalone fixture](../fixtures/architecture/standalone/) authorize this
+control only. They carry no approval for another project.
+
+Inspect `qualification.json`, `conforming/relocated/` and `faulted/relocated/`.
+Each revision retains two ordinary native exports. The pilot also checks dirty
+source, previous-revision proof, a stale wheel, stage substitution, a modified
+export and replay with source and wheels offline. A peer is deliberately missing
+and a manual obligation stays manual. A synthetic fixture run does not qualify
+an installed four-tool exchange.
+
+## Approve the mapping before opening a candidate
+
+The [R1 baseline schema](../qasensei_v2/architecture/architecture-baseline-v1.schema.json)
+requires a project, revision, owner, repositories, modules, rules, exceptions
+and exact policy document references. Use the operator's trusted baseline digest
+`H` over sorted-key, compact UTF-8 JSON without a trailing newline. Preserve array
+order. All file pins passed with `--*-sha256` are SHA-256 over the original bytes.
+Obtain these pins independently of the inputs whose identity they establish.
+
+```sh
+qa-sensei architecture inventory --baseline baseline.json --snapshot snapshot.json
+qa-sensei architecture preview --baseline baseline.json --approved-baseline "$BASELINE_H" \
+  --mapping mapping.json > preview.json
+qa-sensei architecture freeze --baseline baseline.json --approved-baseline "$BASELINE_H" \
+  --mapping mapping.json --approval approval.json --approval-sha256 "$APPROVAL_SHA" \
+  --out frozen.json
+```
+
+Inventory is read-only and accepts an absent or unapproved baseline. No executable
+authority follows from the baseline's owner string. The mapping supplies a unique
+rule ID, author, exact profile, named fixture, positive and negative observables,
+distribution, module, entry point, version and builder pins. Only
+`installed-package/1` with one wheel and no extra packages is supported.
+The fixed operations are `core-status/1` (`status --json`),
+`core-capabilities/1` (`capabilities --json`), `core-candidate-schema/1`
+(`schema candidate`) and `core-observation-schema/1` (`schema observation`).
+Arbitrary argv, profile substitutions and waivers are refused. No provider is called.
+
+An independent reviewer must check that each operation actually exercises its rule,
+then issue [an approval](../fixtures/architecture/standalone/approval.json)
+binding the exact preview digest and each rule's design digest. QA validates a
+distinct approver and a trusted approval file pin. Identity and authorization
+of the human reviewer are external responsibilities. Any baseline, mapping,
+expectation, fixture or profile change requires a fresh review. Keep the returned
+frozen SHA separately. The native planner validates and compiles acceptance,
+verification and integration plans. The pre-merge obligation includes the core
+probe and a fresh process. The landed obligation has a separate native check.
+
+## Bind and run
+
+`snapshot.json` is an array sorted by unique `repo_id`. Each entry has that ID,
+a full Git SHA-1 `commit` and its `tree`. The separately entrusted subject has
+the following shape. Replace every placeholder and use absolute local paths.
+
+```json
+{
+  "schema": "sensei.qa.architecture-subject/1.0",
+  "stage": "pre_merge",
+  "snapshot": [{"repo_id": "app", "commit": "<head>", "tree": "<tree>"}],
+  "repositories": {"app": "/project/app"},
+  "builds": {
+    "app": {
+      "wheel": "/build/app-1.0.0-py3-none-any.whl",
+      "lock": "/build/requirements.txt",
+      "receipt": {
+        "schema": "sensei.code.build-receipt/1.0",
+        "repository": "app", "base_commit": "<base>", "commit": "<head>", "tree": "<tree>",
+        "diff_sha256": "<diff>", "materials_sha256": "<H of the app snapshot entry>",
+        "output_sha256": "<wheel file SHA>", "recipe_sha256": "<approved recipe SHA>",
+        "producer": "operator", "builder_id": "local", "builder_profile": "offline-wheel",
+        "stage": "pre_merge", "operation_id": "original-1", "output_kind": "wheel",
+        "platform": "py3-none-any", "digest_scope": "wheel_archive", "digest_algorithm": "sha256"
+      }
+    }
+  }
+}
+```
+
+Use the SHA-256 of `git diff --no-ext-diff --no-textconv --binary BASE HEAD --`.
+The lock contains one line such as `app==1.0.0 --hash=sha256:<wheel file SHA>`.
+See [the pilot builder](../tests/qualify_architecture.py) for exact bytes. The
+operator must validate the build and independently pin the subject, including the
+local receipt. Native lineage is evaluated under that local policy with the
+approved builder, recipe and producer. This mode does not authenticate a remote
+builder or reconstruct a build. Never accept a subject pin supplied solely by
+the candidate. Trusted code runs locally. See the [profile limits](installed-package-profile.md).
+
+```sh
+qa-sensei architecture run --frozen frozen.json --frozen-sha256 "$FROZEN_SHA" \
+  --subject subject.json --subject-sha256 "$SUBJECT_SHA" --out transfer
+qa-sensei architecture verify --index transfer/index.json --index-sha256 "$INDEX_SHA" \
+  --frozen-sha256 "$FROZEN_SHA" --snapshot snapshot.json --stage pre_merge
+```
+
+For an optional Review pair add `--request R --request-sha256 SHA --report T
+--report-sha256 SHA` to inventory or run. Inventory can take its baseline
+from the request. A Manager QA follow-up adds `--manager M --manager-sha256 SHA`.
+A proposal or its approval gives no authority to run checks. Both Review objects
+must match the exact baseline and vector. Their closed v1 schemas and
+[golden examples](../fixtures/architecture/review-v1/) are vendored for offline use.
+QA checks the source anchors for a run and retains the original evaluation instant.
+An approved exception is advisory and expires at the stated UTC second. It never
+removes a mandatory check. Only new producer evidence can describe a new evaluation.
+QA does not independently reproduce Review's analysis.
+
+## Read an evidence transfer
+
+Exit 0 acknowledges a valid protocol result, including a behavioral failure or
+incomplete coverage. Exit 2 refuses an invalid handoff. Use a new destination
+outside every checkout. A run checks clean Git trees before and after execution.
+Only the final `index.json` and its separately retained SHA authorize readback.
+Keep the whole directory private. It includes local paths, build receipts, audit
+context and native observations. Copy it intact to relocate it.
+
+`architecture verify` checks the frozen design, exact stage and vector, reconstructs
+each bound plan and calls native `verify-export` and `gate` without running a check,
+reading the original checkout or calling a provider. The index ties each rule to
+all finding IDs, native obligation and mandatory check IDs, oracle, receipt,
+plan, wheel and export hashes. For a failure require complete observed JSON,
+clean lineage and a witnessed `expected_mismatch`. A failed process, partial
+observation or invalid evidence cannot alone establish a behavioral defect.
+
+`coverage.tested` counts only passed and witnessed failed rules. `eligible` counts
+approved mappings. Missing mappings, builds or peers stay incomplete. Narrative
+rules without probes stay manual. Multi-repository contracts without a native
+peer fixture stay unsupported even with both repositories present. The index
+never declares whole-project alignment. For a repair compare both exact vectors
+under the same frozen SHA and matching per-rule oracle. Rerun with a fresh landed
+receipt, subject and actual landed revision to obtain post-merge evidence.

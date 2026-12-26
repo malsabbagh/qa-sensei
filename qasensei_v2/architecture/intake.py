@@ -3,8 +3,7 @@ from datetime import datetime
 from importlib.resources import files
 import re
 
-from ..common import (QAError, S40, loads_strict, normalized_sha as digest,
-                      read_regular, safe_rel, sha256_bytes)
+from ..common import QAError, S40, loads_strict, normalized_sha as digest, read_regular, safe_rel, sha256_bytes
 from ..contracts import InvalidV2, _validate
 
 
@@ -92,7 +91,15 @@ def validate_baseline(base):
         string(rule["expected"])
         if rule["kind"] in ("contract", "forbidden_dependency", "forbidden_import"):
             string(rule["target"])
+        else:
+            require(rule["target"] == "", "unexpected rule target")
+        if rule["kind"] == "contract":
+            require(safe_rel(rule["target"]), "invalid peer target")
+    exception_scopes = set()
     for exc in unique(base["exceptions"], "exception_id").values():
+        key = exc["rule_id"], exc["path"]
+        require(safe_rel(exc["path"]) and key not in exception_scopes, "ambiguous exception scope")
+        exception_scopes.add(key)
         require(rules.get(exc["rule_id"], {}).get("repo_id") == exc["repo_id"], "unknown exception")
         utc(exc["expires_at"])
         string(exc["owner"])
@@ -144,7 +151,8 @@ def audit_refs(base, vector, request, report=None, wrapper=None, *, request_sha=
         require(wrapper is None, "missing Review report")
         return {}
     _validate_wire("report", report)
-    require(report["analyzer_version"] == "1.0.0" and report["report_digest"] == digest({k: v for k, v in report.items() if k != "report_digest"})
+    content = {k: v for k, v in report.items() if k != "report_digest"}
+    require(report["analyzer_version"] == "1.0.0" and report["report_digest"] == digest(content)
             and report["request_digest"] == digest(request)
             and report["baseline_revision"] == (base["revision"] if base else None)
             and all(report[k] == request[k] for k in ("project_id", "repo_id", "snapshot", "baseline_digest",
@@ -165,6 +173,9 @@ def audit_refs(base, vector, request, report=None, wrapper=None, *, request_sha=
                     and anchor["line"] <= anchor["end_line"], "bad evidence anchor")
         if "finding_id" not in entry:
             require(key not in coverage, "ambiguous coverage")
+            if rule:
+                boundary = rule["kind"] in ("contract", "no_cycles")
+                require((entry["kind"] == "boundary") == boundary, "coverage kind mismatch")
             if entry["status"] == "assessed":
                 require(rule and anchors and anchors[0]["repo_id"] == repo
                         and anchors[0]["path"] == entry["scope"], "missing source anchor")
@@ -185,18 +196,26 @@ def audit_refs(base, vector, request, report=None, wrapper=None, *, request_sha=
         else:
             require(entry["exception_id"] is None, "unexpected exception")
         refs.setdefault(rid, []).append(fid)
+    # Partial coverage stays advisory. A purported complete pair cannot drop a declared rule.
+    if report["execution"] == "completed" and base:
+        required = {rid for rid, rule in rules.items() if rule["repo_id"] == repo}
+        require(required <= {rid for rid, _ in coverage}
+                and all(row["status"] == "assessed" for row in coverage.values()),
+                "missing required Review coverage")
     if wrapper is not None:
         _wrapper(wrapper, request, report, request_sha, report_sha, findings)
     return {rid: sorted(ids) for rid, ids in refs.items()}
 
 
 def inventory(base, approved, vector, **audit):
-    rules = validate_baseline(base) if base else {}
+    rules = validate_baseline(base) if base is not None else {}
     if approved is not None:
         require(base is not None and digest(base) == approved, "baseline approval mismatch")
     refs = audit_refs(base, vector, **audit)
     return {
         "schema": "sensei.qa.architecture-inventory/1.0",
+        "baseline_revision": base["revision"] if base else None,
+        "report_sha256": audit.get("report_sha"),
         "inventory_only": approved is None, "baseline_digest": digest(base) if base else None,
         "snapshot": vector, "rules": [
             {"rule_id": rid, "repo_id": rule["repo_id"], "finding_ids": refs.get(rid, []),
