@@ -2,6 +2,16 @@
 
 This is an alpha source component.
 
+## Installed boundary observations (#57, #76, #77)
+
+The compiler keeps the scenario's native actions in the frozen design. The
+installed ledger controls distinguish an incorrect read of the newest record
+from an incorrect read of its predecessor, including when both commands exit zero.
+They run against both pre-merge and landed obligations. These are real CLI
+processes using synthetic ledger wheels and test-only planning inputs.
+[Reproduction and limits](docs/staged-qa-planning.md#native-integration-observations)
+include the separate host qualification requirements.
+
 ## Accounting checker qualification (#59, #78)
 
 The [offline accounting pilot](docs/staged-qa-planning.md#independent-accounting-control)
@@ -9,6 +19,7 @@ crosses an independently encoded Z3 conservation check with installed good and
 faulty applications. It retains the native counterexample and the separate
 runtime witness. Fixture-only approvals remain distinct from independent
 review of a live project translation.
+
 ## Integration phase coverage (#57, #76)
 
 The stage validator and native compiler now check the required boundaries in

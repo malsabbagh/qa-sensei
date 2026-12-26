@@ -8,13 +8,9 @@ from ..planner.compiler import compile_plans_to_native
 from ..planner.envelope import build_stage_output
 from ..planner.integration import INTEGRATION_PLAN_SCHEMA, validate_integration_plan
 from ..planner.verification import VERIFICATION_PLAN_SCHEMA, validate_verification_plan
-from ..profiles.installed_package import PROFILE_ID, _runner_sha256
+from ..profiles.installed_package import CORE_PROBES as FIXTURES, PROFILE_ID, _runner_sha256
 from .intake import closed, obligation, require, string, unique, validate_baseline
 
-FIXTURES = {"core-candidate-schema/1": ["schema", "candidate"],
-            "core-observation-schema/1": ["schema", "observation"],
-            "core-status/1": ["status", "--json"],
-            "core-capabilities/1": ["capabilities", "--json"]}
 POLICY = {
     "schema": "sensei.qa.policy/1.0",
     "limits": {"max_criteria": 64, "max_obligations": 64, "max_checks": 64,
@@ -78,7 +74,7 @@ def _project(base, rule, item, catalog):
     # Fresh process after the component probe exercises the installed boundary.
     scenarios = [{
         "scenario_id": name, "criterion_ids": ["Core"], "profile": PROFILE_ID, "stage": stage,
-        "steps": [{"step_id": "observe", "action": "assert_json", "target": "installed_cli",
+        "steps": [{"step_id": "observe", "action": "assert_json", "target": item["fixture"],
                    "criterion_ids": ["Core"], "expected_effect": summary}],
         "boundary_assertions": [summary],
         "failure_restart_control": {"control_type": "absent_dependency",

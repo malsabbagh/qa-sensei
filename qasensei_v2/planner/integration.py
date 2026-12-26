@@ -166,6 +166,18 @@ def _needs_restart(obligations) -> bool:
                for token in ("persist", "durab", "restart", "storage", "datastore"))
 
 
+def assertions_by_step(scenario: dict) -> dict[str, str]:
+    """Use the same checked step-order association for admission and compilation."""
+    ids = [s["step_id"] for s in scenario["steps"] if s["action"] in _OBSERVATIONS]
+    assertions = scenario["boundary_assertions"]
+    if len(ids) != len(assertions) or len(set(ids)) != len(ids):
+        raise QAError(
+            f"scenario '{scenario['scenario_id']}' needs one distinct assertion per observation in step order",
+            code="unresolved_integration_scenario",
+        )
+    return dict(zip(ids, assertions, strict=True))
+
+
 def _validate_observations(sc: dict, assigned, require_restart: bool) -> None:
     """Pair each assertion with its own observation and the preceding write cycle."""
     scenario = sc["scenario_id"]
@@ -188,20 +200,15 @@ def _validate_observations(sc: dict, assigned, require_restart: bool) -> None:
             code="missing_restart_control",
         )
 
-    assertions = sc["boundary_assertions"]
-    if len(assertions) != len(reads):
-        raise QAError(
-            f"scenario '{scenario}' needs one distinct assertion per observation in step order",
-            code="unresolved_integration_scenario",
-        )
+    by_step = assertions_by_step(sc)
     observed_criteria = {cid for step, _ in reads for cid in step["criterion_ids"]}
     if not set(sc["criterion_ids"]).issubset(observed_criteria):
         raise QAError("every scenario criterion requires an observation", code="unresolved_integration_scenario")
 
     # A prior-state read is legitimate, but cannot witness persistence. A named
     # restart assertion may not borrow another read in the same scenario.
-    for index, assertion in enumerate(assertions):
-        step, persisted = reads[index]
+    for step, persisted in reads:
+        assertion = by_step[step["step_id"]]
         if assertion in assigned and _needs_restart([assertion]) and not persisted:
             raise QAError(
                 f"scenario '{scenario}' step '{step['step_id']}' needs its own post-restart read",

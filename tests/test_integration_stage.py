@@ -40,6 +40,11 @@ def _route(stage):
 
 
 def _upstream_ver(story_id, boundary_obligations):
+    subj, _, ver = _upstream_chain(story_id, boundary_obligations)
+    return subj, ver
+
+
+def _upstream_chain(story_id, boundary_obligations, *, profile="container-service/1"):
     subj = _subject(story_id)
     story = {
         "story_id": story_id,
@@ -87,7 +92,7 @@ def _upstream_ver(story_id, boundary_obligations):
             "check_id": "CHK-restart",
             "criterion_ids": ["C-persist"],
             "level": "integration" if boundary_obligations else "unit",
-            "profile": "container-service/1" if boundary_obligations else "python-json-check/1",
+            "profile": profile if boundary_obligations else "python-json-check/1",
             "proof_tier": "required",
             "fixture_ref": "fixtures/notes-v2/inventory.json",
             "independent_observable": "note body read after container replace",
@@ -103,10 +108,10 @@ def _upstream_ver(story_id, boundary_obligations):
         "boundary_obligations": boundary_obligations,
         "risk_selection": None,
     }
-    return subj, run_verification_stage(
+    return subj, acc_out, run_verification_stage(
         request_id="req-v", operation_id="op-v", attempt_id="att-v",
         subject=subj, acceptance_output=acc_out,
-        qualified_profiles=["container-service/1", "python-json-check/1"],
+        qualified_profiles=[profile, "python-json-check/1"],
         route=_route("verification"),
         transport_fn=lambda r, m: (json.dumps(vp), "gemma4:latest", {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "cost_usd": None, "known": True}),
         mode="mock",
