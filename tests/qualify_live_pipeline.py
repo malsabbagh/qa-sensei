@@ -295,7 +295,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         bad_exp_bytes = (tpath / "bad_export.json").read_bytes()
         bad_exp_obj = json.loads(bad_exp_bytes)
         bad_rep_obj = json.loads((tpath / "bad_report.json").read_bytes())
-        bad_gate = evidence.gate_v2(bad_exp_obj, require_lineage=False, allow_unverified_lineage=True, formal_results=formal_results or None)
+        bad_gate = evidence.gate_v2(bad_exp_obj, require_lineage=False, allow_unverified_lineage=True, formal_results=formal_results or None, oracle_bytes=oracle_bytes)
 
         # 7. Live advisory Failure Analyst on verified faulty baseline report
         fa_out = run_failure_analyst(
@@ -326,7 +326,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         raw_reloc, _, rep_reloc = evidence.verify_export_v2(
             str(reloc / "export.json"), good_exp_sha, str(reloc / "bundle"), report_path=str(reloc / "report.json")
         )
-        good_gate = evidence.gate_v2(json.loads(raw_reloc), require_lineage=False, allow_unverified_lineage=True, formal_results=formal_results or None)
+        good_gate = evidence.gate_v2(json.loads(raw_reloc), require_lineage=False, allow_unverified_lineage=True, formal_results=formal_results or None, oracle_bytes=oracle_bytes)
 
         wrong_sha_refused = False
         try:
@@ -388,10 +388,12 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         ce_gate = evidence.gate_v2(
             good_exp_obj, require_lineage=False, allow_unverified_lineage=True,
             formal_results=[{**base_fr, "status": "counterexample", "required": True}],
+            oracle_bytes=oracle_bytes,
         )
         bounded_gate = evidence.gate_v2(
             good_exp_obj, require_lineage=False, allow_unverified_lineage=True,
             formal_results=[{**base_fr, "status": "no_counterexample_within_bounds", "required": True}],
+            oracle_bytes=oracle_bytes,
         )
         formal_controls = {
             "proved_does_not_upgrade_failed_qa": bad_gate["exit_code"] == 1,
@@ -471,6 +473,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         landed_gate_exit = evidence.gate_v2(
             landed_obj, require_lineage=False, allow_unverified_lineage=True,
             formal_results=formal_results or None,
+            oracle_bytes=oracle_bytes,
         )["exit_code"]
         assert landed_verdict == "passed" and landed_gate_exit == 0
 
@@ -492,6 +495,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         landed_faulty_gate_exit = evidence.gate_v2(
             landed_bad_obj, require_lineage=False, allow_unverified_lineage=True,
             formal_results=formal_results or None,
+            oracle_bytes=oracle_bytes,
         )["exit_code"]
         assert landed_faulty_verdict == "failed" and landed_faulty_gate_exit == 1
 

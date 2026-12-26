@@ -433,6 +433,39 @@ class FormalLaneTests(unittest.TestCase):
                 0,
             )
 
+            # 12. Self-declared formal_obligations without --oracle/expected fails closed (RS-4DE7F5)
+            hostile_exp = {
+                **pass_exp,
+                "formal_obligations": [{
+                    "plan_id": "FP-opt",
+                    "criterion_id": "C-1",
+                    "plan_digest": normalized_sha(fp_opt_frozen),
+                    "checker_id": "qasensei-bounded-arith-checker/1.0",
+                    "required": False,
+                    "representation": "abstract_model",
+                    "decision_ref": "FORMAL-FP-opt",
+                }],
+            }
+            g_hostile = gate_v2(hostile_exp, formal_results=None)
+            self.assertEqual(g_hostile["exit_code"], 2)
+            self.assertIn("formal_expected_obligations_untrusted", g_hostile["reasons"])
+
+            # 13. Malformed formal_obligation decision in bind_plan raises QAError (RS-528256)
+            from qasensei_v2.oracle import bind_plan
+            oracle_obj = json.loads((t / "oracle.json").read_bytes())
+            bad_oracle = json.loads(json.dumps(oracle_obj))
+            bad_oracle["decisions"][0].pop("plan_digest", None)
+            bad_bytes = canon(bad_oracle)
+            with self.assertRaises(QAError) as ctx_bad:
+                bind_plan(
+                    bad_bytes, sha256_bytes(bad_bytes),
+                    bad_oracle["obligations"][0]["obligation_id"],
+                    "story", "pre_merge", "rk-bad-dec",
+                    {"kind": "package", "label": "x", "source_qualified": False, "operation_id": "op-x", "artifact": {"kind": "wheel", "platform": "any", "algorithm": "sha256", "digest_scope": "wheel_archive", "expected_sha256": "a" * 64}},
+                    "fixture-double/1",
+                )
+            self.assertEqual(ctx_bad.exception.code, "invalid_formal_obligation")
+
 
 if __name__ == "__main__":
     unittest.main()
