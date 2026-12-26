@@ -333,6 +333,29 @@ required.
   (`advisory_only: true`, `specialist_digests`, `effective_recipe_sha256`) on
   `sensei.qa.compile-manifest/1.0`.
 
+### Local planner restart
+
+Run `plan-workflow --resume --operation-id <original-id> --out-dir <original-dir>`
+with the original workflow inputs. Each durable stage writes its attempt intent
+at the model-send boundary and commits the validated outcome before publishing
+its per-stage manifest and legacy outputs. The same local writer can recover
+the original result after a process exit, including a missing stage manifest;
+matching completed or terminal held results do not call the model again.
+An interruption before any recorded intent can continue; an intent without a
+committed result returns `planner_reconciliation_required`. This means the
+provider may already have accepted a request. Preserve the original run and
+reconcile it before explicitly starting a distinct operation in a fresh output
+directory. This is not an exactly-once guarantee from the provider.
+
+A moved/copied directory is not the live writer. Verified completed stages
+can be projected without dispatch by passing `--resume --stage-dir <copy>`
+and a distinct `--out-dir`. Older complete manifest/output pairs remain
+replayable; an orphan legacy artifact or unprovable unfinished legacy stage
+holds rather than inferring that no prior send occurred. Workspace pins and
+events are projections of the native outcome and are reconciled without
+reappending the same event. The local writer is not a cross-host lease.
+
+
 ### Installed `#83` live qualification receipt (`ledger-cli-v2`, `installed-package/1`)
 
 Executed on December 25, 2026 via `tests/qualify_round2_cli.py --mode persona`

@@ -1,0 +1,236 @@
+"""Local planner attempt authority. Manifests and stage artifacts are projections."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from functools import wraps
+import os
+from pathlib import Path
+import stat
+from uuid import uuid4
+
+from ..common import (
+    CAP, QAError, S64, canon, check_path_no_symlink, loads_strict, normalized_sha,
+    read_regular, write_atomic, write_exclusive,
+)
+
+ATTEMPT_SCHEMA = "sensei.qa.planner-attempt/1.0"
+RUN_SCHEMA = "sensei.qa.planner-run/1.0"
+ATTEMPT_CAP = CAP + 16_384
+RUN_FILE = "planner-run.json"
+
+
+def reconciliation_required(stage_id, reason, *, attempt_id=None):
+    return QAError(
+        "Planner reconciliation required; no new model call was made for the "
+        "unresolved stage. Inspect the original run before authorizing another attempt.",
+        code="planner_reconciliation_required",
+        details={"stage_id": stage_id, "attempt_id": attempt_id, "reason": reason},
+    )
+
+
+def _sync_directory(path):
+    # Unlike the best-effort sync for projections, loss of the authoritative
+    # directory entry must prevent sending a request.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_run_ancestry(path, root):
+    while True:
+        _sync_directory(path)
+        if path == root.parent:
+            return
+        path = path.parent
+
+
+@contextmanager
+def _writer(root):
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise QAError("Durable planner writing requires a local file lock.",
+                      code="planner_writer_unavailable") from exc
+    lock = root / ".qa-planner-writer.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise QAError("Planner writer lock is not a regular file.", code="unsafe_path")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise QAError("Another process owns the planner run writer lock.",
+                          code="concurrent_writer_conflict") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _owner_digest(root):
+    file_id = root.stat()
+    return normalized_sha({"path": str(root.resolve()), "device": file_id.st_dev, "inode": file_id.st_ino})
+
+
+def read_run(root, operation_id):
+    path = Path(check_path_no_symlink(str(root), RUN_FILE))
+    if not os.path.lexists(path):
+        return None
+    record = loads_strict(read_regular(str(path), limit=CAP))
+    if (not isinstance(record, dict) or set(record) != {"schema", "operation_id", "owner_sha256", "mode"}
+            or record["schema"] != RUN_SCHEMA or record["operation_id"] != operation_id
+            or record["mode"] not in ("native_writer", "projection")
+            or not isinstance(record["owner_sha256"], str) or not S64.fullmatch(record["owner_sha256"])):
+        raise reconciliation_required(None, "run_operation_mismatch")
+    return record
+
+
+def is_native_run(root, operation_id):
+    record = read_run(root, operation_id)
+    return record is not None and record["mode"] == "native_writer"
+
+
+def planner_writer(fn):
+    """Fence writers across intent admission, execution and projection."""
+    @wraps(fn)
+    def wrapped(**kwargs):
+        out_dir = kwargs.get("out_dir")
+        if out_dir is None:
+            return fn(**kwargs)
+        root = Path(out_dir)
+        stage_dir = kwargs.get("stage_dir")
+        separate_source = stage_dir is not None and Path(stage_dir).resolve() != root.resolve()
+        if stage_dir is not None and not kwargs.get("resume"):
+            raise QAError("stage_dir is only used with resume.", code="invalid_arguments")
+        if kwargs.get("resume") and not separate_source and not root.is_dir():
+            raise reconciliation_required(None, "missing_original_run_directory")
+        operation_id = kwargs["operation_id"]
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise QAError("operation_id must be nonempty.", code="invalid_arguments")
+        if len(canon({"operation_id": operation_id})) > CAP - 256:
+            raise QAError("Planner operation identity exceeds the envelope limit.", code="invalid_arguments")
+        try:
+            root.mkdir(mode=0o700, parents=bool(kwargs.get("resume")), exist_ok=False)
+            new_root = True
+        except FileExistsError:
+            new_root = False
+            if not kwargs.get("resume"):
+                raise QAError("Planner output directory already exists.", code="output_exists") from None
+        if root.is_symlink() or not root.is_dir():
+            raise QAError("Planner output must be a real directory.", code="unsafe_path")
+        root = root.resolve()
+        record = read_run(root, operation_id)
+        owner = _owner_digest(root)
+        if record and (record["owner_sha256"] != owner
+                       or (record["mode"] == "projection" and not separate_source)):
+            raise reconciliation_required(None, "planner_copy_is_not_original_writer")
+        with _writer(root):
+            if new_root:
+                run = {"schema": RUN_SCHEMA, "operation_id": operation_id, "owner_sha256": owner,
+                       "mode": "projection" if separate_source else "native_writer"}
+                write_exclusive(str(root / RUN_FILE), canon(run), mode=0o600)
+                _sync_run_ancestry(root, root)
+            return fn(**kwargs)
+    return wrapped
+
+
+def _attempt_dir(root, stage_id):
+    return Path(check_path_no_symlink(str(root), f"stages/{stage_id}/attempts"))
+
+
+def latest_attempt(root, stage_id):
+    directory = _attempt_dir(root, stage_id)
+    if not os.path.lexists(directory):
+        return None, None
+    if not directory.is_dir():
+        raise reconciliation_required(stage_id, "invalid_attempt_history")
+    paths = sorted(
+        (p for p in directory.iterdir() if not p.name.startswith(".tmp-")),
+        key=lambda p: p.name,
+    )
+    for number, path in enumerate(paths, 1):
+        if path.name != f"{number:08}.json" or path.is_symlink() or not path.is_file():
+            raise reconciliation_required(stage_id, "invalid_attempt_history")
+    if not paths:
+        return None, None  # No exclusive intent was published, so no send could occur.
+    path = paths[-1]
+    try:
+        record = loads_strict(read_regular(str(path), limit=ATTEMPT_CAP))
+        if not isinstance(record, dict):
+            raise ValueError
+        fields = {"schema", "binding", "attempt_id", "prior_projection", "status",
+                  "artifact", "manifest", "replay_source", "record_sha256"}
+        body = {k: v for k, v in record.items() if k != "record_sha256"}
+        binding = record["binding"]
+        prior = record["prior_projection"]
+        if (
+            set(record) != fields or record["schema"] != ATTEMPT_SCHEMA
+            or record["record_sha256"] != normalized_sha(body)
+            or binding["stage_id"] != stage_id
+            or not isinstance(record["attempt_id"], str) or not record["attempt_id"]
+            or not isinstance(prior, dict) or set(prior) - {"artifact", "manifest", "flat"}
+            or not all(isinstance(v, str) and S64.fullmatch(v) for v in prior.values())
+            or record["status"] not in ("dispatch_intent", "completed")
+            or (record["status"] == "dispatch_intent"
+                and any(record[key] is not None for key in ("artifact", "manifest", "replay_source")))
+        ):
+            raise ValueError
+    except (OSError, QAError, ValueError, TypeError, KeyError) as exc:
+        raise reconciliation_required(stage_id, "invalid_attempt_record") from exc
+    return path, record
+
+
+def _artifact_identity(artifact):
+    return {key: artifact[key] for key in ("operation_id", "attempt_id", "artifact_digest")}
+
+
+def outcome_matches_attempt(record, artifact):
+    if record["replay_source"] is not None:
+        return record["replay_source"] == _artifact_identity(artifact)
+    return (artifact["operation_id"] == record["binding"]["operation_id"]
+            and artifact["attempt_id"] == record["attempt_id"])
+
+
+class StageAttempt:
+    """One writer's attempt, committed before its first provider dispatch."""
+
+    def __init__(self, root, binding, *, latest_path=None, prior_projection=None, replay_source=None):
+        directory = _attempt_dir(root, binding["stage_id"])
+        number = int(latest_path.stem) + 1 if latest_path else 1
+        self.root = root.resolve()
+        self.path = directory / f"{number:08}.json"
+        self.intent = {
+            "schema": ATTEMPT_SCHEMA,
+            "binding": binding,
+            "attempt_id": f"att-{binding['stage_id']}-{uuid4().hex}",
+            "prior_projection": prior_projection or {},
+            "replay_source": _artifact_identity(replay_source) if replay_source is not None else None,
+            "status": "dispatch_intent",
+            "artifact": None,
+            "manifest": None,
+        }
+        self.started = False
+
+    @property
+    def attempt_id(self):
+        return self.intent["attempt_id"]
+
+    def _write(self, body, *, replace):
+        data = canon({**body, "record_sha256": normalized_sha(body)})
+        if len(data) > ATTEMPT_CAP:
+            raise reconciliation_required(body["binding"]["stage_id"], "attempt_record_too_large",
+                                          attempt_id=self.attempt_id)
+        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        writer = write_atomic if replace else write_exclusive
+        writer(str(self.path), data, mode=0o600)
+        _sync_run_ancestry(self.path.parent, self.root)
+
+    def before_send(self):
+        if not self.started:
+            self._write(self.intent, replace=False)
+            self.started = True
+
+    def complete(self, artifact, manifest):
+        self._write({**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest},
+                    replace=self.started)

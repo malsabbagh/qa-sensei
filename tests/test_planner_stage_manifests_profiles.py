@@ -13,8 +13,10 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from qasensei_v2.common import QAError, canon, normalized_sha, sha256_bytes
+from qasensei_v2.planner.attempts import StageAttempt
 from qasensei_v2.planner.workflow import (
     ADVICE_KIND,
     ADVICE_SCHEMA,
@@ -232,6 +234,18 @@ def _resign_manifest(mf: dict) -> dict:
     return updated
 
 
+def _interrupt_proven_unsent(stage_id, label):
+    """Interrupt before intent/transport; unlike a thrown sender, this proves no dispatch."""
+    original = StageAttempt.before_send
+
+    def before_send(attempt):
+        if attempt.intent["binding"]["stage_id"] == stage_id:
+            raise RuntimeError(f"simulated crash on {label}")
+        return original(attempt)
+
+    return patch.object(StageAttempt, "before_send", before_send)
+
+
 class PlannerStageManifestTests(unittest.TestCase):
     def test_crash_after_acceptance_verification_and_specialist_resume_zero_repeat_calls(self):
         with tempfile.TemporaryDirectory() as td:
@@ -252,7 +266,9 @@ class PlannerStageManifestTests(unittest.TestCase):
 
             # 1. Crash on edge-cases right after acceptance completed.
             calls1: list[dict] = []
-            with self.assertRaisesRegex(RuntimeError, "simulated crash on edge-cases"):
+            with _interrupt_proven_unsent("edge-cases", "edge-cases"), self.assertRaisesRegex(
+                RuntimeError, "simulated crash on edge-cases"
+            ):
                 run_planning_workflow(
                     request_id="r1",
                     operation_id="op1",
@@ -264,7 +280,7 @@ class PlannerStageManifestTests(unittest.TestCase):
                     overlay_dir=root,
                     interface_contracts=_contracts(),
                     out_dir=out_dir,
-                    transport_fn=_fake_transport(calls1, crash_stage="edge-cases"),
+                    transport_fn=_fake_transport(calls1),
                 )
             self.assertEqual([c["schema"] for c in calls1], ["sensei.qa.acceptance-plan/1.0"])
             acc_mf_path, acc_art_path, acc_rel = stage_manifest_paths(out_dir, "acceptance")
@@ -297,7 +313,9 @@ class PlannerStageManifestTests(unittest.TestCase):
 
             # 2. Resume, complete edge-cases, then crash on verification!
             calls2: list[dict] = []
-            with self.assertRaisesRegex(RuntimeError, "simulated crash on sensei.qa.verification-plan/1.0"):
+            with _interrupt_proven_unsent("verification", "sensei.qa.verification-plan/1.0"), self.assertRaisesRegex(
+                RuntimeError, "simulated crash on sensei.qa.verification-plan/1.0"
+            ):
                 run_planning_workflow(
                     request_id="r2",
                     operation_id="op1",
@@ -310,7 +328,7 @@ class PlannerStageManifestTests(unittest.TestCase):
                     interface_contracts=_contracts(),
                     out_dir=out_dir,
                     resume=True,
-                    transport_fn=_fake_transport(calls2, crash_schema="sensei.qa.verification-plan/1.0"),
+                    transport_fn=_fake_transport(calls2),
                 )
             # Zero repeat calls to acceptance; only edge-cases dispatched before crash.
             self.assertEqual([c["stage_id"] or c["schema"] for c in calls2], ["edge-cases"])
@@ -319,7 +337,9 @@ class PlannerStageManifestTests(unittest.TestCase):
 
             # 3. Resume, complete verification (with edge-cases advice!), then crash on integration!
             calls3: list[dict] = []
-            with self.assertRaisesRegex(RuntimeError, "simulated crash on sensei.qa.integration-plan/1.0"):
+            with _interrupt_proven_unsent("integration", "sensei.qa.integration-plan/1.0"), self.assertRaisesRegex(
+                RuntimeError, "simulated crash on sensei.qa.integration-plan/1.0"
+            ):
                 run_planning_workflow(
                     request_id="r3",
                     operation_id="op1",
@@ -332,7 +352,7 @@ class PlannerStageManifestTests(unittest.TestCase):
                     interface_contracts=_contracts(),
                     out_dir=out_dir,
                     resume=True,
-                    transport_fn=_fake_transport(calls3, crash_schema="sensei.qa.integration-plan/1.0"),
+                    transport_fn=_fake_transport(calls3),
                 )
             self.assertEqual([c["schema"] for c in calls3], ["sensei.qa.verification-plan/1.0"])
             self.assertTrue(calls3[0]["has_advice"])
@@ -538,7 +558,7 @@ class PlannerStageManifestTests(unittest.TestCase):
             self.assertEqual(len(calls_drift), 2)
 
             # 7. Optional specialist failure records skipped_optional and is reused on resume;
-            #    required specialist failure records held and is NOT reused on resume.
+            #    required specialist failure records a known hold and is reused on resume.
             opt_dir = root / "wf-opt"
             opt_overlay = {
                 "schema": WORKFLOW_OVERLAY_SCHEMA,
@@ -617,9 +637,11 @@ class PlannerStageManifestTests(unittest.TestCase):
                 resume=True,
                 transport_fn=_fake_transport(calls_req2),
             )
-            self.assertEqual(res_req2["manifest"]["status"], "completed")
-            self.assertEqual(res_req2["manifest"]["reused_stages"], ["acceptance"])
-            self.assertEqual(res_req2["manifest"]["executed_stages"], ["opt-adv", "verification", "integration"])
+            self.assertEqual(res_req2["manifest"]["status"], "hold")
+            self.assertEqual(res_req2["manifest"]["reused_stages"], ["acceptance", "opt-adv"])
+            self.assertEqual(res_req2["manifest"]["executed_stages"], [])
+            self.assertEqual(calls_req2, [])
+            self.assertEqual(res_req2["stage_outputs"]["opt-adv"], res_req1["stage_outputs"]["opt-adv"])
 
     def test_workspace_checkpoint_binding(self):
         with tempfile.TemporaryDirectory() as td:
@@ -741,21 +763,27 @@ class PlannerStageManifestTests(unittest.TestCase):
                 self.assertFalse(ver_mf.exists())
                 self.assertEqual(json.loads(acc_mf.read_bytes())["status"], "completed")
 
-                # 2. Resume completes remaining stages with ZERO repeated calls to acceptance.
+                # 2. HTTP failure after the provider accepted the request
+                # is not proof of no send. Resume must hold with zero calls.
                 state["calls"].clear()
                 state["fail_schema"] = None
                 p2 = subprocess.run([*base_cmd, "--resume"], capture_output=True, text=True, timeout=30)
-                self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
-                m2 = json.loads(p2.stdout)
-                self.assertEqual(m2["reused_stages"], ["acceptance"])
-                self.assertEqual(m2["executed_stages"], ["verification", "integration"])
-                self.assertEqual(state["calls"], ["sensei.qa.verification-plan/1.0", "sensei.qa.integration-plan/1.0"])
+                self.assertEqual(p2.returncode, 2, p2.stdout + p2.stderr)
+                self.assertEqual(json.loads(p2.stdout)["code"], "planner_reconciliation_required")
+                self.assertEqual(state["calls"], [])
 
-                # 3. Replay with --resume dispatches 0 model calls.
+                # 3. A separately authorized operation uses a distinct identity and
+                # directory. Its successful, committed checkpoints replay offline.
+                out_dir = root / "wf-new"
+                new_cmd = [*base_cmd[:-1], str(out_dir), "--operation-id", "op-separate-2"]
+                successful = subprocess.run(new_cmd, capture_output=True, text=True, timeout=30)
+                self.assertEqual(successful.returncode, 0, successful.stdout + successful.stderr)
+                self.assertEqual(len(state["calls"]), 3)
                 state["calls"].clear()
-                p3 = subprocess.run([*base_cmd, "--resume"], capture_output=True, text=True, timeout=30)
+                p3 = subprocess.run([*new_cmd, "--resume"], capture_output=True, text=True, timeout=30)
                 self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
                 self.assertEqual(state["calls"], [])
+                acc_mf = out_dir / "stages" / "acceptance" / "stage-manifest.json"
 
                 # 4. planner-replay verifies standalone stage-manifest.json.
                 p4 = subprocess.run(
@@ -768,7 +796,7 @@ class PlannerStageManifestTests(unittest.TestCase):
                 # 5. Tampered output bytes refused by both plan-workflow --resume and planner-replay.
                 acc_art = out_dir / "stages" / "acceptance" / "stage-acceptance.json"
                 acc_art.write_text('{"tampered": true}\n', encoding="utf-8")
-                p5 = subprocess.run([*base_cmd, "--resume"], capture_output=True, text=True, timeout=20)
+                p5 = subprocess.run([*new_cmd, "--resume"], capture_output=True, text=True, timeout=20)
                 self.assertEqual(p5.returncode, 2)
                 self.assertEqual(json.loads(p5.stdout)["code"], "digest_mismatch")
                 p6 = subprocess.run(

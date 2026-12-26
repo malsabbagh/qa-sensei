@@ -1,0 +1,397 @@
+"""Planner recovery controls count provider sends independently of manifests."""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from qasensei_v2.common import QAError
+from qasensei_v2.planner import attempts, workflow
+from qasensei_v2 import workspace
+from test_planner_stage_manifests_profiles import (
+    ADVICE_KIND, ADVICE_SCHEMA, WORKFLOW_OVERLAY_SCHEMA,
+    _contracts, _fake_transport, _planner_config, _story, _subject,
+)
+
+ACCEPTANCE = "sensei.qa.acceptance-plan/1.0"
+VERIFICATION = "sensei.qa.verification-plan/1.0"
+INTEGRATION = "sensei.qa.integration-plan/1.0"
+
+
+def _run(path, sender, *, resume=False, root=None, namespace=None, **changes):
+    kwargs = {
+        "request_id": "new-process" if resume else "first",
+        "operation_id": "same-logical-op",
+        "subject": _subject(),
+        "story_input": _story(),
+        "qualified_profiles": ["installed-package/1"],
+        "planner_config": _planner_config(),
+        "interface_contracts": _contracts(),
+        "out_dir": path,
+        "resume": resume,
+        "transport_fn": sender,
+        "workspace_root": root,
+        "workspace_run_namespace": namespace,
+    }
+    return workflow.run_planning_workflow(**{**kwargs, **changes})
+
+
+def _child_run(path, boundary, *, resume=False):
+    """A real process exits at native boundaries; accepted-call count survives."""
+    calls = path.with_suffix(".calls")
+    original_sender = _fake_transport([])
+    lost_response = {
+        "response_lost": ACCEPTANCE,
+        "lost_verification": VERIFICATION,
+        "lost_integration": INTEGRATION,
+        "lost_advice": ADVICE_SCHEMA,
+    }.get(boundary)
+
+    def sender(route, messages):
+        schema = json.loads(messages[1]["content"])["payload_schema"]
+        with calls.open("a", encoding="utf-8") as file:
+            file.write(f"{schema}\n")
+            file.flush()
+            os.fsync(file.fileno())
+        if schema == lost_response:
+            os._exit(73)
+        if boundary == "pause":
+            path.with_suffix(".accepted").touch()
+            # Block until the independent competitor has inspected the same run.
+            import time
+            deadline = time.monotonic() + 20
+            while not path.with_suffix(".continue").exists():
+                if time.monotonic() > deadline:
+                    raise RuntimeError("test competitor timed out")
+                time.sleep(.01)
+        return original_sender(route, messages)
+
+    def instrument(writer, path_matches, phase):
+        def wrapped(filename, *args, **kwargs):
+            match = path_matches(Path(filename))
+            if match and phase == "before":
+                os._exit(73)
+            value = writer(filename, *args, **kwargs)
+            if match and phase == "after":
+                os._exit(73)
+            return value
+        return wrapped
+
+    if boundary in ("before_intent", "after_intent"):
+        attempts.write_exclusive = instrument(
+            attempts.write_exclusive, lambda p: p.parent.name == "attempts",
+            boundary.split("_")[0],
+        )
+    elif boundary in ("before_outcome", "after_outcome"):
+        attempts.write_atomic = instrument(
+            attempts.write_atomic, lambda p: p.parent.name == "attempts",
+            boundary.split("_")[0],
+        )
+    elif boundary.startswith(("before_", "after_")):
+        phase, kind = boundary.split("_", 1)
+        expected = {
+            "artifact": path / "stages" / "acceptance" / "stage-acceptance.json",
+            "flat": path / "stage-acceptance.json",
+            "manifest": path / "stages" / "acceptance" / "stage-manifest.json",
+            "aggregate": path / "workflow-manifest.json",
+        }[kind]
+        workflow.write_atomic = instrument(workflow.write_atomic, lambda p: p.resolve() == expected.resolve(), phase)
+
+    kwargs = {}
+    if boundary in ("lost_advice", "resume_advice"):
+        kwargs = {
+            "overlay": {
+                "schema": WORKFLOW_OVERLAY_SCHEMA, "base": "qa-default/1",
+                "add": [{"id": "edge-cases", "kind": ADVICE_KIND, "before": "verification",
+                         "reads": ["acceptance.criteria"], "feeds": "verification.advice", "optional": True}],
+            },
+            "overlay_dir": path.parent,
+        }
+    try:
+        value = _run(path, sender, resume=resume, **kwargs)
+    except QAError as error:
+        print(json.dumps({"code": error.code, "details": error.details}))
+        return 2
+    print(json.dumps(value["manifest"]))
+    return 0
+
+
+class PlannerAttemptRecoveryTests(unittest.TestCase):
+    def _cmd(self, path, boundary, *, resume=False):
+        # Invoke a fresh interpreter. In installed CI the package imports from
+        # site-packages, while only the test helper is loaded from this folder.
+        return [
+            sys.executable, str(Path(__file__).resolve()), str(path), boundary,
+            "resume" if resume else "initial",
+        ]
+
+    def _child(self, path, boundary, *, resume=False, want=0):
+        value = subprocess.run(self._cmd(path, boundary, resume=resume),
+                               text=True, capture_output=True, timeout=30)
+        self.assertEqual(value.returncode, want, value.stdout + value.stderr)
+        return json.loads(value.stdout) if value.stdout else None
+
+    def _calls(self, path):
+        file = path.with_suffix(".calls")
+        return file.read_text().splitlines() if file.exists() else []
+
+    def test_process_loss_then_fresh_process_across_intent_and_publication(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for boundary, expected_before, held in (
+                ("before_intent", [], False),
+                ("after_intent", [], True),
+                ("response_lost", [ACCEPTANCE], True),
+                ("before_outcome", [ACCEPTANCE], True),
+                ("after_outcome", [ACCEPTANCE], False),
+                ("before_artifact", [ACCEPTANCE], False),
+                ("after_artifact", [ACCEPTANCE], False),
+                ("before_flat", [ACCEPTANCE], False),
+                ("after_flat", [ACCEPTANCE], False),
+                ("before_manifest", [ACCEPTANCE], False),
+                ("after_manifest", [ACCEPTANCE], False),
+                ("before_aggregate", [ACCEPTANCE, VERIFICATION, INTEGRATION], False),
+                ("after_aggregate", [ACCEPTANCE, VERIFICATION, INTEGRATION], False),
+            ):
+                with self.subTest(boundary=boundary):
+                    path = root / boundary
+                    self._child(path, boundary, want=73)
+                    self.assertEqual(self._calls(path), expected_before)
+                    output = self._child(path, "none", resume=True, want=2 if held else 0)
+                    if held:
+                        self.assertEqual(output["code"], "planner_reconciliation_required")
+                        self.assertEqual(output["details"]["stage_id"], "acceptance")
+                        self.assertEqual(self._calls(path), expected_before)
+                    else:
+                        self.assertEqual(output["status"], "completed")
+                        self.assertEqual(self._calls(path), [ACCEPTANCE, VERIFICATION, INTEGRATION])
+                        if expected_before:
+                            self.assertIn("acceptance", output["reused_stages"])
+
+    def test_lost_response_in_other_roles_holds_before_dependent_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for boundary, resume_boundary, stage_id, expected in (
+                ("lost_advice", "resume_advice", "edge-cases", [ACCEPTANCE, ADVICE_SCHEMA]),
+                ("lost_verification", "none", "verification", [ACCEPTANCE, VERIFICATION]),
+                ("lost_integration", "none", "integration", [ACCEPTANCE, VERIFICATION, INTEGRATION]),
+            ):
+                with self.subTest(stage=stage_id):
+                    path = root / boundary
+                    self._child(path, boundary, want=73)
+                    self.assertEqual(self._calls(path), expected)
+                    held = self._child(path, resume_boundary, resume=True, want=2)
+                    self.assertEqual(held["details"]["stage_id"], stage_id)
+                    self.assertEqual(held["details"]["reason"], "dispatch_outcome_unknown")
+                    self.assertEqual(self._calls(path), expected)
+
+    def test_original_manifest_write_error_recovers_without_second_acceptance(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "workflow"
+            mf, art, _ = workflow.stage_manifest_paths(path, "acceptance")
+            original = workflow.write_atomic
+            calls = []
+
+            def interrupted(filename, *args, **kwargs):
+                if Path(filename).resolve() == mf.resolve():
+                    raise OSError("interrupted at acceptance manifest write")
+                return original(filename, *args, **kwargs)
+
+            with patch.object(workflow, "write_atomic", interrupted), self.assertRaisesRegex(
+                OSError, "interrupted at acceptance manifest write"
+            ):
+                _run(path, _fake_transport(calls))
+            self.assertTrue(art.is_file())
+            self.assertFalse(mf.exists())
+            artifact = art.read_bytes()
+            recovered = _run(path, _fake_transport(calls), resume=True)
+            self.assertEqual(recovered["manifest"]["reused_stages"], ["acceptance"])
+            self.assertEqual([c["schema"] for c in calls], [ACCEPTANCE, VERIFICATION, INTEGRATION])
+            self.assertEqual(art.read_bytes(), artifact)
+
+    def test_lost_ack_reconstructs_exact_envelope_and_manifest_twice(self):
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td) / "lost-ack"
+            self._child(output, "before_manifest", want=73)
+            self.assertFalse((output / "stages/acceptance/stage-manifest.json").exists())
+            stored = output / "stages/acceptance/attempts/00000001.json"
+            native = json.loads(stored.read_bytes())
+            self.assertEqual(native["status"], "completed")
+            self.assertEqual(json.loads((output / "stage-acceptance.json").read_bytes()), native["artifact"])
+            # Interrupt reconstruction at a real projection write, not a mock of the entire stage.
+            self._child(output, "before_manifest", resume=True, want=73)
+            self.assertEqual(self._calls(output), [ACCEPTANCE])
+            result = self._child(output, "none", resume=True)
+            self.assertEqual(result["reused_stages"], ["acceptance"])
+            mf, art, _ = workflow.stage_manifest_paths(output, "acceptance")
+            self.assertEqual(json.loads(mf.read_bytes()), native["manifest"])
+            self.assertEqual(json.loads(art.read_bytes()), native["artifact"])
+            self.assertEqual(self._calls(output).count(ACCEPTANCE), 1)
+            artifact_before = art.read_bytes()
+            manifest_before = mf.read_bytes()
+            result = self._child(output, "none", resume=True)
+            self.assertEqual(result["total_model_calls"], 0)
+            self.assertEqual(art.read_bytes(), artifact_before)
+            self.assertEqual(mf.read_bytes(), manifest_before)
+
+    def test_real_concurrent_resume_only_original_writer_sends(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "racing"
+            self._child(path, "before_intent", want=73)
+            owner = subprocess.Popen(self._cmd(path, "pause", resume=True),
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                import time
+                deadline = time.monotonic() + 15
+                while not path.with_suffix(".accepted").exists():
+                    self.assertIsNone(owner.poll(), "first process exited before dispatch")
+                    if time.monotonic() > deadline:
+                        self.fail("first process did not reach provider")
+                    time.sleep(.01)
+                self.assertEqual(self._calls(path), [ACCEPTANCE])
+                loser = self._child(path, "none", resume=True, want=2)
+                self.assertEqual(loser["code"], "concurrent_writer_conflict")
+                self.assertEqual(self._calls(path), [ACCEPTANCE])
+            finally:
+                path.with_suffix(".continue").touch()
+                try:
+                    output, error = owner.communicate(timeout=20)
+                except subprocess.TimeoutExpired:
+                    owner.kill()
+                    owner.communicate()
+                    raise
+            self.assertEqual(owner.returncode, 0, output + error)
+            self.assertEqual(self._calls(path), [ACCEPTANCE, VERIFICATION, INTEGRATION])
+
+    def test_copy_and_changed_inputs_cannot_launder_uncertain_effect(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "uncertain"
+            self._child(path, "response_lost", want=73)
+            copy = path.with_name("copy")
+            shutil.copytree(path, copy)
+            result = self._child(copy, "none", resume=True, want=2)
+            self.assertEqual(result["details"]["reason"], "planner_copy_is_not_original_writer")
+            self.assertEqual(self._calls(copy), [])
+            for changes in (
+                {"subject": _subject("different-subject")},
+                {"operation_id": "different-id"},
+                {"stage_dir": path, "out_dir": path.with_name("projection")},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(QAError) as exc:
+                    _run(path, _fake_transport([]), resume=True, **changes)
+                self.assertEqual(exc.exception.code, "planner_reconciliation_required")
+            self.assertEqual(self._calls(path), [ACCEPTANCE])
+
+    def test_legacy_orphan_holds_but_verified_complete_legacy_still_replays(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "legacy"
+            initial = _run(path, _fake_transport([]))
+            (path / attempts.RUN_FILE).unlink()
+            for sid in ("acceptance", "verification", "integration"):
+                shutil.rmtree(path / "stages" / sid / "attempts")
+            replay_calls = []
+            replay = _run(path, _fake_transport(replay_calls), resume=True)
+            self.assertEqual(replay_calls, [])
+            self.assertEqual(replay["stage_outputs"], initial["stage_outputs"])
+            (path / "stages/acceptance/stage-manifest.json").unlink()
+            with self.assertRaises(QAError) as exc:
+                _run(path, _fake_transport(replay_calls), resume=True)
+            self.assertEqual(exc.exception.details["reason"], "legacy_orphan_projection")
+            self.assertEqual(replay_calls, [])
+
+    def test_workspace_pin_event_and_aggregate_recovery_do_not_duplicate(self):
+        for fault in ("before_event", "after_event", "after_commit"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                root = base / "sensei"
+                run = workspace.init_workspace_run(
+                    root, repository_id="malsabbagh/demo", native_run_id="wf-lost-ack", story_id="ledger-ckpt",
+                )
+                ns = run["run_namespace"]
+                path = base / "out"
+                calls = []
+                field = "_write_manifest" if fault == "after_commit" else "_append_event_line"
+                original = getattr(workspace, field)
+
+                def interrupted(*args, **kwargs):
+                    if fault == "after_event":
+                        original(*args, **kwargs)
+                    raise OSError("injected workspace publication failure")
+
+                with patch.object(workspace, field, interrupted), self.assertRaisesRegex(OSError, "publication failure"):
+                    _run(path, _fake_transport(calls), root=root, namespace=ns)
+                self.assertEqual([c["schema"] for c in calls], [ACCEPTANCE])
+                run_dir = workspace.run_directory(root, ns)
+                second = _run(path, _fake_transport(calls), resume=True, root=root, namespace=ns)
+                self.assertEqual(second["manifest"]["reused_stages"], ["acceptance"])
+                logs_after = (run_dir / workspace.EVENTS_JSONL_REL).read_bytes()
+                third = _run(path, _fake_transport(calls), resume=True, root=root, namespace=ns)
+                self.assertEqual(third["manifest"]["total_model_calls"], 0)
+                self.assertEqual((run_dir / workspace.EVENTS_JSONL_REL).read_bytes(), logs_after)
+                self.assertEqual([c["schema"] for c in calls], [ACCEPTANCE, VERIFICATION, INTEGRATION])
+                with sqlite3.connect(run_dir / workspace.INDEX_DB_REL) as db:
+                    self.assertEqual(db.execute(
+                        "SELECT COUNT(*) FROM pins WHERE kind LIKE 'planner_stage_manifest:%'"
+                    ).fetchone()[0], 3)
+                    self.assertEqual(db.execute(
+                        "SELECT COUNT(*) FROM events WHERE event_kind='qa.planner.stage.recorded.v1'"
+                    ).fetchone()[0], 3)
+                self.assertEqual(workspace.inspect_workspace_run(root, ns)["issues"], [])
+
+    def test_read_only_workspace_copy_refuses_before_send(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "sensei"
+            run = workspace.init_workspace_run(
+                root, repository_id="malsabbagh/demo", native_run_id="wf-copy", story_id="ledger-ckpt",
+            )
+            copy = root.with_name("sensei-copy")
+            shutil.copytree(root, copy)
+            calls = []
+            with self.assertRaises(QAError) as exc:
+                _run(root.with_name("out"), _fake_transport(calls), root=copy, namespace=run["run_namespace"])
+            self.assertEqual(exc.exception.code, "readonly_copy_cannot_write")
+            self.assertEqual(calls, [])
+
+    def test_explicit_prior_reuse_keeps_original_receipt_under_distinct_operation(self):
+        with tempfile.TemporaryDirectory() as td:
+            original = Path(td) / "original"
+            fresh = original.with_name("later")
+            calls = []
+            initial = _run(original, _fake_transport(calls))
+            manifest, artifacts = workflow.load_prior_workflow_artifacts(original / "workflow-manifest.json")
+            seeded = _run(fresh, _fake_transport(calls), operation_id="later-op",
+                          prior_manifest=manifest, prior_artifacts=artifacts)
+            self.assertEqual(seeded["stage_outputs"], initial["stage_outputs"])
+            resumed = _run(fresh, _fake_transport(calls), resume=True, operation_id="later-op")
+            self.assertEqual(resumed["stage_outputs"], initial["stage_outputs"])
+            self.assertEqual([row["schema"] for row in calls], [ACCEPTANCE, VERIFICATION, INTEGRATION])
+
+    def test_profile_change_after_completed_generation_does_not_replace_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "profile-change"
+            first = _run(path, _fake_transport([]))
+            retained = path / "stages/verification/attempts/00000001.json"
+            frozen = retained.read_bytes()
+            cfg = deepcopy(_planner_config())
+            cfg["stage_overrides"]["verification"] = {**cfg["default_route"], "model": "different:latest"}
+            calls = []
+            second = _run(path, _fake_transport(calls), planner_config=cfg, resume=True)
+            self.assertEqual(second["manifest"]["reused_stages"], ["acceptance"])
+            self.assertEqual([c["schema"] for c in calls], [VERIFICATION, INTEGRATION])
+            self.assertEqual(retained.read_bytes(), frozen)
+            self.assertNotEqual(first["stage_outputs"]["verification"]["attempt_id"],
+                                second["stage_outputs"]["verification"]["attempt_id"])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[3] in ("resume", "initial"):
+        raise SystemExit(_child_run(Path(sys.argv[1]), sys.argv[2], resume=sys.argv[3] == "resume"))
+    unittest.main()
