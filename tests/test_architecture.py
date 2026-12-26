@@ -20,6 +20,38 @@ FIX = ROOT / "fixtures/architecture"
 GOLD = FIX / "review-v1"
 
 
+class PilotHistoryTests(unittest.TestCase):
+    def test_landing_merges_only_corrected_tree_and_preserves_fault_branch(self):
+        import qualify_architecture as pilot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            pilot.git(repo, "init", "-q")
+            command = repo / "qasensei.py"
+            clean = "def cmd_schema(a):\n    emit(standalone(a.name))\n    return 0\n"
+            command.write_text(clean)
+            pilot.git(repo, "add", "--", "qasensei.py")
+            pilot.git(repo, "commit", "-qm", "Baseline")
+            history = {}
+            for label, stage, observed in pilot.revisions(repo):
+                head = pilot.git(repo, "rev-parse", "HEAD").decode().strip()
+                parents = pilot.git(repo, "show", "-s", "--format=%P", head).decode().split()
+                self.assertEqual(pilot.git(repo, "status", "--porcelain"), b"")
+                history[label] = (stage, observed, head, parents, command.read_text())
+            self.assertEqual({k: v[:2] for k, v in history.items()}, {
+                "original": ("pre_merge", "null"), "conforming": ("pre_merge", "object"),
+                "faulted": ("pre_merge", "array"), "landed": ("landed", "object")})
+            original, corrected, faulted, landed = history.values()
+            self.assertEqual(len({v[2] for v in history.values()}), 4)
+            self.assertEqual(corrected[3], [original[2]])
+            self.assertEqual(faulted[3], [corrected[2]])
+            self.assertEqual(landed[3], [original[2], corrected[2]])
+            self.assertIn("import manager_sensei", original[4])
+            self.assertIn("'type': 'array'", faulted[4])
+            self.assertEqual(corrected[4], clean)
+            self.assertEqual(landed[4], clean)
+
+
 def read(path):
     return json.loads(path.read_bytes())
 
