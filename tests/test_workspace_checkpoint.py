@@ -1387,6 +1387,86 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
             insp_held = ws.inspect_workspace_run(root, ns)
             self.assertEqual(insp_held["attempts"][0]["next_safe_action"], "hold")
 
+    def test_gate_verdict_tamper_and_conflicting_gate_event_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            # (a) Mutated gate_verdict on a gate_skipped acknowledged attempt -> integrity_failure.
+            skip_root = base / "ws-skip"
+            fx_s = _make_fixture_oracle_and_plan(base / "fx-skip", run_key="rk-skip-verdict")
+            init_s = ws.init_workspace_run(
+                skip_root,
+                repository_id="github:org/repo-skip-verdict",
+                native_run_id="run-skip-verdict-1",
+                oracle_path=str(fx_s["oracle_path"]),
+                oracle_sha256=fx_s["oracle_sha256"],
+                plan_path=str(fx_s["plan_path"]),
+                plan_sha256=fx_s["plan_sha256"],
+            )
+            ns_s = init_s["run_namespace"]
+            res_s = ws.run_workspace_attempt(skip_root, ns_s, do_gate=False)
+            self.assertIsNone(res_s["gate_verdict"])
+            db_s = ws.run_directory(skip_root, ns_s) / ws.INDEX_DB_REL
+            conn = sqlite3.connect(str(db_s))
+            try:
+                conn.execute("UPDATE attempts SET gate_verdict='passed' WHERE attempt_id=?", (res_s["attempt_id"],))
+                conn.commit()
+            finally:
+                conn.close()
+            with self.assertRaises(QAError) as ctx_s:
+                ws.run_workspace_attempt(skip_root, ns_s, do_gate=False)
+            self.assertEqual(ctx_s.exception.code, "integrity_failure")
+
+            # (b) Conflicting qa.gate.evaluated.v1 event ref when gate_sha256 pin exists -> integrity_failure.
+            ev_root = base / "ws-ev"
+            fx_e = _make_fixture_oracle_and_plan(base / "fx-ev", run_key="rk-ev-conflict")
+            init_e = ws.init_workspace_run(
+                ev_root,
+                repository_id="github:org/repo-ev-conflict",
+                native_run_id="run-ev-conflict-1",
+                oracle_path=str(fx_e["oracle_path"]),
+                oracle_sha256=fx_e["oracle_sha256"],
+                plan_path=str(fx_e["plan_path"]),
+                plan_sha256=fx_e["plan_sha256"],
+            )
+            ns_e = init_e["run_namespace"]
+            ws.run_workspace_attempt(ev_root, ns_e, allow_unverified_lineage=True)
+            db_e = ws.run_directory(ev_root, ns_e) / ws.INDEX_DB_REL
+            conn = sqlite3.connect(str(db_e))
+            try:
+                row = conn.execute("SELECT native_sequence, event_json FROM events WHERE event_kind='qa.gate.evaluated.v1'").fetchone()
+                ev = json.loads(row[1])
+                ev["artifact_refs"] = ["0" * 64]
+                conn.execute("UPDATE events SET event_json=? WHERE native_sequence=?", (json.dumps(ev, sort_keys=True), row[0]))
+                conn.commit()
+            finally:
+                conn.close()
+            with self.assertRaises(QAError) as ctx_e:
+                ws.run_workspace_attempt(ev_root, ns_e, allow_unverified_lineage=True)
+            self.assertEqual(ctx_e.exception.code, "integrity_failure")
+
+            # (c) Tampered report_path bytes during _recover_transfer -> integrity_failure hold.
+            rp_root = base / "ws-rp"
+            fx_r = _make_fixture_oracle_and_plan(base / "fx-rp", run_key="rk-rp-tamper")
+            init_r = ws.init_workspace_run(
+                rp_root,
+                repository_id="github:org/repo-rp-tamper",
+                native_run_id="run-rp-tamper-1",
+                oracle_path=str(fx_r["oracle_path"]),
+                oracle_sha256=fx_r["oracle_sha256"],
+                plan_path=str(fx_r["plan_path"]),
+                plan_sha256=fx_r["plan_sha256"],
+            )
+            ns_r = init_r["run_namespace"]
+            with self.assertRaises(QAError) as ctx_i:
+                ws.run_workspace_attempt(rp_root, ns_r, allow_unverified_lineage=True, fault_inject="after_export_lost_ack")
+            self.assertEqual(ctx_i.exception.code, "simulated_interrupt")
+            insp_r = ws.inspect_workspace_run(rp_root, ns_r)
+            rep_file = Path(insp_r["attempts"][0]["report_path"])
+            rep_file.write_bytes(rep_file.read_bytes() + b"\n")
+            rec_r = ws.reconcile_workspace_run(rp_root, ns_r)
+            self.assertEqual(rec_r["action"], "held")
+            self.assertEqual(rec_r["next_safe_action"], "hold")
+
 
 if __name__ == "__main__":
     unittest.main()

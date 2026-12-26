@@ -3187,6 +3187,11 @@ def _read_pinned_gate(rdir, pins, verdict, *, plan_format):
 
 def _verify_acknowledged_gate(conn, rdir, attempt):
     pins = _transfer_pins(conn, attempt)
+    events = conn.execute(
+        """SELECT e.event_json FROM events e JOIN stages s USING(native_sequence)
+           WHERE s.attempt_id=? AND s.revision=? AND e.event_kind='qa.gate.evaluated.v1'""",
+        (attempt["attempt_id"], attempt["revision"]),
+    ).fetchall()
     if "gate_sha256" not in pins and "gate_skipped" not in pins:
         # A migration imports a native export without evaluating a workspace
         # gate. Later attempts in the same migrated workspace are ordinary runs.
@@ -3195,21 +3200,27 @@ def _verify_acknowledged_gate(conn, rdir, attempt):
             return
         # A legacy writer retained the decision in the gate event, before the
         # transfer pin existed. The attempt's exit code alone is insufficient.
-        events = conn.execute(
-            """SELECT e.event_json FROM events e JOIN stages s USING(native_sequence)
-               WHERE s.attempt_id=? AND s.revision=? AND e.event_kind='qa.gate.evaluated.v1'""",
-            (attempt["attempt_id"], attempt["revision"]),
-        ).fetchall()
         _require(len(events) == 1, "integrity_failure", "Cannot establish the original gate.")
         event = validate_event(loads_strict(events[0]["event_json"]))
         _require(event["subject_ref"] == attempt["subject_ref"]
                  and event["native_operation_id"] == attempt["native_operation_id"]
                  and len(event["artifact_refs"]) == 1, "integrity_failure", "Ambiguous legacy gate.")
         pins["gate_sha256"] = event["artifact_refs"][0]
+    elif "gate_sha256" in pins:
+        if events:
+            _require(len(events) == 1, "integrity_failure", "Ambiguous gate event.")
+            event = validate_event(loads_strict(events[0]["event_json"]))
+            _require(event["subject_ref"] == attempt["subject_ref"]
+                     and event["native_operation_id"] == attempt["native_operation_id"]
+                     and event["artifact_refs"] == [pins["gate_sha256"]],
+                     "integrity_failure", "Gate event disagrees with pinned gate.")
+    else:
+        _require(len(events) == 0, "integrity_failure", "Unexpected gate event for skipped gate.")
     _require(pins.get("export_sha256") == attempt["export_sha256"],
              "integrity_failure", "Staged export pin differs from acknowledgment.")
     gate = _read_pinned_gate(rdir, pins, attempt["gate_verdict"], plan_format=attempt["plan_format"])
-    _require(attempt["gate_exit_code"] == (gate["exit_code"] if gate else None),
+    _require(attempt["gate_exit_code"] == (gate["exit_code"] if gate else None)
+             and attempt["gate_verdict"] == (gate["verdict"] if gate else None),
              "integrity_failure", "Acknowledgment disagrees with original gate.")
 
 
@@ -3239,6 +3250,8 @@ def _recover_transfer(conn, rdir, attempt, pins):
                 "subject_digest": attempt["subject_ref"],
             },
         )
+        _require(isinstance(rep_bytes, (bytes, bytearray)), "integrity_failure",
+                 "Expected raw report bytes from verifier.")
         _require(sha256_bytes(rep_bytes) == pins["report_sha256"], "integrity_failure",
                  "Verified report differs from its staged bytes.")
     else:
@@ -3673,7 +3686,7 @@ def run_workspace_attempt(
                         )
                     _verify_acknowledged_gate(conn, rdir, attempt)
                     if plan_fmt == 2:
-                        evidence.verify_export_v2(
+                        _, exported_obj, _ = evidence.verify_export_v2(
                             exp_path,
                             exp_sha,
                             str(bpath),
@@ -3690,7 +3703,7 @@ def run_workspace_attempt(
                         )
                     else:
                         _require(candidate_obj is not None, "candidate_required", "v1 replay verification requires candidate.")
-                        _verify_v1_export_local(
+                        _, exported_obj, _ = _verify_v1_export_local(
                             export_path=exp_path,
                             export_sha256=exp_sha,
                             bundle_dir=str(bpath),
@@ -3699,6 +3712,8 @@ def run_workspace_attempt(
                             task_id=task_id or "qa",
                             suite=suite or "default",
                         )
+                    _require(attempt["gate_verdict"] is None or exported_obj.get("verdict") == attempt["gate_verdict"],
+                             "integrity_failure", "Acknowledged verdict disagrees with verified export.")
                 except FileNotFoundError as exc:
                     _hold_missing_native(conn, rdir, attempt, f"Replay native file missing: {exc}")
                     raise QAError(f"Replay native file missing: {exc}", code="missing_native_state") from exc
