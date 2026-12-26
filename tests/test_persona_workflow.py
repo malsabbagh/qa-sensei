@@ -497,6 +497,8 @@ class PersonaWorkflowTests(unittest.TestCase):
             cfg = _planner_config()
             story = _story()
             catalog = json.loads((Path(__file__).resolve().parent.parent / "fixtures" / "notes-v2" / "catalog.json").read_bytes())
+            # Match the installed-package test profile selected by the fake planner below.
+            catalog["profiles"]["installed-package/1"]["qualified"] = True
 
             # 1. Default run (no workflow file) -> 3 calls
             calls1: list[dict] = []

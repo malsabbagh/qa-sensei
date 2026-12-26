@@ -24,6 +24,8 @@ import shutil
 import sys
 import tempfile
 
+from qasensei_v2.profiles.installed_package import _runner_sha256
+
 from qasensei_v2 import evidence
 from qasensei_v2.common import QAError, canon, normalized_sha, sha256_bytes
 from qasensei_v2.oracle import bind_plan, oracle_freeze, oracle_preview
@@ -105,7 +107,7 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         "schema": "sensei.qa.profile-catalog/1.0",
         "profiles": {
             "installed-package/1": {
-                "profile_digest": normalized_sha({"profile": "installed-package/1", "version": "1.0.0"}),
+                "profile_digest": _runner_sha256(),
                 "requires_teardown": True,
                 "max_timeout_seconds": 60,
                 "qualified": True,
@@ -232,16 +234,6 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
     for chk in ver_out["payload"]["checks"]:
         cid = chk["check_id"]
         overrides[cid] = {
-            "actions": [
-                {"action": "cli_boot", "op": "version"},
-                {"action": "cli_add", "op": "add", "text": "entry survived"},
-                {"action": "cli_show", "op": "show", "note_id": "$last_id"},
-            ],
-            "expected": {"id": "$last_id", "text": "entry survived"},
-        }
-    for sc in int_out["payload"]["scenarios"]:
-        sc_chk = f"INT-{sc['scenario_id']}"
-        overrides[sc_chk] = {
             "actions": [
                 {"action": "cli_boot", "op": "version"},
                 {"action": "cli_add", "op": "add", "text": "entry survived"},
@@ -405,10 +397,23 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
         # Mutate one boundary assertion in a copy of int_out and verify design_sha256 invalidates
         from qasensei_v2.planner.envelope import build_stage_output
 
+        from qasensei_v2.planner.compiler import _sanitize_id
+        from qasensei_v2.planner.integration import assertions_by_step
+
         mut_int_payload = deepcopy(int_out["payload"])
-        mut_int_payload["scenarios"][0]["boundary_assertions"] = [
-            "MUTATED_ASSERTION: " + mut_int_payload["scenarios"][0]["boundary_assertions"][0]
-        ]
+        scenario = mut_int_payload["scenarios"][0]
+        scenario_id = _sanitize_id(scenario["scenario_id"], "SC")
+        step_id = next(iter(assertions_by_step(scenario)))
+
+        def frozen_assertion(design):
+            check, = [c for c in design["draft"]["checks"]
+                      if c["setup"].get("integration_scenario_id") == scenario_id]
+            return check["setup"]["assertions_by_step"][step_id]
+
+        original = scenario["boundary_assertions"][0]
+        assert frozen_assertion(compiled) == original
+        changed = "MUTATED_ASSERTION: " + original
+        scenario["boundary_assertions"][0] = changed
         mut_int_out = build_stage_output(
             stage="integration",
             request_id="live-req-int-mut",
@@ -424,22 +429,33 @@ def run_live_qualification(config_path: str, fixtures_root: Path, out_path: str)
             payload=mut_int_payload,
             parent_artifact_digest=ver_out["artifact_digest"],
         )
-        mut_compiled = compile_plans_to_native(
-            subject=subject,
-            acceptance_output=acc_out,
-            verification_output=ver_out,
-            integration_output=mut_int_out,
-            formal_plans=formal_plans or None,
-            catalog=catalog,
-            check_overrides=overrides,
-            owner="qa-lead",
-            scope="story",
-            stage="pre_merge",
-        )
-        integration_assertion_mutation_invalidates_design = (
-            mut_compiled["compile_manifest"]["design_sha256"]
-            != compiled["compile_manifest"]["design_sha256"]
-        )
+        try:
+            mut_compiled = compile_plans_to_native(
+                subject=subject,
+                acceptance_output=acc_out,
+                verification_output=ver_out,
+                integration_output=mut_int_out,
+                formal_plans=formal_plans or None,
+                catalog=catalog,
+                check_overrides=overrides,
+                owner="qa-lead",
+                scope="story",
+                stage="pre_merge",
+            )
+        except QAError as exc:
+            selected = ver_out["payload"]["boundary_obligations"]
+            if (exc.code != "unresolved_integration_obligations" or len(selected) < 2
+                    or original not in selected or changed in selected):
+                raise
+            # A selected exact boundary name disappeared, so there is no design to freeze.
+            integration_assertion_mutation_invalidates_design = True
+        else:
+            assert frozen_assertion(mut_compiled) == changed
+            integration_assertion_mutation_invalidates_design = (
+                mut_compiled["compile_manifest"]["design_sha256"]
+                != compiled["compile_manifest"]["design_sha256"]
+            )
+        assert integration_assertion_mutation_invalidates_design
 
         # Required landed run on BOTH good and faulty_zero_exit wheels
         landed_present = any(
