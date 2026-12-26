@@ -731,7 +731,8 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                             root, ns, allow_unverified_lineage=relaxed, fault_inject="after_export_lost_ack",
                         )
                     self.assertEqual(err.exception.code, "simulated_interrupt")
-                    before = ws.inspect_workspace_run(root, ns)["attempts"][0]
+                    staged = ws.inspect_workspace_run(root, ns)
+                    before = staged["attempts"][0]
                     export = Path(before["export_path"]).read_bytes()
                     with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
                         if reconcile:
@@ -749,6 +750,7 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                             self.assertEqual(result["execution_count"], 1)
                             self.assertEqual(result["checks_dispatched"], 0)
                             self.assertEqual(result["attempt_id"], before["attempt_id"])
+                        self.assertEqual(ws.inspect_workspace_run(root, ns)["pin_count"], staged["pin_count"])
 
     def test_real_observations_before_complete_are_held_without_repeating_either_check(self):
         from qasensei_v2.profiles import installed_package
@@ -802,7 +804,8 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 self.assertFalse(Path(attempt["export_path"]).exists())
 
     def test_lost_ack_missing_gate_or_replaced_files_hold_but_explicit_skip_survives(self):
-        for case in ("missing_gate", "missing_pin", "missing_report_pin", "partial", "report", "export", "skip", "after_ack"):
+        for case in ("missing_gate", "missing_pin", "missing_report_pin", "partial", "legacy_partial",
+                     "report", "export", "skip", "after_ack", "legacy_gate", "ambiguous_ack"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 fix = _make_fixture_oracle_and_plan(root / "input")
@@ -816,9 +819,22 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 self.assertEqual(err.exception.code, "simulated_interrupt")
                 view = ws.inspect_workspace_run(root, ns)
                 rdir = ws.run_directory(root, ns)
-                if case == "after_ack":
+                if case in ("after_ack", "legacy_gate", "ambiguous_ack"):
                     self.assertEqual(ws.reconcile_workspace_run(root, ns)["action"], "recovered_export_ack")
-                if case in ("missing_gate", "missing_pin", "missing_report_pin", "after_ack"):
+                if case in ("legacy_gate", "ambiguous_ack", "legacy_partial"):
+                    conn = sqlite3.connect(rdir / ws.INDEX_DB_REL)
+                    try:
+                        conn.execute("DELETE FROM pins WHERE kind='gate_sha256'")
+                        if case != "legacy_gate":
+                            conn.execute("DELETE FROM pins WHERE kind IN ('export_sha256','report_sha256')")
+                        if case == "legacy_partial":
+                            Path(view["attempts"][0]["export_path"]).unlink()
+                        elif case == "ambiguous_ack":
+                            conn.execute("UPDATE attempts SET gate_exit_code=NULL, gate_verdict=NULL")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                elif case in ("missing_gate", "missing_pin", "missing_report_pin", "after_ack"):
                     conn = sqlite3.connect(rdir / ws.INDEX_DB_REL)
                     try:
                         if case in ("missing_gate", "after_ack"):
@@ -843,7 +859,10 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
                 with mock.patch.object(evidence, "run_v2_plan", side_effect=AssertionError("redispatched")):
                     rec = ws.reconcile_workspace_run(root, ns)
                     self.assertEqual(rec["checks_dispatched"], 0)
-                    if case == "skip":
+                    if case == "legacy_gate":
+                        self.assertEqual(rec["action"], "verified_replayable")
+                        self.assertEqual(ws.run_workspace_attempt(root, ns)["gate_exit_code"], 2)
+                    elif case == "skip":
                         self.assertEqual(rec["action"], "recovered_export_ack")
                         self.assertIsNone(ws.run_workspace_attempt(root, ns)["gate_exit_code"])
                     else:
@@ -855,6 +874,10 @@ class WorkspaceLifecycleAndRecoveryTests(unittest.TestCase):
     def test_workspace_rejects_replaced_inputs_before_dispatch(self):
         with self.assertRaises(QAError):
             ws._extract_expected_artifact_sha({"subject": {"artifact": {"expected_sha256": "bad"}}})
+        with self.assertRaises(QAError) as err:
+            ws._extract_expected_artifact_sha({"subject": {"artifact": {"expected_sha256": "a" * 64},
+                                                           "artifact_sha256": "b" * 64}})
+        self.assertEqual(err.exception.code, "artifact_pin_mismatch")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             fix = _make_fixture_oracle_and_plan(

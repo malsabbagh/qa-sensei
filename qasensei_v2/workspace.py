@@ -1691,19 +1691,19 @@ def _extract_subject_ref(plan_obj: dict[str, Any], plan_sha256: str, explicit_su
 
 
 def _extract_expected_artifact_sha(plan_obj: dict[str, Any]) -> str | None:
-    art = plan_obj.get("artifact")
-    if isinstance(art, dict) and isinstance(art.get("expected_sha256"), str) and S64.fullmatch(art["expected_sha256"]):
-        return art["expected_sha256"]
-    subj = plan_obj.get("subject")
-    if isinstance(subj, dict):
-        artifact = subj.get("artifact")
-        if isinstance(artifact, dict) and artifact.get("expected_sha256") is not None:
-            return _require_hex64(artifact["expected_sha256"], "subject.artifact.expected_sha256")
-        for key in ("expected_artifact_sha256", "artifact_sha256"):
-            val = subj.get(key)
-            if isinstance(val, str) and S64.fullmatch(val):
-                return val
-    return None
+    subject = plan_obj.get("subject")
+    subject = subject if isinstance(subject, dict) else {}
+    pins = set()
+    for obj, key in (
+        (plan_obj.get("artifact"), "expected_sha256"),
+        (subject.get("artifact"), "expected_sha256"),
+        (subject, "expected_artifact_sha256"),
+        (subject, "artifact_sha256"),
+    ):
+        if isinstance(obj, dict) and obj.get(key) is not None:
+            pins.add(_require_hex64(obj[key], key))
+    _require(len(pins) <= 1, "artifact_pin_mismatch", "Conflicting artifact digests in the same plan.")
+    return next(iter(pins), None)
 
 
 def _import_v1_module():
@@ -3182,11 +3182,24 @@ def _read_pinned_gate(rdir, pins, verdict):
 def _verify_acknowledged_gate(conn, rdir, attempt):
     pins = _transfer_pins(conn, attempt)
     if "gate_sha256" not in pins and "gate_skipped" not in pins:
-        # Imported native exports have no workspace gate. Older completed gates
-        # have no staged pin, but a lost acknowledgment must never imply a pass.
-        _require(not pins or attempt["gate_exit_code"] is not None, "integrity_failure",
-                 "Cannot establish whether the original gate ran.")
-        return
+        # A migration imports a native export without evaluating a workspace
+        # gate. Later attempts in the same migrated workspace are ordinary runs.
+        if (not pins and _get_meta(conn)["migration_state"] == "completed"
+                and attempt["attempt_number"] == 1 and attempt["gate_exit_code"] is None):
+            return
+        # A legacy writer retained the decision in the gate event, before the
+        # transfer pin existed. The attempt's exit code alone is insufficient.
+        events = conn.execute(
+            """SELECT e.event_json FROM events e JOIN stages s USING(native_sequence)
+               WHERE s.attempt_id=? AND s.revision=? AND e.event_kind='qa.gate.evaluated.v1'""",
+            (attempt["attempt_id"], attempt["revision"]),
+        ).fetchall()
+        _require(len(events) == 1, "integrity_failure", "Cannot establish the original gate.")
+        event = validate_event(loads_strict(events[0]["event_json"]))
+        _require(event["subject_ref"] == attempt["subject_ref"]
+                 and event["native_operation_id"] == attempt["native_operation_id"]
+                 and len(event["artifact_refs"]) == 1, "integrity_failure", "Ambiguous legacy gate.")
+        pins["gate_sha256"] = event["artifact_refs"][0]
     _require(pins.get("export_sha256") == attempt["export_sha256"],
              "integrity_failure", "Staged export pin differs from acknowledgment.")
     gate = _read_pinned_gate(rdir, pins, attempt["gate_verdict"])
@@ -3912,6 +3925,8 @@ def run_workspace_attempt(
                 if rep_bytes is not None:
                     pins.append(("report_sha256", out_refs[1]))
                 pins.append(("gate_sha256", gate_ref) if gate_ref else ("gate_skipped", out_refs[0]))
+                _require(not _transfer_pins(conn, attempt), "integrity_failure",
+                         "A staged transfer already exists for this attempt.")
                 for kind, ref in pins:
                     _record_pin(conn, attempt_id=attempt["attempt_id"], revision=attempt["revision"],
                                 kind=kind, sha256=ref["sha256"], locator=ref["relative_path"])
