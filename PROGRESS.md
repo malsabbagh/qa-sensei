@@ -185,6 +185,14 @@ Implemented over the existing native `oracle-preview` / `oracle-freeze` / `bind`
 - **Local installed-wheel + unpacked-sdist verification (CPython 3.14, macOS arm64, `manager-sensei` absent, `jsonschema>=4.18,<5`):** `tools/test_verify_merge_approvals.py` 10 OK; `test_qasensei.py` 27 OK; `tests/test_*.py` 175 total (`skipped=3` opt-in real Docker/Browser checks; `test_formal_lane.py` isolated-mode import fixed after run and re-verified separately).
 - **Known limits:** `cost_usd` is `null` (unknown) for local Ollama inference; `container-service/1` and `browser-journey/1` remain qualified on `linux/amd64` only (skipped on macOS arm64, not claimed passed); `#63` remains open for live authorized Daybreak binary/service execution and external hosted provider boundary qualification.
 
+## Delivery integrity (#62)
+
+The [standalone title pilot](docs/delivery-integrity.md) uses the same frozen
+expectations for an original build, faulty candidates, a clean candidate and a
+separate local landing. It records an observed side effect, a real untracked
+file outside runtime coverage, a skipped check, unavailable evidence and
+independent offline replay. Joint acceptance remains with the other products.
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

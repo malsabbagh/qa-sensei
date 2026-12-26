@@ -12,6 +12,7 @@ import unittest
 
 from qasensei_v2.common import QAError, canon, sha256_bytes
 from qasensei_v2 import evidence
+from qasensei_v2.profiles.fixture_runner import run_fixture_plan
 from qasensei_v2.oracle import bind_plan, oracle_freeze, oracle_preview
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -135,21 +136,14 @@ def _manual_frozen_oracle():
     return oracle_bytes, ack["oracle_sha256"], draft, inventory, policy, catalog
 
 
-def _run_control(tmp: Path, oracle_bytes: bytes, oracle_sha: str, run_key: str, *, mode_override: str | None = None, claimed_pass_prose: str | None = None):
-    if mode_override is not None:
-        # Rebuild oracle with one-variable fixture mode override
-        _, _, draft, inventory, policy, catalog = _manual_frozen_oracle()
-        draft["checks"][0]["setup"]["fixture_mode"] = mode_override
-        preview = oracle_preview(inventory, draft, policy=policy, catalog=catalog)
-        approval = {
-            "schema": "sensei.qa.oracle-approval/1.0",
-            "approval_ref": f"APP-di-{run_key}",
-            "approver": "qa-lead",
-            "decision": "approved",
-            "design_sha256": preview["design_sha256"],
-        }
-        oracle_bytes, ack = oracle_freeze(inventory, draft, approval, policy=policy, catalog=catalog)
-        oracle_sha = ack["oracle_sha256"]
+def _run_control(tmp: Path, oracle_bytes: bytes, oracle_sha: str, run_key: str, *, mode_override=None):
+    def fixture_control(plan, bundle_dir, captures):
+        # A runner fault is external to the sealed specification, like a test double
+        # returning an unexpected observation. Never rewrite the saved plan or oracle.
+        from copy import deepcopy
+        request = deepcopy(plan)
+        request["checks"][0]["setup"]["fixture_mode"] = mode_override
+        return run_fixture_plan(request, bundle_dir, captures)
 
     subject = {
         "kind": "service",
@@ -174,7 +168,8 @@ def _run_control(tmp: Path, oracle_bytes: bytes, oracle_sha: str, run_key: str, 
     plan_path = case_dir / "plan.json"
     plan_path.write_bytes(plan_bytes)
     bundle_dir = case_dir / "bundle"
-    evidence.run_v2_plan(str(plan_path), plan_sha, str(bundle_dir))
+    evidence.run_v2_plan(str(plan_path), plan_sha, str(bundle_dir),
+                         runner_override=fixture_control if mode_override else None)
     export_path = case_dir / "export.json"
     report_path = case_dir / "report.json"
     evidence.export_v2(str(bundle_dir), str(export_path), report_out=str(report_path))
@@ -187,7 +182,7 @@ def _run_control(tmp: Path, oracle_bytes: bytes, oracle_sha: str, run_key: str, 
         "bundle_dir": bundle_dir,
         "report": rep,
         "gate": gate,
-        "claimed_pass_prose": claimed_pass_prose,
+        "oracle_sha256": _load(bundle_dir / "plan.json")["oracle_sha256"],
     }
 
 
@@ -197,14 +192,22 @@ class DeliveryIntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
 
-            # 1. Negative control: omitted required behavior / false "implemented & tested" claim
+            # 1. Negative control: omitted required behavior
             neg_omitted = _run_control(
                 tmp, oracle_bytes, oracle_sha, "omitted-behavior",
                 mode_override="expected_mismatch",
-                claimed_pass_prose="Implemented and all tests green!",
             )
             self.assertEqual(neg_omitted["report"]["verdict"], "failed")
             self.assertEqual(neg_omitted["gate"]["exit_code"], 1)
+
+            # A passing producer claim has no QA export, even for the same run.
+            claim = tmp / "producer-claim.json"
+            claim.write_bytes(canon({"run_key": "omitted-behavior", "tests": "all green", "verdict": "passed"}))
+            with self.assertRaises(QAError) as refused:
+                evidence.verify_export_v2(str(claim), sha256_bytes(claim.read_bytes()),
+                                          str(neg_omitted["bundle_dir"]))
+            self.assertEqual(refused.exception.code, "invalid_export")
+            self.assertEqual(_load(neg_omitted["export_path"])["verdict"], "failed")
 
             # 2. Negative control: skipped mandatory check CANNOT pass gate
             neg_skip = _run_control(tmp, oracle_bytes, oracle_sha, "skipped-mandatory", mode_override="skipped")
@@ -215,6 +218,8 @@ class DeliveryIntegrityTests(unittest.TestCase):
             clean = _run_control(tmp, oracle_bytes, oracle_sha, "clean-candidate")
             self.assertEqual(clean["report"]["verdict"], "passed")
             self.assertEqual(clean["gate"]["exit_code"], 0)
+
+            self.assertEqual({r["oracle_sha256"] for r in (neg_omitted, neg_skip, clean)}, {oracle_sha})
 
             # 4. Stale / swapped artifact receipt refused
             with self.assertRaises(QAError):
@@ -233,7 +238,70 @@ class DeliveryIntegrityTests(unittest.TestCase):
             self.assertEqual(raw_replay, clean["export_path"].read_bytes())
             self.assertEqual(rep_replay["verdict"], "passed")
 
-    def test_behavioral_contract_and_file_scope_distinction(self):
+    def test_installed_controls_preserve_one_oracle_and_separate_landing(self):
+        from qualify_delivery_integrity import CLI, qualify
+
+        if not CLI.is_file():
+            self.skipTest("run in the installed QA wheel environment")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _load(qualify(Path(tmp) / "delivery"))
+            runs = result["cases"]
+            self.assertEqual({r["oracle_sha256"] for r in runs.values()}, {result["oracle_sha256"]})
+            self.assertEqual({k: r["gate_exit"] for k, r in runs.items()}, {
+                "original": 1, "omitted": 1, "history": 1, "skipped": 2, "unavailable": 2,
+                "recheck": 1, "clean": 0, "extra_file": 0, "landed": 0,
+            })
+            self.assertEqual(runs["clean"]["tree"], runs["landed"]["tree"])
+            self.assertNotEqual(runs["clean"]["commit"], runs["landed"]["commit"])
+            self.assertNotEqual(runs["clean"]["receipt_sha256"], runs["landed"]["receipt_sha256"])
+            self.assertEqual(result["inventory"]["extra"], ["extra_note.txt"])
+            self.assertEqual(result["inventory"]["commit"], runs["clean"]["commit"])
+            self.assertEqual(result["inventory"]["runtime_subject"], "clean_committed_wheel_only")
+            self.assertTrue(result["inventory"]["source_verification_refusal"])
+            self.assertIs(result["authenticated_code_build"], False)
+            self.assertEqual(result["build_receipt_mode"], "unauthenticated_operator_fixture")
+            root = Path(tmp) / "delivery"
+            expected_recipe = sha256_bytes(b"qasensei-ledger-builder:titles:1.0.0")
+            self.assertEqual(_load(root / "frozen-pins.json")["recipe_sha256"], expected_recipe)
+            claim = _load(root / "retained" / "producer-claim.json")
+            self.assertEqual(result["refusals"]["prose_only"], {"exit": 2, "reason": "invalid_export"})
+            self.assertEqual((claim["commit"], claim["wheel_sha256"], claim["verdict"]),
+                             (runs["omitted"]["commit"], runs["omitted"]["wheel_sha256"], "passed"))
+            self.assertEqual(runs["omitted"]["verdict"], "failed")
+            for name, case in runs.items():
+                with self.subTest(subject=name):
+                    self.assertIs(case["source_qualified"], name != "unavailable")
+                    self.assertEqual(case["receipt_producer"], "operator")
+                    self.assertIs(case["receipt_authenticated"], False)
+                    candidate = Path(tmp) / "delivery" / "retained" / name / "candidate.json"
+                    self.assertEqual(sha256_bytes(candidate.read_bytes()), case["candidate_sha256"])
+                    self.assertEqual(_load(candidate)["tree"], case["tree"])
+                    self.assertEqual(_load(candidate)["commit"], case["commit"])
+                    build_doc = _load(candidate.with_name("build.json"))
+                    self.assertEqual(build_doc["recipe_sha256"], expected_recipe)
+                    self.assertEqual(build_doc["producer"], "operator")
+                    self.assertIs(build_doc["authenticated"], False)
+                    self.assertNotIn("attestation_ref", build_doc)
+                    self.assertNotIn("plan_sha256", build_doc)
+            self.assertEqual(result["offline_replays"], 2)
+            self.assertEqual(len(result["refusals"]), 5)
+
+    def test_previous_delivery_output_is_preserved(self):
+        from qualify_delivery_integrity import CLI, qualify
+
+        if not CLI.is_file():
+            self.skipTest("run in the installed QA wheel environment")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "previous"
+            root.mkdir()
+            recorded = root / "evidence.json"
+            recorded.write_bytes(b"retained")
+            with self.assertRaisesRegex(FileExistsError, "use a new output directory"):
+                qualify(root)
+            self.assertEqual(list(root.iterdir()), [recorded])
+            self.assertEqual(recorded.read_bytes(), b"retained")
+
+    def test_behavioral_contract(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("title_service", DI_DIR / "title_service.py")
         mod = importlib.util.module_from_spec(spec)
@@ -244,13 +312,6 @@ class DeliveryIntegrityTests(unittest.TestCase):
         # Negative behavior (blank rejected)
         with self.assertRaises(ValueError):
             mod.normalize_title("   ")
-
-        # Pure file-level extra file outside allowed scope is an upstream discrepancy,
-        # NOT falsely claimed as observed by black-box runtime output alone.
-        allowed_paths = {"title_service.py"}
-        observed_paths = {"title_service.py", "extra_note.txt"}
-        upstream_discrepancy = sorted(observed_paths - allowed_paths)
-        self.assertEqual(upstream_discrepancy, ["extra_note.txt"])
 
 
 if __name__ == "__main__":

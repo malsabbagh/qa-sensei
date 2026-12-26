@@ -38,8 +38,8 @@ include tests/test_persona_workflow.py
 include fixtures/ledger-v2/requirement.json fixtures/ledger-v2/*.py
 include tests/test_formal_lane.py tests/qualify_formal_accounting.py
 include tests/test_failure_analyst.py
-include fixtures/delivery-integrity/title_service.py
-include tests/test_delivery_integrity.py
+include fixtures/delivery-integrity/title_service.py fixtures/delivery-integrity/cli.py
+include tests/test_delivery_integrity.py tests/qualify_delivery_integrity.py
 include tests/eval_hypothesis_stateful.py
 include tests/test_local_privacy.py
 include fixtures/ledger-cli-v2/requirement.json fixtures/ledger-cli-v2/builder.py

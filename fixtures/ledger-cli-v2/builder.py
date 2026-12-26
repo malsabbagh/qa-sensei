@@ -214,7 +214,6 @@ def build_ledger_git_repo_and_wheel(
     """Create a clean Git repo, build its deterministic wheel, and return verified lineage metadata."""
     import os
     import subprocess
-    from datetime import datetime, timezone
 
     rpath = Path(repo_dir).resolve()
     rpath.mkdir(parents=True, exist_ok=True)
@@ -249,8 +248,43 @@ def build_ledger_git_repo_and_wheel(
     _git("add", ".")
     msg = commit_message or f"ledger-cli {variant} {version} ({operation_id})"
     _git("commit", "-m", msg)
+    return build_committed_wheel(
+        rpath, dist_dir, base_commit=base_commit, env=env, dist_name=dist_name, version=version,
+        variant=variant, operation_id=operation_id, scope=scope, stage=stage, repo_label=repo_label,
+    )
+
+
+def build_committed_wheel(
+    rpath, dist_dir, *, base_commit, env, dist_name, version, variant, operation_id, scope, stage, repo_label,
+    producer="code-sensei", authenticated=True,
+):
+    """Package the two committed modules from a clean disposable fixture repository."""
+    import subprocess
+    from datetime import datetime, timezone
+
+    # Match the canonical checkout name used by verify_source_candidate.
+    rpath = Path(rpath).resolve()
+    norm_name = _normalize_dist_name(dist_name)
+    if norm_name not in ("ledger_cli", "titles_cli"):
+        raise ValueError(f"unsupported fixture package name: {dist_name!r}")
+    if not isinstance(repo_label, str) or not repo_label.strip():
+        raise ValueError("repo_label must be a non-empty string")
+    if producer not in ("code-sensei", "operator"):
+        raise ValueError(f"unsupported fixture producer: {producer!r}")
+    if not isinstance(authenticated, bool):
+        raise ValueError("authenticated must be a bool")
+
+    def _git(*args):
+        return subprocess.check_output(["git", "-C", str(rpath), *args], env=env, text=True).strip()
+
+    if _git("status", "--porcelain"):
+        raise ValueError("fixture checkout must be clean")
     commit_sha = _git("rev-parse", "HEAD")
     tree_sha = _git("rev-parse", "HEAD^{tree}")
+    subprocess.run(
+        ["git", "-C", str(rpath), "merge-base", "--is-ancestor", base_commit, commit_sha],
+        env=env, check=True,
+    )
     diff_bytes = subprocess.check_output(["git", "-C", str(rpath), "diff", base_commit, commit_sha], env=env)
     diff_sha = hashlib.sha256(diff_bytes).hexdigest()
 
@@ -296,10 +330,9 @@ def build_ledger_git_repo_and_wheel(
 
     build_receipt = {
         "schema": "sensei.code.build-receipt/1.0",
-        "producer": "code-sensei",
+        "producer": producer,
         "receipt_id": f"build-{operation_id}-{commit_sha[:8]}",
         "operation_id": operation_id,
-        "plan_sha256": hashlib.sha256(f"plan:{operation_id}:{commit_sha}".encode("utf-8")).hexdigest(),
         "revision": commit_sha,
         "scope": scope,
         "stage": stage,
@@ -317,16 +350,26 @@ def build_ledger_git_repo_and_wheel(
         "digest_algorithm": "sha256",
         "digest_scope": "wheel_archive",
         "output_sha256": wheel_sha,
-        "authenticated": True,
-        "attestation_ref": f"attest:{operation_id}:{wheel_sha[:12]}",
         "created_at": created_at,
     }
-    trusted_policy = {
-        "trusted_producers": ["code-sensei"],
-        "trusted_builders": [builder_id],
-        "allowed_attestation_prefixes": ["attest:"],
-        "require_authenticated": True,
-    }
+    if authenticated:
+        build_receipt["plan_sha256"] = hashlib.sha256(f"plan:{operation_id}:{commit_sha}".encode("utf-8")).hexdigest()
+        build_receipt["authenticated"] = True
+        build_receipt["attestation_ref"] = f"attest:{operation_id}:{wheel_sha[:12]}"
+        trusted_policy = {
+            "trusted_producers": [producer],
+            "trusted_builders": [builder_id],
+            "allowed_attestation_prefixes": ["attest:"],
+            "require_authenticated": True,
+        }
+    else:
+        build_receipt["authenticated"] = False
+        trusted_policy = {
+            "trusted_producers": [producer],
+            "trusted_builders": [builder_id],
+            "allowed_attestation_prefixes": [],
+            "require_authenticated": False,
+        }
     expected_subject = {
         "repository": str(rpath),
         "base_commit": base_commit,
