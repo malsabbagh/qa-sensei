@@ -1,33 +1,48 @@
-# Delivery Integrity Qualification (#62)
+# Delivery integrity qualification (#62)
 
-QA-Sensei proves **what the exact candidate actually does**, independent of
-producer completion prose. This document summarizes the standalone controls
-under `fixtures/delivery-integrity/`, `tests/test_delivery_integrity.py`, and
-`tests/eval_hypothesis_stateful.py`.
+Run from an unpacked QA source distribution with its matching wheel installed
+in a fresh environment that has Git and no ManagerSensei. Use a new, private
+output directory outside the source tree.
 
-## Controls exercised
+```sh
+python -I tests/qualify_delivery_integrity.py --out "$HOME/qa-title-pilot"
+python -I -m unittest discover -s tests -p test_delivery_integrity.py -v
+```
 
-- **Manually frozen oracle (no model planner required):** freezes expected
-  behavior (`trim blank titles`, `preserve valid titles`, no unapproved side
-  effects) before inspecting any candidate.
-- **Omitted required behavior + false completion claim:** exits with verdict
-  `failed` (gate exit `1`) despite prose claiming "implemented and tested".
-- **Skipped mandatory check:** exits with verdict `incomplete` (gate exit `2`)
-  — never satisfies a mandatory criterion.
-- **Stale / swapped receipt:** `verify-export` refuses mismatched pinned
-  export digests.
-- **Extra harmless out-of-scope file (`extra_note.txt`):** explicitly
-  distinguished as an upstream file-level discrepancy rather than claiming
-  exhaustive diff inspection inside black-box QA.
-- **Re-run negative control before positive verdict:** clean candidate is only
-  accepted after confirming the frozen negative controls fail/hold.
-- **Exact offline replay:** zero redispatch and byte-identical `export.json`.
+The manual pilot freezes one oracle before creating any candidate or reading
+a producer claim. It uses the public `oracle-preview`, `oracle-freeze`, `bind`,
+`run`, `report`, `export`, `verify-export` and `gate --require-lineage` commands.
+The bounded permission, approval and operator build receipts are local test
+data. A real Code build receipt, external inventory check and Manager acceptance
+remain separate duties.
 
-## Optional Hypothesis stateful evaluation
+Each run compares the build’s commit, tree and diff with the clean Git source
+before and after dispatch. Offline verification checks the saved candidate
+against the plan and receipt. The unavailable wheel remains unqualified.
+For the file-only control, a second checkout at the same commit contains the
+extra file. QA executes the previously built wheel from the clean checkout.
+The separate inventory detects the extra file outside runtime coverage.
 
-`tests/eval_hypothesis_stateful.py` evaluates randomized
-`approve → bind → run → skip/swap → replay` sequences with a deterministic
-seeded stdlib runner (no required external dependency) and detects whether
-optional `hypothesis` is installed. Basic qualification runs without
-Hypothesis. Stateful sequence checks complement — and never replace — fixed
-behavioral controls and real artifact execution.
+| Subject or input | Required observation | Gate or refusal |
+| --- | --- | --- |
+| Original and missing-rejection candidate | Blank input is accepted even though the process exits zero | Failed, 1 |
+| Candidate that saves titles | A separate process sees a title after normalization | Failed, 1 |
+| “All green” claim for the missing-rejection candidate | Claim alone has no QA export. Authentic evidence still fails. | Refused, 2 |
+| Skipped mandatory rejection | The test adapter omits dispatch of that row before the installed runner executes the other checks | Incomplete, 2 |
+| Unavailable wheel | Preflight refuses dispatch and records every row as not run | Incomplete, 2 |
+| Repeated missing-rejection control | The same check must fail again before accepting the clean candidate | Failed, 1 |
+| Clean candidate | Blank rejected, inner spaces preserved, empty history | Passed, 0 |
+| Same wheel with an untracked note in its checkout | The Git inventory records a discrepancy outside the permitted path. Runtime observations are unchanged. | Runtime passed, 0 |
+| Local merge commit | A new build and observation on the merged tree verify the same product bytes | Passed, 0 |
+| Wrong export digest, wheel pin, build receipt or pre-merge receipt supplied for landing | Independent verification rejects each substitution | Refused, 2 |
+
+The `retained` directory contains the public-format evidence. Keep
+`retained-pins.json` separately. The pilot moves the producer out of reach
+before verifying each retained export and gate twice. It checks the exact export
+bytes and every retained file digest and modification time. Review
+`qualification.json` for per-case identities, observed values, gate codes and
+the limits of this local synthetic exercise. File inventory is a narrow fixture
+control. The runtime checks cannot determine exhaustive source scope.
+
+The optional stateful experiment is separate. The delivered wheel, pilot and
+fixed controls require no Hypothesis installation or model calls.

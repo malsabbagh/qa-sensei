@@ -214,7 +214,6 @@ def build_ledger_git_repo_and_wheel(
     """Create a clean Git repo, build its deterministic wheel, and return verified lineage metadata."""
     import os
     import subprocess
-    from datetime import datetime, timezone
 
     rpath = Path(repo_dir).resolve()
     rpath.mkdir(parents=True, exist_ok=True)
@@ -249,6 +248,26 @@ def build_ledger_git_repo_and_wheel(
     _git("add", ".")
     msg = commit_message or f"ledger-cli {variant} {version} ({operation_id})"
     _git("commit", "-m", msg)
+    return build_committed_wheel(
+        rpath, dist_dir, base_commit=base_commit, env=env, dist_name=dist_name, version=version,
+        variant=variant, operation_id=operation_id, scope=scope, stage=stage, repo_label=repo_label,
+    )
+
+
+def build_committed_wheel(
+    rpath, dist_dir, *, base_commit, env, dist_name, version, variant, operation_id, scope, stage, repo_label
+):
+    """Package the two committed modules from a disposable CLI repository."""
+    import subprocess
+    from datetime import datetime, timezone
+
+    # Match the canonical checkout name used by verify_source_candidate.
+    rpath = Path(rpath).resolve()
+    norm_name = _normalize_dist_name(dist_name)
+
+    def _git(*args):
+        return subprocess.check_output(["git", "-C", str(rpath), *args], env=env, text=True).strip()
+
     commit_sha = _git("rev-parse", "HEAD")
     tree_sha = _git("rev-parse", "HEAD^{tree}")
     diff_bytes = subprocess.check_output(["git", "-C", str(rpath), "diff", base_commit, commit_sha], env=env)
