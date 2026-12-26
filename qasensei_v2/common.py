@@ -48,6 +48,19 @@ class QAError(Exception):
         self.details = details or {}
 
 
+def check_prerequisites(check):
+    """Return all predecessor IDs for a frozen check or its bound representation."""
+    deps = check.get("depends_on", [])
+    inputs = check.get("inputs", [])
+    if (not isinstance(deps, list) or not isinstance(inputs, list)
+            or any(not isinstance(item, dict) for item in inputs)):
+        raise QAError("invalid check dependency declarations", code="invalid_dependency")
+    ids = [*deps, *(item.get("source_check_id") for item in inputs)]
+    if any(not isinstance(cid, str) or not cid for cid in ids):
+        raise QAError("invalid prerequisite check ID", code="invalid_dependency")
+    return set(ids)
+
+
 def now_iso():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 

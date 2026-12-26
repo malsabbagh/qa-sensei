@@ -24,6 +24,7 @@ from .common import (
     canon,
     canon_no_lf,
     check_path_no_symlink,
+    check_prerequisites,
     counts_of,
     ensure_dir_0700,
     fp,
@@ -161,6 +162,18 @@ def _normalize_plan_checks(plan):
             code="limit_exceeded",
             details={"count": len(checks), "limit": MAX_CHECKS},
         )
+    # A retained plan may predate dependency-aware binding. Do not reorder a
+    # pinned plan or treat a premature observation as evidence on replay.
+    seen = set()
+    for item in checks:
+        if not isinstance(item, dict):
+            raise QAError("invalid plan check", code="invalid_plan")
+        cid = item.get("id") or item.get("check_id")
+        if not isinstance(cid, str) or not cid or cid in seen:
+            raise QAError("missing or duplicate plan check ID", code="invalid_plan")
+        if not check_prerequisites(item) <= seen:
+            raise QAError(f"unsatisfied prerequisite for {cid}", code="invalid_dependency_order")
+        seen.add(cid)
     return checks
 
 

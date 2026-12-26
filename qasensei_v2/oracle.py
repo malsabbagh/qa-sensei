@@ -23,6 +23,7 @@ from .common import (
     canon,
     canon_no_lf,
     check_path_no_symlink,
+    check_prerequisites,
     fp,
     is_int,
     loads_strict,
@@ -837,9 +838,13 @@ def _validate_checks(
                 if not isinstance(digest, str) or not S64.fullmatch(digest):
                     _add_refusal(refusals, "invalid_digest", f"invalid fixture hash for {rel!r}", chk_id)
 
-        depends_on = chk.get("depends_on", [])
-        if not isinstance(depends_on, list) or not all(_is_valid_id(d) for d in depends_on):
-            _add_refusal(refusals, "invalid_dependency", "depends_on must be a list of check IDs", chk_id)
+        try:
+            prerequisites = check_prerequisites(chk)
+        except QAError as exc:
+            _add_refusal(refusals, exc.code, str(exc), chk_id)
+        else:
+            if not all(_is_valid_id(dep) for dep in prerequisites):
+                _add_refusal(refusals, "invalid_dependency", "invalid prerequisite check ID", chk_id)
 
         host_path = _contains_host_path(chk)
         if host_path is not None:
@@ -857,6 +862,8 @@ def _validate_checks(
     output_registry: dict[tuple[str, str], dict] = {}
     for chk_id, chk in sorted(checks_map.items()):
         for dep in chk.get("depends_on", []) if isinstance(chk.get("depends_on"), list) else []:
+            if not _is_valid_id(dep):
+                continue  # Already refused above.
             if dep not in checks_map:
                 _add_refusal(refusals, "missing_reference", f"missing dependency check_id: {dep}", chk_id)
             else:
@@ -900,6 +907,8 @@ def _validate_checks(
                     continue
                 src_chk = inp.get("source_check_id")
                 slot_name = inp["name"]
+                if not _is_valid_id(src_chk):
+                    continue  # Already refused above.
                 if src_chk not in checks_map:
                     _add_refusal(
                         refusals,
@@ -1290,9 +1299,13 @@ def oracle_preview(inventory, draft, policy=None, catalog=None) -> dict:
                         )
                     else:
                         chk = checks_map[chk_id]
-                        for inp in chk.get("inputs", []) if isinstance(chk.get("inputs"), list) else []:
-                            src_chk = inp.get("source_check_id") if isinstance(inp, dict) else None
-                            if src_chk and src_chk not in obl_check_set:
+                        try:
+                            prerequisites = check_prerequisites(chk)
+                        except QAError:
+                            # Malformed declarations are reported by _validate_checks.
+                            continue
+                        for src_chk in sorted(prerequisites):
+                            if src_chk not in obl_check_set:
                                 _add_refusal(
                                     refusals,
                                     "missing_reference",
@@ -1752,6 +1765,25 @@ def _is_pre_merge_proof_ref(value) -> bool:
     return False
 
 
+def _execution_order(selected):
+    """Topologically order approved checks, breaking ties by the existing ID order."""
+    by_id = {item["check_id"]: item for item in selected}
+    if len(by_id) != len(selected):
+        raise QAError("duplicate check in obligation", code="duplicate_id")
+    pending = {cid: check_prerequisites(item) for cid, item in by_id.items()}
+    for cid, deps in pending.items():
+        if deps - by_id.keys():
+            raise QAError(f"missing prerequisite for {cid}", code="missing_reference")
+    while pending:
+        ready = min((cid for cid, deps in pending.items() if not deps), default=None)
+        if ready is None:
+            raise QAError("cyclic check dependencies", code="dependency_cycle")
+        yield by_id[ready]
+        del pending[ready]
+        for deps in pending.values():
+            deps.discard(ready)
+
+
 def bind_plan(
     oracle_bytes: bytes,
     oracle_sha256: str,
@@ -1996,7 +2028,7 @@ def bind_plan(
     rt_obj = runtime_profile if runtime_profile is not None else {}
     bound_checks = []
     merged_fixtures = {}
-    for chk in sorted(selected_checks, key=lambda c: c["check_id"]):
+    for chk in _execution_order(selected_checks):
         cid = chk["check_id"]
         fxs = chk.get("fixture_hashes") or {}
         merged_fixtures.update(fxs)
