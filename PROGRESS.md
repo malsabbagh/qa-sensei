@@ -2,6 +2,14 @@
 
 This is an alpha source component.
 
+## Planner budgets and completion
+
+[Planner budget controls](docs/staged-qa-planning.md#planner-budgets-and-completion)
+resolve independently of model selection. Offline fixtures cover whole-record
+batching, call and time limits, stop reasons, failure evidence, replayable
+receipts and the native design limits. No live provider qualification is
+claimed for these changes.
+
 ## Explicit model configuration
 
 [Planner routing](docs/staged-qa-planning.md#configure-model-routing) now

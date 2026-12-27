@@ -105,6 +105,28 @@ CLEANUP_STATUS = _choice(*CLEANUP_STATUSES)
 CAPTURE_STATUS = _choice(*CAPTURE_STATUSES)
 EXECUTION_STATUS = _choice("completed", "not_run")
 
+# Explicit output allowances are optional wire settings, independent of
+# local message/response bytes, protocol artifact size and deadlines.
+_BUDGET_FIELDS = {
+    "max_output_tokens": {"anyOf": [POS_INT, {"type": "null"}]},
+    "timeout_seconds": POS_INT,
+    "max_retries": {"type": "integer", "minimum": 0, "maximum": 3},
+    "max_calls": UINT,
+    "max_input_bytes": POS_INT,
+    "planning_headroom_bytes": UINT,
+    "max_response_bytes": POS_INT,
+    "deadline_seconds": POS_INT,
+    "max_total_calls": UINT,
+    "total_timeout_seconds": POS_INT,
+}
+_BUDGET_VALUES = _record(**{
+    key: {"anyOf": [spec, {"type": "null"}]}
+    if key in ("max_calls", "max_input_bytes", "deadline_seconds", "max_total_calls", "total_timeout_seconds")
+    else spec
+    for key, spec in _BUDGET_FIELDS.items()
+})
+
+
 DEFS_V2 = {
     "file": _record(path=REL, sha256=SHA, size=UINT),
     "counts": _record(**{status: UINT for status in OUTCOMES}),
@@ -845,9 +867,9 @@ DEFS_V2 = {
             "model": TEXT,
             "base_url": TEXT,
             "credential_env": NULLABLE_TEXT,
-            "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
-            "max_tokens": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 32768}, {"type": "null"}]},
-            "max_repair_attempts": {"type": "integer", "minimum": 0, "maximum": 3},
+            **_BUDGET_FIELDS,
+            "max_tokens": _BUDGET_FIELDS["max_output_tokens"],
+            "max_repair_attempts": _BUDGET_FIELDS["max_retries"],
             "reasoning": _choice("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
             "provider_options": {
                 "type": "object",
@@ -886,7 +908,14 @@ DEFS_V2 = {
                     "formal",
                     "failure-analysis",
                 ),
-                "additionalProperties": _ref("planner-route"),
+                "additionalProperties": {"anyOf": [
+                    _ref("planner-route"),
+                    {
+                        "type": "object", "minProperties": 1, "additionalProperties": False,
+                        "properties": {k: v for k, v in _BUDGET_FIELDS.items()
+                                       if k not in ("total_timeout_seconds", "max_total_calls")},
+                    },
+                ]},
             },
         },
         "required": ["schema", "default_route"],
@@ -927,6 +956,23 @@ DEFS_V2 = {
         status=_fixed("documented-contract-not-live-qualified"),
         reasoning_effort=_choice("none", "minimal", "low", "medium", "high", "xhigh", "max"),
     ),
+    "planner-budget-values": _BUDGET_VALUES,
+    "stage-execution": _record(
+        profile_sha256=SHA,
+        budget=_record(
+            requested=_with_optional(_record(), **_BUDGET_FIELDS),
+            effective=_ref("planner-budget-values"),
+            sources=_record(**dict.fromkeys(_BUDGET_FIELDS, TEXT)),
+            defaults=_ref("planner-budget-values"),
+            artifact_bytes=POS_INT,
+        ),
+        available_calls=UINT,
+        finish_reasons=_array(TEXT),
+        packet_digests=_array(SHA),
+        batch_digests=_array(SHA, 1),
+        result_digests=_array(SHA),
+        next_batch={"anyOf": [POS_INT, {"type": "null"}]},
+    ),
     "stage-route-receipt": _with_optional(
         _record(
             provider=TEXT,
@@ -939,6 +985,7 @@ DEFS_V2 = {
             mode=_choice("live", "replay", "mock"),
         ),
         reasoning=_ref("stage-reasoning-receipt"),
+        execution=_ref("stage-execution"),
     ),
     "stage-sanitization": _record(
         policy_id=TEXT,
@@ -972,28 +1019,34 @@ DEFS_V2 = {
         payload=OBJECT,
         status=_choice("ready", "blocked"),
     ),
-    "stage-output": _record(
-        schema=_fixed("sensei.qa.stage-output/1.0"),
-        stage=TEXT,
-        request_id=TEXT,
-        operation_id=TEXT,
-        attempt_id=TEXT,
-        subject=_ref("stage-subject"),
-        upstream=_array(_ref("stage-upstream-ref")),
-        parent_artifact_digest=NULLABLE_SHA,
-        projected_input_digest=SHA,
-        input_digest=SHA,
-        output_digest=SHA,
-        prompt_version=TEXT,
-        approved_methods=_array(_ref("stage-method-ref")),
-        route=_ref("stage-route-receipt"),
-        sanitization=_ref("stage-sanitization"),
-        status=_choice("completed", "hold", "clarification_required", "not_applicable", "failed"),
-        hold_reasons=_array(TEXT),
-        limitations=_array(TEXT),
-        payload_schema=TEXT,
-        payload=NULLABLE_OBJECT,
-        artifact_digest=SHA,
+    "stage-output": _with_optional(
+        _record(
+            schema=_fixed("sensei.qa.stage-output/1.0"),
+            stage=TEXT,
+            request_id=TEXT,
+            operation_id=TEXT,
+            attempt_id=TEXT,
+            subject=_ref("stage-subject"),
+            upstream=_array(_ref("stage-upstream-ref")),
+            parent_artifact_digest=NULLABLE_SHA,
+            projected_input_digest=SHA,
+            input_digest=SHA,
+            output_digest=SHA,
+            prompt_version=TEXT,
+            approved_methods=_array(_ref("stage-method-ref")),
+            route=_ref("stage-route-receipt"),
+            sanitization=_ref("stage-sanitization"),
+            status=_choice("completed", "hold", "clarification_required", "not_applicable", "failed"),
+            hold_reasons=_array(TEXT),
+            limitations=_array(TEXT),
+            payload_schema=TEXT,
+            payload=NULLABLE_OBJECT,
+            artifact_digest=SHA,
+        ),
+        advisory_only=_fixed(True),
+        verdict_mutated=_fixed(False),
+        native_verdict=TEXT,
+        export_digest=SHA,
     ),
     # Acceptance Analyst (#55):
     "acceptance-criterion": _record(

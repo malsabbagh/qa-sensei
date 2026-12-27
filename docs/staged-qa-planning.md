@@ -74,6 +74,87 @@ it is for the Review child. `.sensei.yml` is the higher-priority shared
 routing configuration, not a replacement for QA's native planner policies
 or Review-specific review policies.
 
+### Planner budgets and completion
+
+Each operational field follows the routing precedence above independently.
+Changing a model or provider leaves explicit budgets in place. For example,
+the following repository configuration supplies budgets for a separately
+selected route. It cannot activate a provider or an optional stage.
+
+```yaml
+schema: 1
+llm:
+  tools:
+    qa:
+      default:
+        max_output_tokens: 517
+        timeout_seconds: 200
+        max_retries: 0
+      stages:
+        verification:
+          max_calls: 2
+          max_input_bytes: 65536
+          planning_headroom_bytes: 2048
+```
+
+Use `qa-sensei planner-validate-config --stage verification --allow-missing-credentials`
+or `qa-sensei workflow-explain` for a zero-call inspection. The route's
+`budget` reports `requested`, `effective`, `sources`, `defaults` and the
+fixed artifact size. For instance, `--max-output-tokens 517` wins over
+`SENSEI_QA_VERIFICATION_MAX_OUTPUT_TOKENS`, `SENSEI_QA_MAX_OUTPUT_TOKENS`
+and `SENSEI_MAX_OUTPUT_TOKENS`. Use the same spelling conversions for
+the other controls and for registered `advice-*` stages. Native JSON
+also accepts `max_tokens` and `max_repair_attempts`. Conflicting aliases
+are rejected. An explicit JSON or YAML null for `max_output_tokens`
+omits the wire setting.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `max_output_tokens` | omitted | Optional positive wire allowance. Ollama receives `options.num_predict`, the first-party Chat adapter receives `max_completion_tokens` and other compatible endpoints receive `max_tokens`. No guessed context length or universal 32,768-token ceiling. |
+| `timeout_seconds` | 60 | Positive per-request timeout in the runtime's supported range. A shorter remaining deadline takes priority. |
+| `max_retries` | 1 | Zero to three fresh validation repairs shared across batches. No retries for transport errors, explicit incomplete responses, empty results or exhausted capacity. |
+| `max_calls` | 1 + allowed repairs | Stage ceiling including initial requests and repairs. A second initial batch needs explicit capacity. Zero blocks dispatch. |
+| `deadline_seconds` | unset | Stage deadline covering all batches and repairs. |
+| `max_input_bytes` | unset | Maximum UTF-8 bytes of the canonical message array. Checked again after sanitization. This measures local message size, independent of the provider's tokenizer. |
+| `planning_headroom_bytes` | 0 | Space reserved within `max_input_bytes` on initial requests for a possible repair diagnostic. |
+| `max_response_bytes` | 1 MiB | Local limit on the complete HTTP response, including the protocol wrapper. |
+| `max_total_calls` | unset | Aggregate call ceiling for this workflow invocation. A required stage takes priority over optional advice. Verified reuse costs zero new calls. |
+| `total_timeout_seconds` | unset | Aggregate deadline for this workflow invocation. Late responses cannot complete a stage. |
+
+Aggregate fields apply at invocation, QA or global scope. All other
+fields can also be scoped to a stage. The CLI operates on whole seconds.
+A socket timeout can delay returning a deadline hold if a read is already
+blocked. No runtime profile can guarantee a provider will accept an allowance.
+
+When configured message space is tight, acceptance partitions whole
+requirements, verification partitions whole criteria and failure analysis
+partitions complete failed records. Shared context accompanies every part.
+These stages preflight initial requests and reserve capacity for later parts
+before using a repair. An indivisible record or insufficient allowance
+produces a hold. The planner validates each part and the joined result.
+A completed inventory fits 64 criteria. Verification checks and pre-merge
+scenarios share 32 primary slots. Landed checks have their own 32 slots.
+The optional oracle `policy.limits.design_bytes` applies to each canonical
+inventory and draft before freeze. The hard reader limit still applies to
+the original file.
+
+New receipts bind the exact route profile, budgets, packet digests, ordered
+batch and validated result digests, finish reasons, and the first unfinished
+batch (`next_batch`, one-based). The planner continues to the next part
+only after the current result validates. A partial result stays on hold.
+The index identifies missing coverage for inspection and does not authorize
+a paid replay. An interrupted provider response or an incomplete batch
+cannot be retried by resuming the same live operation. Inspect the hold
+before starting a new operation. Older receipts still replay offline.
+
+A provider-reported length stop, explicit incomplete status, refusal or
+empty response cannot produce completion, even if the content parses.
+A provider that omits the stop field is recorded as `unspecified`. Valid
+empty findings remain distinct from no output. The canonical stage file
+including its newline must fit 1 MiB. If a validated payload exceeds that
+limit, the receipt records a hold with its byte count and digest. An
+oversized metadata record is refused before writing.
+
 ### Defaults shipped in this checkout
 
 The versioned [`.sensei.yml`](../.sensei.yml) selects the

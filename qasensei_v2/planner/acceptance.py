@@ -11,7 +11,8 @@ from copy import deepcopy
 import re
 from typing import Any, Callable
 
-from ..common import QAError, S64, is_int, normalized_sha
+from ..common import MAX_CRITERIA, QAError, S64, is_int, normalized_sha
+from .batches import BatchPolicy
 from .envelope import (
     STAGE_INPUT_SCHEMAS,
     build_stage_input,
@@ -93,6 +94,7 @@ _INDEPENDENCE_KEYS = frozenset({
 
 SYSTEM_PROMPT = (
     "You are the independent QA Acceptance Analyst. "
+    f"Use at most {MAX_CRITERIA} criteria. Group related requirements without dropping any coverage. "
     "From authoritative requirements, user outcomes, scope, policy constraints, and clarifications only, "
     "return ONLY a single JSON object with EXACTLY these top-level keys:\n"
     "{\n"
@@ -220,6 +222,9 @@ def validate_acceptance_plan(
     if not isinstance(criteria, list) or not criteria:
         raise QAError("criteria must be a nonempty list", code="invalid_acceptance_plan")
 
+    if len(criteria) > MAX_CRITERIA:
+        raise QAError(f"{len(criteria)} criteria exceed inventory capacity {MAX_CRITERIA}",
+                      code="plan_capacity_exceeded")
     req_map = {r["id"]: r for r in projected["requirements"]}
     story_tokens = _domain_tokens(
         " ".join(
@@ -358,6 +363,25 @@ def is_descendant_valid(
     )
 
 
+def _combine_acceptance(parts: list[dict]) -> dict:
+    first = parts[0]
+    if any(part["revision"] != first["revision"] for part in parts):
+        raise QAError("acceptance batches disagree on revision", code="invalid_acceptance_plan")
+    statements = [part["independence_statement"] for part in parts]
+    return {
+        **first,
+        "criteria": [c for part in parts for c in part["criteria"]],
+        "scope_exclusions": list(dict.fromkeys(item for part in parts for item in part["scope_exclusions"])),
+        "unresolved_questions": [q for part in parts for q in part["unresolved_questions"]],
+        "ambiguity_status": ("clarification_required" if any(
+            p["ambiguity_status"] == "clarification_required" for p in parts) else "clear"),
+        "independence_statement": {
+            "isolated_from_candidate": all(s["isolated_from_candidate"] for s in statements),
+            "limitations": [item for statement in statements for item in statement["limitations"]],
+        },
+    }
+
+
 def run_acceptance_stage(
     *,
     request_id: str,
@@ -418,6 +442,12 @@ def run_acceptance_stage(
             min_revision=min_rev,
         )
 
+    def _validate_part(candidate: dict, part: dict) -> dict:
+        return validate_acceptance_plan(
+            candidate, {**story_input, "requirements": part["requirements"]},
+            expected_prior_revision_digest=prior_digest, min_revision=min_rev,
+        )
+
     out = call_stage_model(
         stage="acceptance",
         request_id=request_id,
@@ -430,6 +460,11 @@ def run_acceptance_stage(
         payload_schema=ACCEPTANCE_PLAN_SCHEMA,
         prompt_version=eff_prompt_ver,
         validator=_validator,
+        batching=BatchPolicy(
+            ("requirements",), _combine_acceptance, _validate_part, MAX_CRITERIA,
+            " This is a subset. Derive unique criterion and question IDs from the requirement IDs.",
+            output_field="criteria",
+        ),
         upstream=extra_upstream,
         parent_artifact_digest=prior_digest,
         approved_methods=approved_methods,

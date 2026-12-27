@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 from typing import Any, Callable, Mapping
 
 from ..common import (
@@ -63,6 +64,7 @@ from .repository_routing import check_stage_ids
 from .routing import (
     _MODEL_RE,
     _normalize_route,
+    route_identity,
     resolve_stage_route,
     validate_planner_config,
 )
@@ -342,18 +344,6 @@ def _available_ports_before(builtin_stage: str) -> frozenset[str]:
     return frozenset(ports)
 
 
-def _route_identity(route: dict) -> dict:
-    identity = {
-        key: route.get(key)
-        for key in ("stage", "provider", "model", "base_url", "credential_env",
-                    "timeout_seconds", "max_tokens", "max_repair_attempts")
-    }
-    if route.get("request_options"):
-        identity["request_options"] = route["request_options"]
-        identity["reasoning_capability"] = route["reasoning_capability"]
-    return identity
-
-
 _ROUTE_ADMISSION_FILE = "planner-route-admission.json"
 
 
@@ -376,7 +366,7 @@ def _route_admission(resolved: dict, subject: dict, operation_id: str) -> dict:
         "operation_id": operation_id,
         "subject_sha256": normalized_sha(subject),
         "route_digests": {
-            spec["id"]: normalized_sha(_route_identity(spec["route"]))
+            spec["id"]: normalized_sha(route_identity(spec["route"]))
             for spec in resolved["stages"]
         },
     }
@@ -391,7 +381,7 @@ def _compute_stage_profile_digest(stage_spec: dict) -> str:
         "role": stage_spec["role"],
         "prompt_version": stage_spec["prompt_version"],
         "prompt_sha256": stage_spec["prompt_sha256"],
-        "route_identity": _route_identity(stage_spec["route"]),
+        "route_identity": route_identity(stage_spec["route"]),
         "reads": list(stage_spec["reads"]),
         "feeds": list(stage_spec["feeds"]),
         "optional": bool(stage_spec["optional"]),
@@ -771,7 +761,7 @@ def explain_workflow_recipe(
                     "base_url_host": s["route"]["base_url_host"],
                     "override_applied": s["route"]["override_applied"],
                     "sources": s["route"]["route_sources"],
-                    **{key: s["route"][key] for key in ("reasoning", "request_options", "reasoning_capability", "reasoning_dropped")
+                    **{key: s["route"][key] for key in ("reasoning", "request_options", "reasoning_capability", "reasoning_dropped", "budget")
                        if key in s["route"]},
                 },
             }
@@ -1390,6 +1380,8 @@ def _persist_stage_manifest_and_artifact(
     mf_path, art_path, art_rel = stage_manifest_paths(out_path, sid)
     _mkdir_p_0700(mf_path.parent)
     art_bytes = canon(art)
+    if len(art_bytes) > CAP:
+        raise QAError("stage checkpoint exceeds replay capacity", code="artifact_too_large")
     # Write output artifact atomically, then its digest-bound stage manifest atomically.
     write_atomic(str(art_path), art_bytes, mode=0o600)
     # Keep legacy flat sibling stage-<sid>.json in sync for existing consumers/replay tools.
@@ -1524,6 +1516,7 @@ def run_planning_workflow(
     """Execute `qa-default/1` + optional overlay with provenance, per-stage manifests & resume."""
     import os
 
+    started = time.monotonic()
     norm_subject = normalize_subject(subject)
     resolved = resolve_workflow_recipe(
         overlay=overlay,
@@ -1571,6 +1564,43 @@ def run_planning_workflow(
                     code="llm_route_changed",
                 )
 
+    if mode == "live" and resume:
+        for sid, saved in stage_checkpoints.items():
+            previous = saved["artifact"]
+            if saved["manifest"]["status"] != "held" or previous["operation_id"] != operation_id:
+                continue
+            execution = previous["route"].get("execution", {})
+            reasons = execution.get("finish_reasons", [])
+            if (any(reason not in ("stop", "unspecified") for reason in reasons)
+                    or (reasons and len(execution.get("batch_digests", [])) > 1)
+                    or any(r.startswith(("deadline_exceeded:", "artifact_too_large:", "response_too_large:"))
+                           for r in previous["hold_reasons"])):
+                raise QAError(f"{sid} has an incomplete provider result, inspect it before a new operation",
+                              code="incomplete_stage_requires_review", details={"stage": sid})
+
+    # Reserve at least one initial call for each known mandatory stage.
+    # A stage that may be reused is verified by the normal reuse path below.
+    # Conditional integration stays free until boundaries are actually known.
+    stages = resolved["stages"]
+    controls = next((s["route"]["budget"]["effective"] for s in stages if "budget" in s["route"]), {})
+    total_limit = controls.get("max_total_calls")
+    timeout = controls.get("total_timeout_seconds")
+    workflow_deadline = started + timeout if timeout is not None else None
+    may_reuse = {sid for sid, checkpoint in stage_checkpoints.items()
+                 if checkpoint["manifest"]["status"] != "held"}
+    if prior_manifest is not None:
+        may_reuse.update(prior_map)
+    mandatory = {s["id"] for s in stages if not s["optional"]}
+    if require_boundary_obligations or require_landed_scenario:
+        mandatory.add("integration")
+    pending = mandatory - may_reuse
+    blocked = [s["id"] for s in stages if s["id"] in pending
+               and s["route"].get("budget", {}).get("effective", {}).get("max_calls") == 0]
+    if blocked or (total_limit is not None and total_limit < len(pending)):
+        raise QAError("insufficient capacity for mandatory planning stages", code="insufficient_call_budget",
+                      details={"minimum_calls": len(pending), "max_total_calls": total_limit,
+                               "blocked_stages": blocked})
+
     if out_path is not None:
         if resume:
             _mkdir_p_0700(out_path)
@@ -1601,8 +1631,18 @@ def run_planning_workflow(
     overall_status = "completed"
     hold_reasons: list[str] = []
 
-    for spec in resolved["stages"]:
+    for spec in stages:
         sid = spec["id"]
+        if (builtin_outputs.get("verification", {}).get("payload") or {}).get("boundary_obligations"):
+            if "integration" not in may_reuse:
+                pending.add("integration")
+        pending.discard(sid)
+        route = dict(spec["route"])
+        if total_limit is not None:
+            route["_available_calls"] = max(0, total_limit - total_calls - len(pending))
+        if workflow_deadline is not None:
+            route["_workflow_deadline"] = workflow_deadline
+        spec = {**spec, "route": route}
         if not spec["builtin"]:
             projected_adv, upstream_refs, parent_digests, _ = _extract_port_values(
                 spec["reads"], story_input=story_input, builtin_outputs=builtin_outputs
@@ -1949,7 +1989,10 @@ def run_planning_workflow(
     }
     manifest["manifest_sha256"] = normalized_sha(manifest)
     if out_path is not None:
-        write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), mode=0o600)
+        manifest_bytes = canon(manifest)
+        if len(manifest_bytes) > CAP:
+            raise QAError("workflow manifest exceeds replay capacity", code="artifact_too_large")
+        write_atomic(str(out_path / "workflow-manifest.json"), manifest_bytes, mode=0o600)
         fsync_dir(str(out_path))
     return {
         "manifest": manifest,

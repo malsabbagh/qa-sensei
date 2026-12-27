@@ -122,6 +122,54 @@ def _plan_for_notes(*, rev=1, prior=None, ambig="clear", questions=None):
 
 
 class AcceptanceStageTests(unittest.TestCase):
+    def test_request_partition_requires_explicit_capacity_and_full_coverage(self):
+        story = _notes_story()
+        for requirement in story["requirements"]:
+            requirement["text"] += " save notes" * 400
+        sent = []
+
+        def send(route, messages):
+            projected = json.loads(messages[1]["content"])["input"]
+            self.assertNotIn("candidate_diff", projected)
+            requirement = projected["requirements"][0]
+            sent.append(requirement)
+            plan = _plan_for_notes()
+            plan["criteria"] = [c for c in plan["criteria"] if requirement["id"] in c["requirement_ids"]]
+            return json.dumps(plan), route["model"], {"known": False, "finish_reason": "stop"}
+
+        def run(controls):
+            route = resolve_stage_route(None, "acceptance", env={}, invocation={
+                "provider": "local-ollama", "model": "fixture", "max_input_bytes": 8000, **controls,
+            })
+            return run_acceptance_stage(request_id="req", operation_id="op", attempt_id="att",
+                                        subject=_subject(story["story_id"]), story_input=story,
+                                        route=route, transport_fn=send, mode="mock")
+
+        for controls in ({}, {"max_calls": 1}, {"max_calls": 2, "planning_headroom_bytes": 4000}):
+            result = run(controls)
+            self.assertEqual(result["status"], "hold")
+            self.assertEqual(result["route"]["calls"], 0)
+        self.assertEqual(sent, [])
+        result = run({"max_calls": 2})
+        self.assertEqual(result["status"], "completed", result["hold_reasons"])
+        self.assertEqual(sent, story["requirements"])
+        self.assertEqual(len(result["route"]["execution"]["batch_digests"]), 2)
+        self.assertEqual(len(result["route"]["execution"]["result_digests"]), 2)
+        self.assertEqual(len(result["payload"]["criteria"]), 2)
+        validate_v2("stage-output", result)
+        validate_acceptance_plan(result["payload"], story)
+
+    def test_criterion_capacity_matches_executable_inventory(self):
+        plan = _plan_for_notes()
+        plan["criteria"].extend({**plan["criteria"][0], "criterion_id": f"C-extra-{i}"}
+                                for i in range(64 - len(plan["criteria"])))
+        validate_acceptance_plan(plan, _notes_story())
+        validate_v2("acceptance-plan", plan)
+        plan["criteria"].append({**plan["criteria"][0], "criterion_id": "C-overflow"})
+        with self.assertRaises(QAError) as raised:
+            validate_acceptance_plan(plan, _notes_story())
+        self.assertEqual(raised.exception.code, "plan_capacity_exceeded")
+
     def test_notes_and_unrelated_story_isolated_from_candidate(self):
         captured_notes = []
 

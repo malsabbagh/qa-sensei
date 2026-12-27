@@ -11,7 +11,8 @@ from copy import deepcopy
 import re
 from typing import Any, Callable
 
-from ..common import QAError, is_int
+from ..common import MAX_CHECKS, MAX_CRITERIA, QAError, is_int
+from .batches import BatchPolicy
 from .envelope import (
     STAGE_INPUT_SCHEMAS,
     build_stage_input,
@@ -82,6 +83,7 @@ _NEG_CTRL_KEYS = frozenset({
 })
 
 SYSTEM_PROMPT = (
+    f"Use at most {MAX_CHECKS} checks. One check may cover multiple criteria if it proves each one. "
     "You are the independent QA Verification Designer. "
     "From selected AcceptancePlan criteria, qualified profiles, and policy, "
     "return ONLY a single JSON object with EXACTLY these 7 top-level keys (do not omit boundary_obligations or risk_selection):\n"
@@ -224,6 +226,9 @@ def validate_verification_plan(
     if not isinstance(checks, list) or not checks:
         raise QAError("checks must be a nonempty list", code="invalid_verification_plan")
 
+    if len(checks) > MAX_CHECKS or len(acceptance_payload["criteria"]) > MAX_CRITERIA:
+        raise QAError(f"plan exceeds {MAX_CHECKS} checks or {MAX_CRITERIA} criteria",
+                      code="plan_capacity_exceeded")
     criteria_map = {c["criterion_id"]: c for c in acceptance_payload["criteria"]}
     mandatory_ids = {cid for cid, c in criteria_map.items() if c["mandatory"]}
     required_covered: set[str] = set()
@@ -247,6 +252,9 @@ def validate_verification_plan(
         cids = chk["criterion_ids"]
         if not isinstance(cids, list) or not cids:
             raise QAError(f"check '{chk_id}' must reference at least one criterion_id", code="invalid_verification_plan")
+        if len(cids) > MAX_CRITERIA:
+            raise QAError(f"check {chk_id} exceeds {MAX_CRITERIA} criterion references",
+                          code="plan_capacity_exceeded")
         for cid in cids:
             if cid not in criteria_map:
                 raise QAError(
@@ -343,6 +351,16 @@ def validate_verification_plan(
     return deepcopy(plan)
 
 
+def _combine_verification(parts: list[dict]) -> dict:
+    if any(p["risk_selection"] != parts[0]["risk_selection"] for p in parts):
+        raise QAError("inconsistent risk selection across batches", code="invalid_verification_plan")
+    return {
+        **parts[0],
+        "checks": [check for part in parts for check in part["checks"]],
+        "boundary_obligations": list(dict.fromkeys(b for p in parts for b in p["boundary_obligations"])),
+    }
+
+
 def run_verification_stage(
     *,
     request_id: str,
@@ -374,6 +392,8 @@ def run_verification_stage(
     )
     admitted_methods, method_notes = admit_qa_methods(requested_methods)
     acc_payload = parent["payload"]
+    if len(acc_payload["criteria"]) > MAX_CRITERIA:
+        raise QAError(f"parent exceeds {MAX_CRITERIA} executable criteria", code="plan_capacity_exceeded")
     profile_list = sorted(set(qualified_profiles))
 
     raw_source = {
@@ -433,6 +453,12 @@ def run_verification_stage(
             require_boundary_obligations=require_boundary_obligations,
         )
 
+    def _validate_part(candidate: dict, part: dict) -> dict:
+        return validate_verification_plan(
+            candidate, {**acc_payload, "criteria": part["criteria"]},
+            qualified_profiles=set(profile_list), expected_parent_digest=parent["artifact_digest"],
+        )
+
     return call_stage_model(
         stage="verification",
         request_id=request_id,
@@ -445,6 +471,11 @@ def run_verification_stage(
         payload_schema=VERIFICATION_PLAN_SCHEMA,
         prompt_version=eff_prompt_ver,
         validator=_validator,
+        batching=BatchPolicy(
+            ("criteria",), _combine_verification, _validate_part, MAX_CHECKS,
+            " This is a subset. Derive unique check IDs from its criterion IDs. Set risk_selection to null.",
+            output_field="checks",
+        ),
         upstream=upstream_ref,
         parent_artifact_digest=parent["artifact_digest"],
         approved_methods=admitted_methods,

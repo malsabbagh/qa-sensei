@@ -256,6 +256,74 @@ def _interface_contracts() -> list[dict]:
 
 
 class PersonaWorkflowTests(unittest.TestCase):
+    def test_global_call_ceiling_reserves_mandatory_stages_before_spending(self):
+        calls = []
+        common = dict(
+            request_id="req", operation_id="op", subject=_subject(), story_input=_story(),
+            qualified_profiles=["installed-package/1"], planner_config=_planner_config(),
+            interface_contracts=_interface_contracts(), require_boundary_obligations=True,
+            transport_fn=_fake_transport(calls), mode="mock",
+        )
+        with self.assertRaises(QAError) as error:
+            run_planning_workflow(**common, invocation={"max_total_calls": 2})
+        self.assertEqual(error.exception.code, "insufficient_call_budget")
+        self.assertEqual(calls, [])
+
+        overlay = {"schema": WORKFLOW_OVERLAY_SCHEMA, "base": "qa-default/1", "add": [{
+            "id": "edge", "kind": ADVICE_KIND, "before": "verification",
+            "reads": ["acceptance.criteria"], "feeds": "verification.advice", "optional": True,
+        }]}
+        result = run_planning_workflow(**common, overlay=overlay, invocation={"max_total_calls": 3})
+        self.assertEqual(result["manifest"]["status"], "completed")
+        self.assertEqual(result["manifest"]["total_model_calls"], 3)
+        self.assertEqual(len(calls), 3)
+        advice = result["stage_outputs"]["edge"]
+        self.assertEqual(advice["status"], "hold")
+        self.assertIn("insufficient_call_budget", advice["hold_reasons"][0])
+        self.assertEqual(advice["route"]["calls"], 0)
+
+    def test_budget_change_invalidates_existing_live_admission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            calls = []
+            common = dict(
+                request_id="req", operation_id="op", subject=_subject(), story_input=_story(),
+                qualified_profiles=["installed-package/1"], planner_config=_planner_config(),
+                interface_contracts=_interface_contracts(), out_dir=Path(directory) / "workflow",
+                transport_fn=_fake_transport(calls),
+            )
+            run_planning_workflow(**common, invocation={"max_output_tokens": 517})
+            calls.clear()
+            with self.assertRaises(QAError) as error:
+                run_planning_workflow(**common, resume=True, invocation={"max_output_tokens": 518})
+            self.assertEqual(error.exception.code, "llm_route_changed")
+            self.assertEqual(calls, [])
+
+    def test_unknown_effect_is_saved_and_same_operation_resume_does_not_repeat_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            attempts = []
+
+            def interrupted(route, messages):
+                attempts.append(route["model"])
+                raise QAError("fixture outage", code="unavailable_route", details={"http_status": 503})
+
+            output = Path(directory) / "workflow"
+            common = dict(
+                request_id="req", operation_id="op", subject=_subject(), story_input=_story(),
+                qualified_profiles=["installed-package/1"], planner_config=_planner_config(),
+                interface_contracts=_interface_contracts(), out_dir=output, transport_fn=interrupted,
+            )
+            first = run_planning_workflow(**common)
+            self.assertEqual(first["manifest"]["status"], "hold")
+            self.assertEqual(first["manifest"]["total_model_calls"], 1)
+            self.assertIn("HTTP 503", first["manifest"]["hold_reasons"][0])
+            admission = json.loads((output / "planner-route-admission.json").read_bytes())
+            evidence = first["stage_outputs"]["acceptance"]["route"]["execution"]
+            self.assertEqual(evidence["profile_sha256"], admission["route_digests"]["acceptance"])
+            with self.assertRaises(QAError) as held:
+                run_planning_workflow(**common, resume=True)
+            self.assertEqual(held.exception.code, "incomplete_stage_requires_review")
+            self.assertEqual(len(attempts), 1)
+
     def test_default_explain_requires_no_workflow_or_config(self):
         plan = explain_workflow_recipe(qualified_profiles=["installed-package/1"])
         self.assertEqual(plan["schema"], WORKFLOW_PLAN_SCHEMA)

@@ -13,7 +13,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Iterable
 
-from ..common import QAError, S40, S64, is_int, normalized_sha
+from ..common import CAP, QAError, S40, S64, canon, is_int, normalized_sha
 from ..contracts import InvalidV2, validate_v2
 
 STAGE_INPUT_SCHEMAS = {
@@ -255,6 +255,11 @@ def _validate_route_receipt(route: object) -> dict:
         if route.get("provider") != "openai-compatible" or route.get("base_url_host") != "api.openai.com":
             raise QAError("reasoning receipt does not match the adapter", code="invalid_envelope")
         extra["reasoning"] = dict(route["reasoning"])
+    if isinstance(route, dict) and "execution" in route:
+        try:
+            extra["execution"] = validate_v2("stage-execution", route["execution"])
+        except InvalidV2 as exc:
+            raise QAError("invalid route.execution receipt", code="invalid_envelope") from exc
     obj = _assert_exact_keys(route, _ROUTE_RECEIPT_KEYS.union(extra), "route")
     if obj["mode"] not in ROUTE_MODES:
         raise QAError(f"invalid route.mode: {obj['mode']!r}", code="invalid_envelope")
@@ -262,6 +267,19 @@ def _validate_route_receipt(route: object) -> dict:
         raise QAError("route.calls must be a nonnegative int", code="invalid_envelope")
     if not is_int(obj["repair_attempts"]) or obj["repair_attempts"] < 0:
         raise QAError("route.repair_attempts must be a nonnegative int", code="invalid_envelope")
+    if "execution" in extra:
+        execution = extra["execution"]
+        effective = execution["budget"]["effective"]
+        calls = obj["calls"]
+        completed = len(execution["result_digests"])
+        next_batch = completed + 1 if completed < len(execution["batch_digests"]) else None
+        if (execution["next_batch"] != next_batch
+                or len(execution["finish_reasons"]) != calls or len(execution["packet_digests"]) != calls
+                or effective["max_calls"] is None
+                or not calls <= execution["available_calls"] <= effective["max_calls"]
+                or obj["repair_attempts"] > min(calls, effective["max_retries"])
+                or len(execution["result_digests"]) > min(calls, len(execution["batch_digests"]))):
+            raise QAError("inconsistent route execution counts", code="invalid_envelope")
     usage = _assert_exact_keys(obj["usage"], _USAGE_KEYS, "route.usage")
     if not isinstance(usage["known"], bool):
         raise QAError("route.usage.known must be a boolean", code="invalid_envelope")
@@ -485,8 +503,36 @@ def build_stage_output(
         "payload_schema": _validate_nonempty_str(payload_schema, "payload_schema"),
         "payload": deepcopy(payload),
     }
-    artifact_digest = normalized_sha(body)
-    return {**body, "artifact_digest": artifact_digest}
+    return _seal_stage_output(body)
+
+
+_FAILURE_CONTEXT = frozenset({"advisory_only", "verdict_mutated", "native_verdict", "export_digest"})
+
+
+def bind_failure_context(artifact: dict, native_verdict: str, export_digest: str) -> dict:
+    """Include analyst-only summary fields before the final digest and byte check."""
+    body = {k: v for k, v in artifact.items() if k != "artifact_digest"}
+    body.update(advisory_only=True, verdict_mutated=False, native_verdict=native_verdict,
+                export_digest=export_digest)
+    return _seal_stage_output(body)
+
+
+def _seal_stage_output(body: dict) -> dict:
+    # Replay reads the canonical file, including its trailing newline, not
+    # just provider content. Never emit or checkpoint an unreadable success.
+    artifact = {**body, "artifact_digest": normalized_sha(body)}
+    size = len(canon(artifact))
+    if size > CAP:
+        if body["payload"] is None:
+            raise QAError(f"stage receipt metadata requires {size} bytes (limit {CAP})",
+                          code="artifact_too_large")
+        output_digest = body["output_digest"]
+        body.update(status="hold", payload=None, output_digest=normalized_sha(None),
+                    hold_reasons=[f"artifact_too_large: {size} bytes exceeds {CAP}, payload_sha256={output_digest}"])
+        artifact = {**body, "artifact_digest": normalized_sha(body)}
+        if len(canon(artifact)) > CAP:
+            raise QAError("stage receipt metadata exceeds replay capacity", code="artifact_too_large")
+    return artifact
 
 
 def verify_stage_input(envelope: object) -> dict:
@@ -526,7 +572,14 @@ def verify_stage_input(envelope: object) -> dict:
 
 def verify_stage_output(envelope: object, *, expected_stage: str | None = None) -> dict:
     """Verify closed shape, digests, and optional stage pin of a stage-output envelope."""
-    obj = _assert_exact_keys(envelope, _OUTPUT_KEYS, "stage-output")
+    keys = _OUTPUT_KEYS
+    if isinstance(envelope, dict) and envelope.get("stage") == "failure-analysis" and _FAILURE_CONTEXT.intersection(envelope):
+        keys = keys.union(_FAILURE_CONTEXT)
+        if envelope.get("advisory_only") is not True or envelope.get("verdict_mutated") is not False:
+            raise QAError("invalid failure advisory summary", code="invalid_envelope")
+        _validate_sha(envelope.get("export_digest"), "export_digest")
+        _validate_nonempty_str(envelope.get("native_verdict"), "native_verdict")
+    obj = _assert_exact_keys(envelope, keys, "stage-output")
     if obj["schema"] != STAGE_OUTPUT_SCHEMA:
         raise QAError(
             f"unsupported stage-output schema: {obj['schema']!r}",
@@ -544,6 +597,12 @@ def verify_stage_output(envelope: object, *, expected_stage: str | None = None) 
     _validate_sha(obj["input_digest"], "input_digest")
     _validate_sha(obj["output_digest"], "output_digest")
     _validate_route_receipt(obj["route"])
+    execution = obj["route"].get("execution")
+    if execution and obj["status"] in ("completed", "clarification_required"):
+        if (obj["payload"] is None
+                or len(execution["result_digests"]) != len(execution["batch_digests"])
+                or any(reason not in ("stop", "unspecified") for reason in execution["finish_reasons"])):
+            raise QAError("incomplete provider execution cannot be completed", code="invalid_envelope")
     _validate_sanitization(obj["sanitization"])
     _normalize_methods(obj["approved_methods"], "approved_methods")
     if obj["status"] not in STAGE_STATUSES:

@@ -1,6 +1,11 @@
 """Tests for read-only advisory Failure Analyst (`FailureExplanation/v1`, #61)."""
 import copy
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from jsonschema import Draft202012Validator
@@ -56,6 +61,66 @@ def _failed_export():
 
 
 class FailureAnalystTests(unittest.TestCase):
+    def test_projection_preserves_long_keys_tail_and_nested_observations(self):
+        from qasensei_v2.planner.failure_analyst import extract_failure_projection
+        export = _failed_export()
+        common = "key" * 50
+        observed = {common + "x": "value" * 201, common + "y": [{"a": {"b": {"c": list(range(24))}}}]}
+        observed.update({str(i): i for i in range(25)})
+        export["checks"][0]["observed"] = observed
+        projection, _ = extract_failure_projection(export)
+        self.assertEqual(projection["failed_checks"][0]["observed"], observed)
+
+    def test_partitioned_failures_keep_the_full_snapshot_and_report_incomplete_coverage(self):
+        export = _failed_export()
+        export["checks"] = [{**export["checks"][0], "id": f"CHK-{i}", "observed": {"note": "note " * 880}}
+                            for i in range(2)]
+        original = copy.deepcopy(export)
+        route = resolve_stage_route(None, "failure-analysis", env={}, invocation={
+            "provider": "local-ollama", "model": "fixture", "max_input_bytes": 8200, "max_calls": 2})
+        seen = []
+
+        def send(admitted, messages):
+            projected = json.loads(messages[1]["content"])["input"]
+            check = projected["failed_checks"][0]
+            seen.append(check)
+            name = check["check_id"]
+            payload = {
+                "schema": FAILURE_EXPLANATION_SCHEMA, "native_verdict": "failed",
+                "advisory_only": True, "verdict_mutated": False, "category": "missing_proof",
+                "observed_failure": name, "evidence_refs": [f"check:{name}"],
+                "hypotheses": [{"label": name, "explanation": "observed discrepancy"}],
+                "uncertainty": "unknown", "next_action": "Check records", "owner": "qa",
+            }
+            return json.dumps(payload), admitted["model"], {"known": False, "finish_reason": "stop"}
+
+        def run(sender):
+            return run_failure_analyst(request_id="req", operation_id="op", attempt_id="att", subject=_subject(),
+                                       export_obj=export, route=route, transport_fn=sender, mode="mock")
+
+        complete = run(send)
+        self.assertEqual(complete["status"], "completed", complete["hold_reasons"])
+        self.assertEqual([check["observed"] for check in seen], [c["observed"] for c in original["checks"]])
+        self.assertEqual(complete["payload"]["evidence_refs"], ["check:CHK-0", "check:CHK-1"])
+        self.assertEqual(complete["route"]["calls"], 2)
+
+        def truncated(admitted, messages):
+            text, model, usage = send(admitted, messages)
+            if len(seen) == 2:
+                usage["finish_reason"] = "length"
+            return text, model, usage
+
+        seen.clear()
+        held = run(truncated)
+        self.assertEqual(held["status"], "hold")
+        self.assertIsNone(held["payload"])
+        execution = held["route"]["execution"]
+        self.assertEqual(execution["batch_digests"], complete["route"]["execution"]["batch_digests"])
+        self.assertEqual(len(execution["result_digests"]), 1)
+        self.assertEqual(execution["next_batch"], 2)
+        self.assertEqual(execution["finish_reasons"], ["stop", "length"])
+        self.assertEqual(export, original)
+
     def test_valid_explanation_and_byte_identical_native_export(self):
         exp = _failed_export()
         before_bytes = canon(exp)
@@ -87,6 +152,16 @@ class FailureAnalystTests(unittest.TestCase):
         self.assertFalse(out["verdict_mutated"])
         self.assertEqual(out["native_verdict"], "failed")
         self.assertEqual(canon(exp), before_bytes)
+        validate_v2("stage-output", out)
+        cli = ([os.environ["QA_SENSEI_CLI"]] if "QA_SENSEI_CLI" in os.environ
+               else [sys.executable, str(Path(__file__).resolve().parents[1] / "qasensei.py")])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "failure.json"
+            path.write_bytes(canon(out))
+            replay = subprocess.run([*cli, "planner-replay", "--artifact", str(path)],
+                                    cwd=directory, capture_output=True, text=True, timeout=20)
+            self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+            self.assertEqual(json.loads(replay.stdout)["artifact"], out)
         validate_v2("failure-explanation", out["payload"])
         Draft202012Validator(standalone_v2("failure-explanation")).validate(out["payload"])
 
@@ -142,6 +217,10 @@ class FailureAnalystTests(unittest.TestCase):
         )
         self.assertEqual(res_out["status"], "hold")
         self.assertEqual(res_out["native_verdict"], "failed")
+        self.assertEqual(res_out["route"]["calls"], 1)
+        self.assertFalse(res_out["route"]["usage"]["known"])
+        self.assertEqual(res_out["route"]["execution"]["finish_reasons"], ["unavailable_route"])
+        validate_v2("stage-output", res_out)
         self.assertEqual(canon(exp), before_bytes)
 
 

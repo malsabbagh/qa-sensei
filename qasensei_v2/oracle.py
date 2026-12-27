@@ -997,6 +997,14 @@ def oracle_preview(inventory, draft, policy=None, catalog=None) -> dict:
     refusals: list[dict] = []
     limits = _effective_limits(pol)
 
+    # The hard reader bound applies to raw files. The optional policy bound
+    # applies to each canonical design document, independent of indentation.
+    for label, document in (("inventory", inv), ("draft", drf)):
+        size = len(canon_no_lf(document))
+        if size > limits["design_bytes"]:
+            _add_refusal(refusals, "design_byte_limit_exceeded",
+                         f"{label} requires {size} bytes, policy permits {limits['design_bytes']}", label)
+
     if pol is not None:
         _validate_policy(pol, refusals)
     catalog_map: dict[str, dict] = {}

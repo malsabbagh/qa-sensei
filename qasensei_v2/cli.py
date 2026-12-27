@@ -544,6 +544,10 @@ def _cmd_reconcile(rest):
 
 
 def _add_planner_route_args(parser):
+    from .planner.budgets import DEFAULTS
+
+    for key in DEFAULTS:
+        parser.add_argument("--" + key.replace("_", "-"), type=int, default=None)
     parser.add_argument("--config", default=None, help="Optional native QA planner JSON")
     parser.add_argument("--sensei-config", default=None, help="Optional explicit .sensei.yml path")
     parser.add_argument("--provider", default=None, help="Explicit provider for this invocation")
@@ -554,6 +558,7 @@ def _add_planner_route_args(parser):
 
 def _planner_route_inputs(args):
     from .planner import load_planner_config
+    from .planner.budgets import DEFAULTS
     from .planner.repository_routing import load_repository_routing
 
     native = load_planner_config(args.config) if args.config else None
@@ -561,6 +566,7 @@ def _planner_route_inputs(args):
     invocation = {
         key: value for key, value in {
             "provider": args.provider, "model": args.model, "reasoning": args.reasoning,
+            **{key: getattr(args, key) for key in DEFAULTS},
         }.items() if value is not None
     }
     if args.provider_options is not None:
@@ -985,7 +991,11 @@ def _cmd_explain_failure(rest):
         route=route,
         mode="live",
     )
-    if args.out:
+    if args.out and "artifact_digest" in result:
+        from .planner import verify_stage_output
+
+        # Preserve advisory-only diagnostics on stdout when no artifact exists.
+        verify_stage_output(result, expected_stage="failure-analysis")
         write_exclusive(args.out, canon(result))
     emit(result)
     return 0

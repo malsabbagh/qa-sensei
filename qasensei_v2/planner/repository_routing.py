@@ -5,12 +5,13 @@ from pathlib import Path
 import re
 
 from ..common import QAError, loads_strict, read_regular
+from .budgets import FIELDS, validate_controls
 from .reasoning import validate_intent, validate_option_map
 
 _MAX_ROUTING_BYTES = 65536
 _TOOL_NAMES = frozenset({"manager", "code", "qa", "review"})
 _STAGE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,95}$")
-_PAIR_FIELDS = frozenset({"provider", "model", "reasoning", "provider_options"})
+_PAIR_FIELDS = frozenset({"provider", "model", "reasoning", "provider_options", *FIELDS})
 
 
 def stage_env_suffix(stage_id: str) -> str:
@@ -36,8 +37,10 @@ def validate_pair(value: object, path: str, *, allow_options: bool = True) -> di
     allowed = _PAIR_FIELDS if allow_options else _PAIR_FIELDS - {"provider_options"}
     if not isinstance(value, dict) or not value or set(value) - allowed:
         raise QAError(f"{path} must be a nonempty routing mapping", code="invalid_routing_config")
-    out = {}
+    out = validate_controls(value, path, stage=".stages." in path or path.startswith("SENSEI_STAGE_ROUTES."))
     for key, val in value.items():
+        if key in FIELDS:
+            continue
         if key == "provider_options":
             out[key] = validate_option_map(val, f"{path}.{key}")
         elif not isinstance(val, str) or not val.strip():
