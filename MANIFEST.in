@@ -1,4 +1,4 @@
-include .sensei.yml
+include .sensei.yml docs/qa-local.sensei.yml
 include LICENSE README.md CONTRIBUTING.md SECURITY.md PROGRESS.md ROADMAP.md
 recursive-include docs *.md
 graft .agents/skills
@@ -57,3 +57,4 @@ include fixtures/workspace-v1/invalid/checkpoint-namespace-collision.json
 include tests/qualify_checkpoint_workspace.py
 include fixtures/llm-routing/route-conformance-v1.json
 include tests/test_planner_route_overrides.py tests/test_planner_stage_manifests_profiles.py
+include fixtures/llm-routing/provider-capability-vectors-v1.json

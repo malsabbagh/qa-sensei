@@ -6,8 +6,9 @@ This is an alpha source component.
 
 [Planner routing](docs/staged-qa-planning.md#configure-model-routing) now
 accepts stage-, QA-, and globally scoped environment values, a shared
-`.sensei.yml` and the existing native JSON/overlay. This checkout versions
-the previously qualified local QA routes; it does not enable optional stages. Missing applicable
+`.sensei.yml` and the existing native JSON/overlay. This checkout selects the
+documented DeepSeek/Ollama Cloud candidate without activating optional stages;
+the prior local qualification remains an explicit opt-in profile. Missing applicable
 routes refuse model dispatch. Same-operation live resume binds the exact
 admitted route. The base/offline wheel stays dependency-free; installed YAML
 support is available via the `routing-yaml` extra. Optional reasoning follows

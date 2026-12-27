@@ -26,3 +26,4 @@ packages = ["qasensei_contracts", "qasensei_v2", "qasensei_v2.planner", "qasense
 [tool.setuptools.package-data]
 qasensei_contracts = ["v1/*.schema.json", "v2/*.schema.json"]
 "qasensei_v2.architecture" = ["*.schema.json"]
+"qasensei_v2.planner" = ["provider-capabilities-v1.json", "provider-model-identities-v1.json"]

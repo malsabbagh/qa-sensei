@@ -414,7 +414,7 @@ class AdapterAndBindingTests(unittest.TestCase):
 class ReasoningRoutingTests(unittest.TestCase):
     def test_portable_precedence_and_explicit_first_party_effort(self):
         config = {"schema": 1, "llm": {
-            "default": {"provider": "openai-compatible", "model": "gpt-6.2-sol", "reasoning": "low"},
+            "default": {"provider": "openai-compatible", "model": "gpt-6.3-astra", "reasoning": "low"},
             "tools": {"qa": {"default": {"reasoning": "medium"}}},
         }}
         route = resolve_stage_route(None, "acceptance", shared_config=config, env={
@@ -448,58 +448,53 @@ class ReasoningRoutingTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_native_qualified_profile_and_conflict(self):
-        native = {"schema": NATIVE["schema"], "default_route": {
-            "provider": "local-ollama", "model": "device-specific-model",
-            "reasoning_capabilities": ["low", "medium", "high"],
-            "provider_options": {"local-ollama": {"think": "high"}},
-        }}
         from qasensei_v2.contracts import validate_v2
 
+        native = {"schema": NATIVE["schema"], "default_route": {
+            "provider": "openai-compatible", "model": "gpt-6.3-astra", "base_url": "https://api.openai.com/v1",
+            "reasoning_capabilities": ["low", "medium", "high"],
+            "provider_options": {"openai-compatible": {"reasoning_effort": "high"}},
+        }}
         validate_v2("planner-config", native)
-        route = resolve_stage_route(native, "acceptance", env={"SENSEI_REASONING": "high"})
-        self.assertEqual(route["request_options"], {"think": "high"})
+        route = resolve_stage_route(native, "acceptance", env={"SENSEI_REASONING": "high"}, require_credentials=False)
+        self.assertEqual(route["request_options"], {"reasoning_effort": "high"})
         with self.assertRaises(QAError) as refusal:
-            resolve_stage_route(native, "acceptance", env={"SENSEI_REASONING": "low"})
+            resolve_stage_route(native, "acceptance", env={"SENSEI_REASONING": "low"}, require_credentials=False)
         self.assertEqual(refusal.exception.code, "reasoning_conflict")
-        with self.assertRaises(QAError) as refusal:
-            resolve_stage_route(native, "acceptance", env={"SENSEI_MODEL": "different-model"})
-        self.assertEqual(refusal.exception.code, "reasoning_scope_mismatch")
-        switched = resolve_stage_route(native, "acceptance", env={
-            "SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-6.2-sol",
+        switched_model = resolve_stage_route(native, "acceptance", env={
+            "SENSEI_MODEL": "different-model",
         }, require_credentials=False)
+        self.assertNotIn("request_options", switched_model)
+        self.assertEqual(switched_model["reasoning_dropped"], [
+            {"field": "provider_options", "source": "native.tool", "reason": "different_route"},
+        ])
+        switched = resolve_stage_route(native, "acceptance", env={
+            "SENSEI_PROVIDER": "local-ollama", "SENSEI_MODEL": "local-model",
+        })
         self.assertNotIn("request_options", switched)
 
-    def test_first_party_and_ollama_options_on_exact_wire_shapes(self):
+    def test_custom_or_ollama_self_assertion_cannot_grant_reasoning(self):
         from unittest.mock import patch
-        from qasensei_v2.planner.transport import _default_transport_call
 
-        openai = resolve_stage_route(None, "acceptance", env={
-            "SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-5.5", "SENSEI_REASONING": "off",
-        }, require_credentials=False)
-        ollama = resolve_stage_route({"schema": NATIVE["schema"], "default_route": {
-            "provider": "local-ollama", "model": "qualified-local", "reasoning_capabilities": [False, True],
-        }}, "acceptance", env={"SENSEI_REASONING": "off"})
-
-        responses = [
-            {"choices": [{"message": {"content": "{}"}}], "model": "gpt-5.5"},
-            {"message": {"content": "{}"}, "model": "qualified-local"},
-        ]
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-placeholder-only"}, clear=True), patch(
-            "qasensei_v2.planner.transport._http_post_json", side_effect=responses,
-        ) as sender:
-            _default_transport_call(openai, [])
-            _default_transport_call(ollama, [])
-        first, second = [call.args[1] for call in sender.call_args_list]
-        self.assertEqual(first["reasoning_effort"], "none")
-        self.assertNotIn("temperature", first)
-        self.assertIs(second["think"], False)
+        for provider, base_url, model, capability in (
+            ("openai-compatible", "https://third-party.invalid/v1", "gpt-6.3-astra", "low"),
+            ("cloud-ollama", "https://ollama.com/api", "deepseek-v4.1-flash:1214", "low"),
+        ):
+            with self.subTest(provider=provider), patch("qasensei_v2.planner.transport._http_post_json") as sender:
+                with self.assertRaises(QAError) as refusal:
+                    resolve_stage_route({"schema": NATIVE["schema"], "default_route": {
+                        "provider": provider, "model": model, "base_url": base_url,
+                        "reasoning_capabilities": [capability],
+                    }}, "acceptance", env={"SENSEI_REASONING": "low"}, require_credentials=False)
+                self.assertEqual(refusal.exception.code, "unsupported_reasoning")
+                sender.assert_not_called()
 
     def test_installed_yaml_off_and_native_invocation_option(self):
         env = {key: value for key, value in os.environ.items() if not key.startswith("SENSEI_")}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / ".sensei.yml").write_text(
-                "schema: 1\nllm: {default: {provider: openai-compatible, model: gpt-5.5, reasoning: off}}\n",
+                "schema: 1\nllm: {default: {provider: openai-compatible, model: gpt-5.1, reasoning: off}}\n",
                 encoding="utf-8",
             )
             result = subprocess.run(
@@ -515,7 +510,7 @@ class ReasoningRoutingTests(unittest.TestCase):
             for invalid in ("false", "unlisted"):
                 with self.subTest(value=invalid):
                     (root / ".sensei.yml").write_text(
-                        f"schema: 1\nllm: {{default: {{provider: openai-compatible, model: gpt-5.5, reasoning: {invalid}}}}}\n",
+                        f"schema: 1\nllm: {{default: {{provider: openai-compatible, model: gpt-5.1, reasoning: {invalid}}}}}\n",
                         encoding="utf-8",
                     )
                     refused = subprocess.run(
@@ -534,17 +529,30 @@ class ReasoningRoutingTests(unittest.TestCase):
         self.assertNotIn("request_options", route)
 
     def test_portable_reasoning_uses_capabilities_of_overridden_model(self):
-        shared = {"schema": 1, "llm": {"default": {
-            "provider": "openai-compatible", "model": "gpt-6.2-sol", "reasoning": "high",
-        }}}
+        shared = {"schema": 1, "llm": {"default": {"reasoning": "high"}}}
+        env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-6.2-sol"}
         route = resolve_stage_route(None, "formal", shared_config=shared,
-                                    env={"SENSEI_QA_FORMAL_MODEL": "gpt-6.2-astra"}, require_credentials=False)
+                                    env={**env, "SENSEI_QA_FORMAL_MODEL": "gpt-6.3-astra"}, require_credentials=False)
         self.assertEqual(route["route_sources"]["reasoning"], "shared.global")
         self.assertEqual(route["request_options"], {"reasoning_effort": "high"})
         with self.assertRaises(QAError) as refusal:
             resolve_stage_route(None, "formal", shared_config=shared,
-                                env={"SENSEI_QA_FORMAL_MODEL": "unknown-alias"}, require_credentials=False)
+                                env={**env, "SENSEI_QA_FORMAL_MODEL": "unknown-alias"}, require_credentials=False)
         self.assertEqual(refusal.exception.code, "unsupported_reasoning")
+
+    def test_staged_provider_switch_drops_intent_from_previously_bound_tuple(self):
+        shared = {"schema": 1, "llm": {"default": {
+            "provider": "cloud-ollama", "model": "previous-model", "reasoning": "high",
+            "provider_options": {"cloud-ollama": {"think": "high"}},
+        }}}
+        route = resolve_stage_route(None, "acceptance", shared_config=shared, env={
+            "SENSEI_QA_ACCEPTANCE_PROVIDER": "openai-compatible", "SENSEI_QA_ACCEPTANCE_MODEL": "gpt-5.1",
+        }, require_credentials=False)
+        self.assertNotIn("request_options", route)
+        self.assertEqual(route["reasoning_dropped"], [
+            {"field": "reasoning", "source": "shared.global", "reason": "different_route"},
+            {"field": "provider_options", "source": "shared.global", "reason": "different_route"},
+        ])
 
     def test_reasoning_change_refuses_live_resume_before_transport(self):
         from unittest.mock import patch
@@ -552,7 +560,7 @@ class ReasoningRoutingTests(unittest.TestCase):
         from qasensei_v2.planner.workflow import run_planning_workflow
 
         native = {"schema": NATIVE["schema"], "default_route": {
-            "provider": "local-ollama", "model": "qualified-local",
+            "provider": "openai-compatible", "model": "gpt-6.3-astra", "base_url": "https://api.openai.com/v1",
             "reasoning_capabilities": ["low", "high"],
         }}
         with tempfile.TemporaryDirectory() as td:
@@ -561,11 +569,11 @@ class ReasoningRoutingTests(unittest.TestCase):
                 story_input=_story(), qualified_profiles=["installed-package/1"],
                 interface_contracts=_contracts(), out_dir=Path(td) / "output", planner_config=native,
             )
-            with patch.dict(os.environ, {"SENSEI_REASONING": "low"}, clear=True):
+            with patch.dict(os.environ, {"SENSEI_REASONING": "low", "OPENAI_API_KEY": "dummy"}, clear=True):
                 first = run_planning_workflow(**common, transport_fn=_fake_transport([]))
             self.assertEqual(first["manifest"]["total_model_calls"], 3)
             calls = []
-            with patch.dict(os.environ, {"SENSEI_REASONING": "high"}, clear=True), self.assertRaises(QAError) as refusal:
+            with patch.dict(os.environ, {"SENSEI_REASONING": "high", "OPENAI_API_KEY": "dummy"}, clear=True), self.assertRaises(QAError) as refusal:
                 run_planning_workflow(**common, resume=True, transport_fn=_fake_transport(calls))
             self.assertEqual(refusal.exception.code, "llm_route_changed")
             self.assertEqual(calls, [])
@@ -578,22 +586,22 @@ class ReasoningRoutingTests(unittest.TestCase):
         seen = []
 
         def sender(route, messages):
-            seen.append(route["request_options"]["think"])
-            route["request_options"]["think"] = "wrong-mutated"
+            seen.append(route["request_options"]["reasoning_effort"])
+            route["request_options"]["reasoning_effort"] = "wrong-mutated"
             os.environ["SENSEI_REASONING"] = "high"
             input_packet = json.loads(messages[-1]["content"])
             content = "bad JSON" if len(seen) == 1 else _stage_payload(
                 input_packet["payload_schema"], input_packet["input"],
             )
-            return content, "qualified-local", {
+            return content, "gpt-6.3-astra", {
                 "input_tokens": 1, "output_tokens": 1, "total_tokens": 2, "known": True,
             }
 
         native = {"schema": NATIVE["schema"], "default_route": {
-            "provider": "local-ollama", "model": "qualified-local",
+            "provider": "openai-compatible", "model": "gpt-6.3-astra", "base_url": "https://api.openai.com/v1",
             "reasoning_capabilities": ["low", "high"],
         }}
-        with patch.dict(os.environ, {"SENSEI_REASONING": "low"}, clear=True):
+        with patch.dict(os.environ, {"SENSEI_REASONING": "low", "OPENAI_API_KEY": "dummy"}, clear=True):
             artifact = run_acceptance_stage(
                 request_id="effort-repair", operation_id="op-effort-repair", attempt_id="att-effort-repair",
                 subject=_subject(), story_input=_story(), route=resolve_stage_route(native, "acceptance"),
@@ -615,20 +623,28 @@ class RepositoryDefaultTests(unittest.TestCase):
             (root / ".git").mkdir()
             (root / ".sensei.yml").write_bytes(contents)
             expected = {
-                "acceptance": "gemma4:latest", "verification": "gemma4:latest",
-                "integration": "qwen2.5-coder:14b", "formal": "gemma4:latest",
-                "failure-analysis": "gemma4:latest",
+                stage: "deepseek-v4.1-flash:1214"
+                for stage in ("acceptance", "verification", "integration", "formal", "failure-analysis")
             }
             for stage, model in expected.items():
                 with self.subTest(stage=stage):
                     result = subprocess.run(
-                        [*_cli(), "planner-validate-config", "--stage", stage],
+                        [*_cli(), "planner-validate-config", "--stage", stage, "--allow-missing-credentials"],
                         cwd=root, env=env, capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     route = json.loads(result.stdout)["resolved_route"]
-                    self.assertEqual((route["provider"], route["model"]), ("local-ollama", model))
+                    self.assertEqual((route["provider"], route["model"]), ("cloud-ollama", model))
                     self.assertNotIn("request_options", route)
+                    self.assertEqual(route["base_url"], "https://ollama.com/api")
+            local_example = defaults.parent / "docs/qa-local.sensei.yml"
+            local = subprocess.run(
+                [*_cli(), "planner-validate-config", "--stage", "integration", "--sensei-config", str(local_example)],
+                cwd=root, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(local.returncode, 0, local.stdout + local.stderr)
+            local_route = json.loads(local.stdout)["resolved_route"]
+            self.assertEqual((local_route["provider"], local_route["model"]), ("local-ollama", "qwen2.5-coder:14b"))
             check = subprocess.run(
                 [*_cli(), "planner-validate-config", "--stage", "integration", "--allow-missing-credentials"],
                 cwd=root, env={**env, "SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-6.2-sol"},
@@ -654,10 +670,158 @@ class RepositoryDefaultTests(unittest.TestCase):
             self.assertEqual([entry["id"] for entry in plan["stages"]], [
                 "acceptance", "edge-cases", "verification", "integration",
             ])
-            self.assertEqual(plan["stages"][1]["route"]["model"], "gemma4:latest")
+            self.assertEqual(plan["stages"][1]["route"]["model"], "deepseek-v4.1-flash:1214")
             missing = subprocess.run(
                 [*_cli(), "planner-validate-config", "--stage", "acceptance"],
                 cwd=outside, env=env, capture_output=True, text=True,
             )
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("llm_route_unconfigured", missing.stdout + missing.stderr)
+
+
+class CapabilityConformanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from hashlib import sha256
+        from importlib.resources import files
+
+        path = Path(__file__).resolve().parents[1] / "fixtures/llm-routing/provider-capability-vectors-v1.json"
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != "d49e6896b76b09d17744ce65bc9dd88f54b549d54516be0acd12f1e40cdc1935":
+            raise AssertionError("shared capability vectors changed")
+        catalog = files("qasensei_v2.planner").joinpath("provider-capabilities-v1.json").read_bytes()
+        if sha256(catalog).hexdigest() != "a7242fc947f456945a5566251934fd3379f4e5b0bea9aaaaadbe14203fbf416f":
+            raise AssertionError("packaged shared capability catalog changed")
+        cls.suite = json.loads(raw)
+
+    def test_shared_wire_vectors_at_the_actual_qa_transport_boundary(self):
+        from unittest.mock import patch
+        from qasensei_v2.planner.transport import _default_transport_call
+
+        self.assertEqual(self.suite["schema"], "sensei.provider-capability-vectors/1")
+        self.assertEqual(len(self.suite["wire"]), 18)
+        for vector in self.suite["wire"]:
+            with self.subTest(vector=vector["id"]), patch.dict(
+                os.environ, {"OPENAI_API_KEY": "test-placeholder-only"}, clear=True,
+            ), patch("qasensei_v2.planner.transport._http_post_json") as sender:
+                want = vector["expect"]
+                invocation = {
+                    **({"model": vector["model"]} if vector["model"] else {}),
+                    **({"reasoning": vector["reasoning"]} if "reasoning" in vector else {}),
+                }
+                if "native_logical_effort" in vector:
+                    invocation["provider_options"] = {"openai-compatible": {
+                        "reasoning_effort": vector["native_logical_effort"],
+                    }}
+                if vector["profile"] != "openai.chat.text.v1":
+                    # QA has only the Chat adapter. Its public resolver must
+                    # refuse an explicit Responses profile, not substitute Chat.
+                    with self.assertRaises(QAError) as refusal:
+                        resolve_stage_route(None, "acceptance", env={}, invocation={
+                            "provider": vector["profile"], **invocation,
+                        }, require_credentials=False)
+                    self.assertIn(refusal.exception.code, {"invalid_routing_config", "llm_route_unconfigured"})
+                    sender.assert_not_called()
+                    continue
+
+                config = None
+                if "endpoint_origin" in vector:
+                    config = {"schema": NATIVE["schema"], "default_route": {
+                        "provider": "openai-compatible", "model": vector["model"],
+                        "base_url": f"{vector['endpoint_origin']}/v1",
+                    }}
+                else:
+                    invocation["provider"] = "openai-compatible"
+                if "outcome" in want:
+                    with self.assertRaises(QAError) as refusal:
+                        resolve_stage_route(config, "acceptance", env={}, invocation=invocation,
+                                            require_credentials=False)
+                    expected = {
+                        "unsupported_option": {"unsupported_reasoning", "invalid_routing_config"},
+                        "option_conflict": {"reasoning_conflict"},
+                        "not_first_party_or_unqualified": {"unsupported_reasoning"},
+                        "missing_route": {"llm_route_unconfigured"},
+                    }
+                    self.assertIn(refusal.exception.code, expected[want["outcome"]])
+                    sender.assert_not_called()
+                    continue
+                route = resolve_stage_route(config, "acceptance", env={}, invocation=invocation,
+                                            require_credentials=False)
+                sender.return_value = {
+                    "choices": [{"message": {"content": "{}"}}], "model": vector["model"],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+                }
+                _default_transport_call({**route, "max_tokens": 400}, [])
+                url, request = sender.call_args.args
+                self.assertEqual(url, "https://api.openai.com/v1/chat/completions")
+                self.assertEqual(request["max_completion_tokens"], 400)
+                self.assertEqual(request["model"], vector["model"])
+                if "wire_path" in want:
+                    self.assertEqual(request[want["wire_path"]], want["wire_value"])
+                    self.assertEqual(route["reasoning_capability"]["profile"], vector["profile"])
+                    self.assertEqual(route["reasoning_capability"]["status"], "documented-contract-not-live-qualified")
+                else:
+                    self.assertNotIn("reasoning_capability", route)
+                for key in want.get("omit", []):
+                    self.assertNotIn(key, request)
+
+    def test_shared_resolution_vectors_through_qa_public_seams(self):
+        from unittest.mock import patch
+        from qasensei_v2.planner.repository_routing import load_repository_routing
+
+        self.assertEqual(len(self.suite["resolution"]), 5)
+        for vector in self.suite["resolution"]:
+            def alias(provider):
+                return "openai-compatible" if provider == "openai" else provider
+
+            with self.subTest(vector=vector["id"]), patch("qasensei_v2.planner.transport._http_post_json") as sender:
+                if "layers_low_to_high" in vector:
+                    env = {}
+                    shared = None
+                    for record in vector["layers_low_to_high"]:
+                        values = {key: value for key, value in record.items() if key != "source"}
+                        if "provider" in values:
+                            values["provider"] = alias(values["provider"])
+                        if "provider_options" in values:
+                            values["provider_options"] = {alias(k): v for k, v in values["provider_options"].items()}
+                        if record["source"] == "shared.global":
+                            shared = {"schema": 1, "llm": {"default": values}}
+                        else:
+                            prefix = "SENSEI_QA_ACCEPTANCE" if record["source"] == "env.stage" else "SENSEI"
+                            env.update({f"{prefix}_{key.upper()}": value for key, value in values.items()})
+                    route = resolve_stage_route(None, "acceptance", env=env, shared_config=shared,
+                                                require_credentials=False)
+                    want = vector["expect"]
+                    self.assertEqual(route.get("reasoning"), want["reasoning"])
+                    if want.get("forbid_native_effort"):
+                        self.assertNotIn("request_options", route)
+                    if want.get("discarded_source"):
+                        self.assertTrue(any(item["source"] == want["discarded_source"]
+                                            for item in route["reasoning_dropped"]))
+                    if want.get("source"):
+                        self.assertEqual(route["route_sources"]["reasoning"], want["source"])
+                elif vector["id"] == "off-string-vs-false":
+                    with tempfile.TemporaryDirectory() as td:
+                        path = Path(td) / ".sensei.yml"
+                        for source, want in zip(vector["inputs"], vector["expect"], strict=True):
+                            path.write_text(
+                                "schema: 1\nllm:\n  default:\n    provider: openai-compatible\n"
+                                f"    model: gpt-5.1\n    {source}\n", encoding="utf-8",
+                            )
+                            if want == "typed_error_no_calls":
+                                with self.assertRaises(QAError) as refusal:
+                                    load_repository_routing(path)
+                                self.assertEqual(refusal.exception.code, "invalid_routing_config")
+                            else:
+                                route = resolve_stage_route(None, "acceptance", env={},
+                                                            shared_config=load_repository_routing(path),
+                                                            require_credentials=False)
+                                self.assertEqual(route["reasoning"], want)
+                else:
+                    self.assertEqual(vector["id"], "retained-operation")
+                    RoutingConformanceTests._assert_replay(self, {
+                        "admitted": {"provider": "openai-compatible", "model": "gpt-6.2-sol", "reasoning": "medium"},
+                        "env_after_admission": {"SENSEI_REASONING": "off", "SENSEI_MODEL": "different-model"},
+                        "expect": {"provider": "openai-compatible", "model": "gpt-6.2-sol"},
+                    })
+                sender.assert_not_called()

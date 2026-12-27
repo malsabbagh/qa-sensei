@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from ..common import CAP, QAError, is_int, loads_strict, read_regular
 from .reasoning import (
     FIRST_PARTY_OPENAI_BASE as _FIRST_PARTY_OPENAI_BASE,
+    known_first_party_model,
     resolve_reasoning,
     validate_capabilities,
     validate_intent,
@@ -53,7 +54,6 @@ DEFAULT_BASE_URLS = {
 }
 
 # Canonical adapter capabilities, not default provider or model selections.
-_OPENAI_MODEL_FAMILY = re.compile(r"^(?:gpt-[0-9]|o[0-9]+(?:-|$))")
 
 DEFAULT_CREDENTIAL_ENVS = {
     "local-ollama": None,
@@ -442,21 +442,24 @@ def resolve_stage_route(
             raw["base_url"] = endpoint
     if (
         (provider in {"local-ollama", "cloud-ollama"} and model_source != provider_source
-         and _OPENAI_MODEL_FAMILY.match(model))
+         and known_first_party_model(model))
         or (provider == "openai-compatible" and raw.get("base_url") == _FIRST_PARTY_OPENAI_BASE
             and ":" in model and not model.startswith("ft:"))
     ):
         raise _route_missing(stage, "incompatible_model")
 
     route = _normalize_route(raw, f"{stage}.route")
-    options = resolve_reasoning(layers, route, stage)
+    options = resolve_reasoning(layers, route, stage, {
+        **DEFAULT_BASE_URLS, "openai-compatible": _FIRST_PARTY_OPENAI_BASE,
+    })
     route_sources = {"provider": provider_source, "model": model_source}
-    if options:
-        route_sources["reasoning"] = options.pop("reasoning_source")
-        native_options_source = options.pop("provider_options_source", None)
-        if native_options_source:
-            route_sources["provider_options"] = native_options_source
-        route.update(options)
+    reasoning_source = options.pop("reasoning_source", None)
+    if reasoning_source:
+        route_sources["reasoning"] = reasoning_source
+    native_options_source = options.pop("provider_options_source", None)
+    if native_options_source:
+        route_sources["provider_options"] = native_options_source
+    route.update(options)
     cred_env = route["credential_env"]
     has_cred = bool(cred_env and environ.get(cred_env))
     if require_credentials and cred_env and not has_cred:
@@ -475,7 +478,7 @@ def resolve_stage_route(
     return {
         **route,
         "stage": stage,
-        "override_applied": (provider_source, model_source) != ("native.tool", "native.tool"),
+        "override_applied": any(source != "native.tool" for source in route_sources.values()),
         "base_url_host": parsed.hostname or "",
         "credential_present": has_cred if cred_env else None,
         "route_sources": route_sources,

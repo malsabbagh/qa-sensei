@@ -76,26 +76,35 @@ or Review-specific review policies.
 
 ### Defaults shipped in this checkout
 
-The versioned [`.sensei.yml`](../.sensei.yml) uses the existing
-[installed local planner qualification](#real-installed-wheel-live-qualification-receipt-58-76-77-78):
-`local-ollama` with `gemma4:latest` for acceptance, verification, and
-registered advisers, and `qwen2.5-coder:14b` for applicable integration.
-Formal design and failure analysis inherit `gemma4:latest` when explicitly
-requested; setting their routes does not activate them. The file declares
-no Review route and sends no reasoning preference by default. Local live
-runs require Ollama and those model tags to already be installed; the CLI
-does not fetch models, start a service, or switch to a cloud endpoint.
+The versioned [`.sensei.yml`](../.sensei.yml) selects the
+[documented direct Ollama Cloud API route](https://ollama.com/library/deepseek-v4.1-flash:1214-cloud):
+`cloud-ollama` with `deepseek-v4.1-flash:1214`. The `-cloud` tag in
+Ollama's local CLI examples is not the model ID used by its direct Cloud API.
+Acceptance, verification, applicable integration and any registered
+adviser inherit this QA-only default. Formal design and failure analysis
+inherit it only when explicitly requested. The file does not enable
+optional features, set Review routing, or send a reasoning preference.
+This is a documented cloud candidate, **not a live-qualified QA route**;
+a live run requires the existing `OLLAMA_API_KEY` environment channel and
+uses Ollama Cloud quota. Missing credentials never fall back to local Ollama.
+
+The [local profile](qa-local.sensei.yml) is an explicit opt-in alternative:
+`local-ollama`/`gemma4:latest`, with `qwen2.5-coder:14b` for applicable
+integration. This preserves the choices from the
+[retained installed local qualification](#real-installed-wheel-live-qualification-receipt-58-76-77-78).
+It requires a local Ollama service and those model tags already installed;
+the CLI never fetches models or starts a service. Select it with
+`qa-sensei workflow-explain --sensei-config docs/qa-local.sensei.yml` or pass
+the same config flag to an explicitly requested planner command.
 
 From this checkout or the extracted source archive, install with
 `python -m pip install '.[routing-yaml]'`, then run
-`qa-sensei workflow-explain` to see the applicable recipe defaults without a
-model call. The wheel does not install this repository configuration into
-other working directories. Use explicit environment variables or place a
-`.sensei.yml` in another checkout to configure those runs. To switch all
-QA planner stages to first-party OpenAI, set both `SENSEI_QA_PROVIDER` to
-`openai-compatible` and `SENSEI_QA_MODEL` to your OpenAI model; these tool
-variables override even the versioned integration route. For just one
-stage, use the corresponding stage-scoped pair below.
+`qa-sensei workflow-explain` to inspect the defaults without a model call.
+The wheel does not install checkout defaults into other directories. To
+switch all QA stages to first-party OpenAI, set `SENSEI_QA_PROVIDER` to
+`openai-compatible` and `SENSEI_QA_MODEL` to your OpenAI model; the pair
+overrides the checkout config. For just one stage, use the corresponding
+stage-scoped pair below.
 
 ### Example configuration for another checkout
 
@@ -205,8 +214,10 @@ model. A missing or blank variable inherits; omitted reasoning stays
 omitted on the wire. `off`, `low`, `medium`, and `high` express
 portable intent. No unsupported intent is translated to a weaker setting.
 For example `off` maps to OpenAI's `none` where accepted; the GPT-6.2
-models reject that choice. A portable intent that survives a model override
-must be supported by the newly selected exact adapter, endpoint and model.
+models reject that choice. A standalone reasoning-only setting can carry
+across a model override only when the newly selected exact adapter, endpoint and model support it.
+Intent declared alongside provider/model is scoped to that resolved tuple
+and discarded, with its source reported, when the tuple changes.
 
 For native controls use `provider_options` in routing configuration or
 explicit `--provider-options '<JSON object>'`, not as an environment
@@ -217,34 +228,29 @@ variable. QA currently declares these options:
 | `openai-compatible` | `reasoning_effort` | The exact model and Chat Completions profile support the requested value |
 | `local-ollama`, `cloud-ollama` | `think` | The exact endpoint/model exposes the requested boolean or named level |
 
-Native options do not move to a different provider, model, or endpoint.
-If both a portable intent and a native setting are present, their wire
-values must agree. A model with only a boolean on/off control cannot
-silently substitute `true` for `low`, `medium`, or `high`.
+Native options tied to a specific provider/model/endpoint are discarded
+with explicit provenance when that route changes. If both applicable
+portable intent and a native setting are present, their wire values must
+agree. The Ollama adapter understands the `think` protocol field, but the
+current shared capability manifest qualifies no Ollama model/setting tuple;
+an explicit unqualified request fails instead of assuming a level.
 
-QA includes a small [documented OpenAI Chat Completions](https://developers.openai.com/api/docs/guides/reasoning)
-capability table for exact first-party models. Other supported endpoint/model
-profiles may supply an operator-qualified `reasoning_capabilities` list
-in the existing native QA JSON route. For [Ollama-compatible thinking](https://docs.ollama.com/capabilities/thinking),
-qualify the endpoint's exact model and native values, including whether
-`false` really disables the requested behavior. Example native route:
+QA packages the
+[shared non-selecting capability catalog](../qasensei_v2/planner/provider-capabilities-v1.json).
+Only its exact `openai.chat.text.v1` rows qualify reasoning on QA's current
+OpenAI adapter. QA does not substitute Chat Completions for a Responses
+profile; for example, GPT‑6.3 Astra's Responses `max` is not supported by
+QA's Chat adapter. The catalog never chooses a provider or model. A native
+QA profile's optional `reasoning_capabilities` can only narrow documented
+values for its matching route; a declaration cannot qualify a custom origin
+or add a capability. No live discovery or fallback is performed.
 
-```json
-{
-  "provider": "local-ollama",
-  "model": "your-qualified-local-model-id",
-  "base_url": "http://127.0.0.1:11434/api",
-  "reasoning_capabilities": ["low", "medium", "high"],
-  "provider_options": {"local-ollama": {"think": "high"}}
-}
-```
-
-This declaration binds to the exact provider, model and base URL and is
-not which model to select globally. QA does not perform live capability
-discovery. Unsupported capability or contradictory settings produce a typed
-configuration error before transport. `workflow-explain` shows the
-admitted options and their sources without dispatch; an effective option
-change changes the live workflow's route identity.
+Unsupported capability or contradictory settings produce a typed error
+before dispatch. `workflow-explain` shows admitted settings, provenance,
+dropped options and the capability profile/catalog digest without dispatch.
+The admitted settings and capability digest are part of the live workflow
+checkpoint identity. Shared fixtures provide mock-contract verification,
+not live provider qualification.
 
 ## Required formal evidence
 
