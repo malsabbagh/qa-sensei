@@ -543,24 +543,44 @@ def _cmd_reconcile(rest):
     return 0 if cleanup_status == "clean" else 2
 
 
+def _add_planner_route_args(parser):
+    parser.add_argument("--config", default=None, help="Optional native QA planner JSON")
+    parser.add_argument("--sensei-config", default=None, help="Optional explicit .sensei.yml path")
+    parser.add_argument("--provider", default=None, help="Explicit provider for this invocation")
+    parser.add_argument("--model", default=None, help="Explicit model for this invocation")
+
+
+def _planner_route_inputs(args):
+    from .planner import load_planner_config
+    from .planner.repository_routing import load_repository_routing
+
+    native = load_planner_config(args.config) if args.config else None
+    shared = load_repository_routing(args.sensei_config)
+    invocation = {k: v for k, v in {"provider": args.provider, "model": args.model}.items() if v is not None}
+    return native, {"shared_config": shared, "invocation": invocation}
+
+
 def _cmd_planner_validate_config(rest):
     parser = _V2Parser(prog="qa-sensei planner-validate-config")
-    parser.add_argument("--config", required=True)
+    _add_planner_route_args(parser)
     parser.add_argument("--stage", default=None)
     parser.add_argument("--allow-missing-credentials", action="store_true", default=False)
     args = parser.parse_args(rest)
 
-    from .planner import load_planner_config, resolve_stage_route
+    from .planner import resolve_stage_route
 
-    config = load_planner_config(args.config)
+    config, route_kwargs = _planner_route_inputs(args)
     if args.stage is not None:
         resolved = resolve_stage_route(
             config,
             args.stage,
             require_credentials=not args.allow_missing_credentials,
+            **route_kwargs,
         )
         emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "resolved_route": resolved})
     else:
+        if config is None:
+            raise QAError("pass --stage to validate an effective route without native --config", code="invalid_arguments")
         emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "config": config})
     return 0
 
@@ -606,7 +626,7 @@ def _cmd_planner_replay(rest):
 
 def _cmd_plan_acceptance(rest):
     parser = _V2Parser(prog="qa-sensei plan-acceptance")
-    parser.add_argument("--config", required=True)
+    _add_planner_route_args(parser)
     parser.add_argument("--story", required=True)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--request-id", default="req-acceptance-1")
@@ -617,11 +637,11 @@ def _cmd_plan_acceptance(rest):
     args = parser.parse_args(rest)
 
     from .common import canon, write_exclusive
-    from .planner import load_planner_config, resolve_stage_route
+    from .planner import resolve_stage_route
     from .planner.acceptance import run_acceptance_stage
 
-    config = load_planner_config(args.config)
-    route = resolve_stage_route(config, "acceptance")
+    config, route_kwargs = _planner_route_inputs(args)
+    route = resolve_stage_route(config, "acceptance", **route_kwargs)
     story = loads_strict(read_regular(args.story, limit=CAP))
     subject = loads_strict(read_regular(args.subject, limit=CAP))
     prior = loads_strict(read_regular(args.prior, limit=CAP)) if args.prior else None
@@ -643,7 +663,7 @@ def _cmd_plan_acceptance(rest):
 
 def _cmd_plan_verification(rest):
     parser = _V2Parser(prog="qa-sensei plan-verification")
-    parser.add_argument("--config", required=True)
+    _add_planner_route_args(parser)
     parser.add_argument("--acceptance", required=True)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--profiles", required=True, help="Comma-separated qualified profile IDs")
@@ -657,11 +677,11 @@ def _cmd_plan_verification(rest):
     args = parser.parse_args(rest)
 
     from .common import canon, write_exclusive
-    from .planner import load_planner_config, resolve_stage_route
+    from .planner import resolve_stage_route
     from .planner.verification import run_verification_stage
 
-    config = load_planner_config(args.config)
-    route = resolve_stage_route(config, "verification")
+    config, route_kwargs = _planner_route_inputs(args)
+    route = resolve_stage_route(config, "verification", **route_kwargs)
     acceptance_out = loads_strict(read_regular(args.acceptance, limit=CAP))
     subject = loads_strict(read_regular(args.subject, limit=CAP))
     profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
@@ -721,7 +741,7 @@ def _cmd_plan_prioritize(rest):
 
 def _cmd_plan_integration(rest):
     parser = _V2Parser(prog="qa-sensei plan-integration")
-    parser.add_argument("--config", required=True)
+    _add_planner_route_args(parser)
     parser.add_argument("--verification", required=True)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--contracts", default=None)
@@ -734,16 +754,18 @@ def _cmd_plan_integration(rest):
     args = parser.parse_args(rest)
 
     from .common import canon, write_exclusive
-    from .planner import load_planner_config, resolve_stage_route
+    from .planner import resolve_stage_route
     from .planner.integration import run_integration_stage
 
     ver_out = loads_strict(read_regular(args.verification, limit=CAP))
     subject = loads_strict(read_regular(args.subject, limit=CAP))
     contracts = loads_strict(read_regular(args.contracts, limit=CAP)) if args.contracts else None
     envs = [e.strip() for e in args.environments.split(",") if e.strip()]
-    config = load_planner_config(args.config)
     obligations = (ver_out.get("payload") or {}).get("boundary_obligations") or []
-    route = resolve_stage_route(config, "integration", require_credentials=bool(obligations))
+    route = {}
+    if obligations:
+        config, route_kwargs = _planner_route_inputs(args)
+        route = resolve_stage_route(config, "integration", **route_kwargs)
     result = run_integration_stage(
         request_id=args.request_id,
         operation_id=args.operation_id,
@@ -838,7 +860,7 @@ def _cmd_compile_oracle(rest):
 
 def _cmd_plan_formal(rest):
     parser = _V2Parser(prog="qa-sensei plan-formal")
-    parser.add_argument("--config", required=True)
+    _add_planner_route_args(parser)
     parser.add_argument("--verification", required=True)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--criterion-id", action="append", default=[])
@@ -852,11 +874,13 @@ def _cmd_plan_formal(rest):
     args = parser.parse_args(rest)
 
     from .common import canon, write_exclusive
-    from .planner import load_planner_config, resolve_stage_route
+    from .planner import resolve_stage_route
     from .planner.formal import run_formal_stage
 
-    config = load_planner_config(args.config)
-    route = resolve_stage_route(config, "formal", require_credentials=False)
+    route = {}
+    if not args.not_requested and args.criterion_id:
+        config, route_kwargs = _planner_route_inputs(args)
+        route = resolve_stage_route(config, "formal", **route_kwargs)
     ver_out = loads_strict(read_regular(args.verification, limit=CAP))
     subject = loads_strict(read_regular(args.subject, limit=CAP))
     specs = loads_strict(read_regular(args.property_specs, limit=CAP)) if args.property_specs else {}
@@ -927,7 +951,7 @@ def _cmd_formal_check(rest):
 
 def _cmd_explain_failure(rest):
     parser = _V2Parser(prog="qa-sensei explain-failure")
-    parser.add_argument("--config", required=True)
+    _add_planner_route_args(parser)
     parser.add_argument("--export", required=True)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--request-id", default="req-failure-1")
@@ -937,11 +961,11 @@ def _cmd_explain_failure(rest):
     args = parser.parse_args(rest)
 
     from .common import canon, write_exclusive
-    from .planner import load_planner_config, resolve_stage_route
+    from .planner import resolve_stage_route
     from .planner.failure_analyst import run_failure_analyst
 
-    config = load_planner_config(args.config)
-    route = resolve_stage_route(config, "failure-analysis")
+    config, route_kwargs = _planner_route_inputs(args)
+    route = resolve_stage_route(config, "failure-analysis", **route_kwargs)
     export_obj = loads_strict(read_regular(args.export, limit=CAP))
     subject = loads_strict(read_regular(args.subject, limit=CAP))
     result = run_failure_analyst(
@@ -962,23 +986,23 @@ def _cmd_explain_failure(rest):
 def _cmd_workflow_explain(rest):
     parser = _V2Parser(prog="qa-sensei workflow-explain")
     parser.add_argument("--workflow", default=None, help="Optional trusted sensei.qa.workflow-overlay/1.0 JSON file")
-    parser.add_argument("--config", default=None, help="Optional sensei.qa.planner-config/1.0 JSON file")
+    _add_planner_route_args(parser)
     parser.add_argument("--profiles", default="", help="Optional comma-separated qualified profile IDs")
     args = parser.parse_args(rest)
 
-    from .planner import load_planner_config
     from .planner.workflow import explain_workflow_recipe, load_workflow_overlay
 
     overlay = overlay_dir = overlay_sha = None
     if args.workflow:
         overlay, overlay_dir, overlay_sha = load_workflow_overlay(args.workflow)
-    planner_cfg = load_planner_config(args.config) if args.config else None
+    planner_cfg, route_kwargs = _planner_route_inputs(args)
     profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
     plan = explain_workflow_recipe(
         overlay=overlay,
         overlay_dir=overlay_dir,
         overlay_sha256=overlay_sha,
         planner_config=planner_cfg,
+        **route_kwargs,
         qualified_profiles=profiles,
     )
     emit(plan)
@@ -987,7 +1011,7 @@ def _cmd_workflow_explain(rest):
 
 def _cmd_plan_workflow(rest):
     parser = _V2Parser(prog="qa-sensei plan-workflow")
-    parser.add_argument("--config", required=True)
+    _add_planner_route_args(parser)
     parser.add_argument("--story", required=True)
     parser.add_argument("--subject", required=True)
     parser.add_argument("--profiles", required=True, help="Comma-separated qualified profile IDs")
@@ -1008,14 +1032,13 @@ def _cmd_plan_workflow(rest):
     parser.add_argument("--out-dir", required=True)
     args = parser.parse_args(rest)
 
-    from .planner import load_planner_config
     from .planner.workflow import (
         load_prior_workflow_artifacts,
         load_workflow_overlay,
         run_planning_workflow,
     )
 
-    config = load_planner_config(args.config)
+    config, route_kwargs = _planner_route_inputs(args)
     story = loads_strict(read_regular(args.story, limit=CAP))
     subject = loads_strict(read_regular(args.subject, limit=CAP))
     profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
@@ -1037,6 +1060,7 @@ def _cmd_plan_workflow(rest):
         story_input=story,
         qualified_profiles=profiles,
         planner_config=config,
+        **route_kwargs,
         overlay=overlay,
         overlay_dir=overlay_dir,
         overlay_sha256=overlay_sha,

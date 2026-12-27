@@ -54,3 +54,5 @@ include tests/test_retry_amplification.py tests/qualify_retry_amplification.py
 include tests/test_workspace_checkpoint.py
 include fixtures/workspace-v1/invalid/checkpoint-namespace-collision.json
 include tests/qualify_checkpoint_workspace.py
+include fixtures/llm-routing/route-conformance-v1.json
+include tests/test_planner_route_overrides.py tests/test_planner_stage_manifests_profiles.py

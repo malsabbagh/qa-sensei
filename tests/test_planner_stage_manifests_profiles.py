@@ -509,7 +509,8 @@ class PlannerStageManifestTests(unittest.TestCase):
             finally:
                 sym_dir.unlink()
 
-            # 6. Profile drift on verification cleanly invalidates verification + integration, reusing acceptance!
+            # 6. Route drift holds the old operation. A new operation can
+            # selectively reuse the unchanged acceptance checkpoint.
             drift_cfg = deepcopy(cfg)
             drift_cfg["stage_overrides"]["verification"] = {
                 "provider": "local-ollama",
@@ -520,17 +521,23 @@ class PlannerStageManifestTests(unittest.TestCase):
                 "max_repair_attempts": 0,
             }
             calls_drift: list[dict] = []
-            res_drift = run_planning_workflow(
+            common = dict(
                 request_id="r-drift",
-                operation_id="op1",
                 subject=_subject(),
                 story_input=_story(),
                 qualified_profiles=["installed-package/1"],
                 planner_config=drift_cfg,
                 interface_contracts=_contracts(),
-                out_dir=out_dir,
+                stage_dir=out_dir,
                 resume=True,
                 transport_fn=_fake_transport(calls_drift),
+            )
+            with self.assertRaises(QAError) as route_drift:
+                run_planning_workflow(operation_id="op1", out_dir=out_dir, **common)
+            self.assertEqual(route_drift.exception.code, "llm_route_changed")
+            self.assertEqual(calls_drift, [])
+            res_drift = run_planning_workflow(
+                operation_id="op1-new-route", out_dir=root / "new-route", **common,
             )
             self.assertEqual(res_drift["manifest"]["reused_stages"], ["acceptance"])
             self.assertEqual(res_drift["manifest"]["executed_stages"], ["verification", "integration"])

@@ -16,6 +16,13 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from ..common import CAP, QAError, is_int, loads_strict, read_regular
+from .repository_routing import (
+    check_stage_ids,
+    parse_hosted_stage_routes,
+    stage_env_suffix,
+    validate_pair,
+    validate_repository_routing,
+)
 
 PLANNER_CONFIG_SCHEMA = "sensei.qa.planner-config/1.0"
 
@@ -37,6 +44,10 @@ DEFAULT_BASE_URLS = {
     "local-ollama": "http://127.0.0.1:11434/api",
     "cloud-ollama": "https://ollama.com/api",
 }
+
+# Canonical adapter capabilities, not default provider or model selections.
+_FIRST_PARTY_OPENAI_BASE = "https://api.openai.com/v1"
+_OPENAI_MODEL_FAMILY = re.compile(r"^(?:gpt-[0-9]|o[0-9]+(?:-|$))")
 
 DEFAULT_CREDENTIAL_ENVS = {
     "local-ollama": None,
@@ -295,26 +306,127 @@ def load_planner_config(path: str) -> dict:
     return validate_planner_config(data)
 
 
+def _env_pair(env: Mapping[str, str], prefix: str) -> dict:
+    pair = {}
+    for key in ("provider", "model"):
+        value = env.get(f"{prefix}_{key.upper()}")
+        if value and value.strip():
+            pair[key] = value.strip()
+    return pair
+
+
+def _route_missing(stage: str, reason: str) -> QAError:
+    return QAError(
+        f"stage '{stage}' has no compatible configured LLM route ({reason}); "
+        "set SENSEI provider/model environment overrides or explicit repository/native configuration",
+        code="llm_route_unconfigured",
+        details={"stage": stage, "reason": reason},
+    )
+
+
 def resolve_stage_route(
-    config: dict,
+    config: dict | None,
     stage: str,
     *,
     env: Mapping[str, str] | None = None,
+    shared_config: dict | None = None,
+    invocation: dict | None = None,
+    native_stage: dict | None = None,
+    advisory_ids: tuple[str, ...] = (),
     require_credentials: bool = True,
 ) -> dict:
-    """Resolve the exact route for `stage` with zero silent fallback."""
-    if stage not in PLANNER_STAGES:
+    """Freeze a registered stage's explicit provider/model route before model dispatch."""
+    advisory_stages = tuple(f"advice-{sid}" for sid in advisory_ids)
+    registered = (*PLANNER_STAGES, *advisory_stages)
+    check_stage_ids(registered, "registered QA planner stages")
+    if stage not in registered:
         raise QAError(
             f"unknown planner stage: {stage!r}",
             code="invalid_routing_config",
             details={"stage": stage},
         )
-    normalized = validate_planner_config(config)
-    overrides = normalized["stage_overrides"]
-    is_override = stage in overrides
-    route = dict(overrides[stage] if is_override else normalized["default_route"])
-    cred_env = route["credential_env"]
     environ = env if env is not None else os.environ
+    cfg = validate_planner_config(config) if config is not None else None
+    shared = validate_repository_routing(shared_config) if shared_config is not None else {}
+    shared_tool = shared.get("tools", {}).get("qa", {})
+    hosted = parse_hosted_stage_routes(environ.get("SENSEI_STAGE_ROUTES"))
+    configured_stages = {*hosted, *shared_tool.get("stages", {})}
+    check_stage_ids((*registered, *sorted(configured_stages)), "QA route stage IDs")
+    unknown = sorted(s for s in configured_stages if s not in PLANNER_STAGES and not s.startswith("advice-"))
+    if unknown:
+        raise QAError(
+            f"unknown QA route stage(s): {', '.join(unknown)}",
+            code="invalid_routing_config",
+            details={"stages": unknown},
+        )
+    stage_env = _env_pair(environ, f"SENSEI_QA_{stage_env_suffix(stage)}")
+    for key, value in hosted.get(stage, {}).items():
+        if key in stage_env and stage_env[key] != value:
+            raise QAError(
+                f"conflicting stage environment routes for stage '{stage}', field '{key}'",
+                code="invalid_routing_config",
+                details={"stage": stage, "field": key},
+            )
+        stage_env[key] = value
+
+    layers = [
+        ("invocation", validate_pair(invocation, "invocation") if invocation else {}),
+        ("env.stage", stage_env),
+        ("env.tool", _env_pair(environ, "SENSEI_QA")),
+        ("env.global", _env_pair(environ, "SENSEI")),
+        ("shared.stage", shared_tool.get("stages", {}).get(stage, {})),
+        ("shared.tool", shared_tool.get("default", {})),
+        ("shared.global", shared.get("default", {})),
+        ("native.overlay", native_stage or {}),
+        ("native.stage", cfg["stage_overrides"].get(stage, {}) if cfg else {}),
+        ("native.tool", cfg["default_route"] if cfg else {}),
+    ]
+    provider_entry = next(((source, layer) for source, layer in layers if "provider" in layer), None)
+    model_index = next((idx for idx, (_, layer) in enumerate(layers) if "model" in layer), None)
+    if provider_entry is None:
+        raise _route_missing(stage, "missing_provider" if model_index is not None else "missing_provider_and_model")
+    if model_index is None:
+        raise _route_missing(stage, "missing_model")
+    provider_source, profile = provider_entry
+    provider = profile["provider"]
+    model_source, model_layer = layers[model_index]
+    model = model_layer["model"]
+    # When a model was configured under a different provider, don't move it
+    # to the new provider. A higher-priority model-only override applies to
+    # the explicit provider resolved below it.
+    model_profile = next((layer for _, layer in layers[model_index:] if "provider" in layer), {})
+    if model_profile.get("provider", provider) != provider:
+        raise _route_missing(stage, "missing_or_incompatible_model")
+
+    # Operational limits are native controls, not provider credentials or
+    # destinations. Keep explicit native limits when overlaying a route.
+    controls = {}
+    for source, layer in reversed(layers):
+        if source.startswith("native."):
+            controls.update({
+                key: layer[key] for key in ("timeout_seconds", "max_tokens", "max_repair_attempts")
+                if key in layer
+            })
+
+    raw = {**controls, **profile, "model": model}
+    if not provider_source.startswith("native."):
+        # An explicitly selected provider uses its canonical adapter profile,
+        # not an endpoint or a model bound to a lower-priority custom profile.
+        endpoint = _FIRST_PARTY_OPENAI_BASE if provider == "openai-compatible" else DEFAULT_BASE_URLS.get(provider)
+        if model_profile.get("base_url") not in (None, endpoint):
+            raise _route_missing(stage, "missing_or_incompatible_model")
+        if provider == "openai-compatible":
+            raw["base_url"] = endpoint
+    if (
+        (provider in {"local-ollama", "cloud-ollama"} and model_source != provider_source
+         and _OPENAI_MODEL_FAMILY.match(model))
+        or (provider == "openai-compatible" and raw.get("base_url") == _FIRST_PARTY_OPENAI_BASE
+            and ":" in model and not model.startswith("ft:"))
+    ):
+        raise _route_missing(stage, "incompatible_model")
+
+    route = _normalize_route(raw, f"{stage}.route")
+    cred_env = route["credential_env"]
     has_cred = bool(cred_env and environ.get(cred_env))
     if require_credentials and cred_env and not has_cred:
         raise QAError(
@@ -332,7 +444,8 @@ def resolve_stage_route(
     return {
         **route,
         "stage": stage,
-        "override_applied": is_override,
+        "override_applied": (provider_source, model_source) != ("native.tool", "native.tool"),
         "base_url_host": parsed.hostname or "",
         "credential_present": has_cred if cred_env else None,
+        "route_sources": {"provider": provider_source, "model": model_source},
     }

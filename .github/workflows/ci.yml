@@ -51,7 +51,52 @@ jobs:
           qa-sensei capabilities --json
           qa-sensei capabilities --profiles --json
           QA_SENSEI_CLI="$(command -v qa-sensei)" python -I qa-test-source/test_qasensei.py -v
-          python -I -m unittest discover -s qa-test-source/tests -p 'test_*.py' -v
+          cd "$GITHUB_WORKSPACE"
+          wheel_uri="$(python -c 'from pathlib import Path; print(next(Path("dist").glob("*.whl")).resolve().as_uri())')"
+          python -m pip install "qa-sensei[routing-yaml] @ $wheel_uri"
+          cd "$RUNNER_TEMP"
+          QA_SENSEI_CLI="$(command -v qa-sensei)" python -I -m unittest discover -s qa-test-source/tests -p 'test_*.py' -v
+
+  installed-routing:
+    name: Installed QA routing / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Build and install YAML-capable CLI from the wheel
+        shell: bash
+        run: |
+          python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel
+          python -m build --no-isolation
+          wheel_uri="$(python -c 'from pathlib import Path; print(next(Path("dist").glob("*.whl")).resolve().as_uri())')"
+          python -m pip install "qa-sensei[routing-yaml] @ $wheel_uri"
+      - name: Verify installed YAML and OS environment routing without model calls
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import os
+          from pathlib import Path
+          from shutil import which
+          import tarfile
+          import unittest
+          archive = next(Path("dist").glob("*.tar.gz")).resolve()
+          work = Path(os.environ["RUNNER_TEMP"])
+          with tarfile.open(archive) as source:
+              source.extractall(work, filter="data")
+          os.environ["QA_SENSEI_CLI"] = which("qa-sensei")
+          os.chdir(work)
+          suite = unittest.defaultTestLoader.discover(
+              str(work / archive.name.removesuffix(".tar.gz") / "tests"),
+              pattern="test_planner_route_overrides.py",
+          )
+          raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+          PY
 
   real-docker-opt-in:
     if: github.event_name == 'workflow_dispatch' && inputs.run_real_docker == true

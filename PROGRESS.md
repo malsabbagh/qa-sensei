@@ -2,6 +2,17 @@
 
 This is an alpha source component.
 
+## Explicit model configuration
+
+[Planner routing](docs/staged-qa-planning.md#configure-model-routing) now
+accepts stage-, QA-, and globally scoped environment values, a shared
+`.sensei.yml` and the existing native JSON/overlay. Missing applicable
+routes refuse model dispatch. Same-operation live resume binds the exact
+admitted route. The base/offline wheel stays dependency-free; installed YAML
+support is available via the `routing-yaml` extra. Cross-platform hosted CI and
+live first-party provider qualification are separate from the local fixture
+controls.
+
 ## Installed boundary observations (#57, #76, #77)
 
 The compiler keeps the scenario's native actions in the frozen design. The

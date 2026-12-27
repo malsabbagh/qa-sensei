@@ -12,6 +12,9 @@ license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
 
+[project.optional-dependencies]
+routing-yaml = ["PyYAML>=6.0.2,<7"]
+
 [project.scripts]
 qa-sensei = "qasensei:main"
 sensei-qa = "qasensei:main"
