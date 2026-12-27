@@ -127,6 +127,52 @@ _BUDGET_VALUES = _record(**{
 })
 
 
+_NATIVE_CONTROLS = {
+    **_BUDGET_FIELDS,
+    "max_tokens": _BUDGET_FIELDS["max_output_tokens"],
+    "max_repair_attempts": _BUDGET_FIELDS["max_retries"],
+}
+_STAGE_CONTROLS = {
+    name: spec for name, spec in _NATIVE_CONTROLS.items()
+    if name not in ("max_total_calls", "total_timeout_seconds")
+}
+
+
+def _planner_route(controls):
+    return {
+        "type": "object",
+        "properties": {
+            "provider": _choice("local-ollama", "cloud-ollama", "openai-compatible"),
+            "model": TEXT,
+            "base_url": TEXT,
+            "credential_env": NULLABLE_TEXT,
+            **controls,
+            "reasoning": _choice("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+            "provider_options": {
+                "type": "object",
+                "minProperties": 1,
+                "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                "additionalProperties": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                },
+            },
+            "reasoning_capabilities": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"anyOf": [
+                    {"type": "boolean"},
+                    {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                ]},
+            },
+        },
+        "required": ["provider", "model"],
+        "additionalProperties": False,
+    }
+
+
 DEFS_V2 = {
     "file": _record(path=REL, sha256=SHA, size=UINT),
     "counts": _record(**{status: UINT for status in OUTCOMES}),
@@ -860,40 +906,8 @@ DEFS_V2 = {
         v1_projection_sha256=NULLABLE_SHA,
     ),
     # Epic #53 planner foundation schemas (#54):
-    "planner-route": {
-        "type": "object",
-        "properties": {
-            "provider": _choice("local-ollama", "cloud-ollama", "openai-compatible"),
-            "model": TEXT,
-            "base_url": TEXT,
-            "credential_env": NULLABLE_TEXT,
-            **_BUDGET_FIELDS,
-            "max_tokens": _BUDGET_FIELDS["max_output_tokens"],
-            "max_repair_attempts": _BUDGET_FIELDS["max_retries"],
-            "reasoning": _choice("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
-            "provider_options": {
-                "type": "object",
-                "minProperties": 1,
-                "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
-                "additionalProperties": {
-                    "type": "object",
-                    "minProperties": 1,
-                    "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
-                },
-            },
-            "reasoning_capabilities": {
-                "type": "array",
-                "minItems": 1,
-                "uniqueItems": True,
-                "items": {"anyOf": [
-                    {"type": "boolean"},
-                    {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
-                ]},
-            },
-        },
-        "required": ["provider", "model"],
-        "additionalProperties": False,
-    },
+    "planner-route": _planner_route(_NATIVE_CONTROLS),
+    "planner-stage-route": _planner_route(_STAGE_CONTROLS),
     "planner-config": {
         "type": "object",
         "properties": {
@@ -909,11 +923,10 @@ DEFS_V2 = {
                     "failure-analysis",
                 ),
                 "additionalProperties": {"anyOf": [
-                    _ref("planner-route"),
+                    _ref("planner-stage-route"),
                     {
                         "type": "object", "minProperties": 1, "additionalProperties": False,
-                        "properties": {k: v for k, v in _BUDGET_FIELDS.items()
-                                       if k not in ("total_timeout_seconds", "max_total_calls")},
+                        "properties": _STAGE_CONTROLS,
                     },
                 ]},
             },
@@ -1472,6 +1485,8 @@ def _validate(schema, value, path):
                     raise InvalidV2(f"{path} contains duplicate items")
                 seen.add(key)
     if isinstance(value, dict):
+        if len(value) < schema.get("minProperties", 0):
+            raise InvalidV2(f"{path} has too few properties")
         properties = schema.get("properties", {})
         missing = set(schema.get("required", ())) - value.keys()
         if missing:

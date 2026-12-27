@@ -123,6 +123,11 @@ omits the wire setting.
 
 Aggregate fields apply at invocation, QA or global scope. All other
 fields can also be scoped to a stage. The CLI operates on whole seconds.
+A saved stage reduces the number of required calls only when its profile,
+inputs, subject and parent artifacts still match. For example, changing
+the aggregate allowance changes the route profile. A one-call allowance
+cannot cover a fresh acceptance and verification pair, so the workflow
+rejects that request before dispatch.
 A socket timeout can delay returning a deadline hold if a read is already
 blocked. No runtime profile can guarantee a provider will accept an allowance.
 

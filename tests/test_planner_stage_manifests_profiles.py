@@ -783,6 +783,19 @@ class PlannerStageManifestTests(unittest.TestCase):
                 self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
                 self.assertEqual(state["calls"], [])
 
+                # The new budget invalidates all saved profiles. Do not spend
+                # the sole call on acceptance when verification cannot run.
+                limited_dir = root / "limited"
+                limited = subprocess.run(
+                    [*base_cmd[:-3], str(limited_dir), "--operation-id", "limited",
+                     "--max-total-calls", "1", "--prior-manifest", str(out_dir / "workflow-manifest.json")],
+                    cwd=root, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(limited.returncode, 2, limited.stdout + limited.stderr)
+                self.assertEqual(json.loads(limited.stdout)["code"], "insufficient_call_budget")
+                self.assertEqual(state["calls"], [])
+                self.assertFalse(limited_dir.exists())
+
                 # 4. planner-replay verifies standalone stage-manifest.json.
                 p4 = subprocess.run(
                     [str(cli), "planner-replay", "--artifact", str(acc_mf), "--stage", "acceptance"],

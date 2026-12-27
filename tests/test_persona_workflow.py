@@ -282,6 +282,33 @@ class PersonaWorkflowTests(unittest.TestCase):
         self.assertIn("insufficient_call_budget", advice["hold_reasons"][0])
         self.assertEqual(advice["route"]["calls"], 0)
 
+    def test_stale_stage_receipts_cannot_fund_mandatory_calls(self):
+        calls = []
+        common = dict(
+            request_id="req", subject=_subject(), story_input=_story(),
+            qualified_profiles=["installed-package/1"], planner_config=_planner_config(),
+            interface_contracts=_interface_contracts(), require_boundary_obligations=True,
+            transport_fn=_fake_transport(calls), mode="mock",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            stage_dir = Path(directory) / "prior"
+            prior = run_planning_workflow(**common, operation_id="prior", out_dir=stage_dir,
+                                          invocation={"max_total_calls": 3})
+            self.assertEqual(prior["manifest"]["status"], "completed")
+            for saved in ({"resume": True, "stage_dir": stage_dir},
+                          {"prior_manifest": prior["manifest"], "prior_artifacts": prior["stage_outputs"]}):
+                with self.subTest(source=next(iter(saved))):
+                    calls.clear()
+                    replay = run_planning_workflow(**common, operation_id="reuse", **saved,
+                                                   invocation={"max_total_calls": 3})
+                    self.assertEqual(replay["manifest"]["total_model_calls"], 0)
+                    with self.assertRaises(QAError) as held:
+                        run_planning_workflow(**common, operation_id="changed", **saved,
+                                              invocation={"max_total_calls": 1})
+                    self.assertEqual(held.exception.code, "insufficient_call_budget")
+                    self.assertEqual(held.exception.details["minimum_calls"], 3)
+                    self.assertEqual(calls, [])
+
     def test_budget_change_invalidates_existing_live_admission(self):
         with tempfile.TemporaryDirectory() as directory:
             calls = []

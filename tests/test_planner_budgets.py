@@ -11,7 +11,7 @@ from unittest.mock import patch
 from jsonschema import Draft202012Validator
 
 from qasensei_v2.common import CAP, QAError, canon, normalized_sha
-from qasensei_v2.contracts import standalone_v2, validate_v2
+from qasensei_v2.contracts import InvalidV2, standalone_v2, validate_v2
 from qasensei_v2.planner.routing import PLANNER_CONFIG_SCHEMA, resolve_stage_route, validate_planner_config
 from qasensei_v2.planner.transport import (
     _extract_ollama_response, _extract_openai_response, call_stage_model, replay_stage_artifact,
@@ -99,6 +99,32 @@ class OperationalRouteTests(unittest.TestCase):
         self.assertEqual(route["max_repair_attempts"], 0)
         with self.assertRaises(QAError):
             resolve_stage_route(normalized, "verification", env={"SENSEI_QA_VERIFICATION_MAX_TOTAL_CALLS": "3"})
+
+    def test_native_stage_controls_agree_with_both_structural_validators(self):
+        schema = Draft202012Validator(standalone_v2("planner-config"))
+        cfg = _config(max_total_calls=4, total_timeout_seconds=200)
+        stage = cfg["stage_overrides"]["verification"]
+        aliases = {"max_tokens": 517, "max_repair_attempts": 0}
+        for route in ({}, stage):
+            with self.subTest(route=route):
+                cfg["stage_overrides"]["verification"] = {**route, **aliases}
+                for value in (cfg, validate_planner_config(cfg)):
+                    validate_v2("planner-config", value)
+                    schema.validate(value)
+            for control in ("max_total_calls", "total_timeout_seconds"):
+                with self.subTest(route=route, control=control):
+                    cfg["stage_overrides"]["verification"] = {**route, control: 1}
+                    with self.assertRaises(QAError):
+                        validate_planner_config(cfg)
+                    with self.assertRaises(InvalidV2):
+                        validate_v2("planner-config", cfg)
+                    self.assertFalse(schema.is_valid(cfg))
+        cfg["stage_overrides"]["verification"] = {}
+        with self.assertRaises(QAError):
+            validate_planner_config(cfg)
+        with self.assertRaises(InvalidV2):
+            validate_v2("planner-config", cfg)
+        self.assertFalse(schema.is_valid(cfg))
 
     def test_invalid_controls_refuse_before_dispatch(self):
         for controls in ({"max_retries": True}, {"max_output_tokens": 0}, {"max_tokens": 5, "max_output_tokens": 7},

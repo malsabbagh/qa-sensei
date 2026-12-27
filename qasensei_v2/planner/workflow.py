@@ -1594,23 +1594,91 @@ def run_planning_workflow(
                 raise QAError("prior hold receipt differs from the manifest", code="digest_mismatch")
             _check_incomplete_result(previous, operation_id)
 
-    # Reserve at least one initial call for each known mandatory stage.
-    # A stage that may be reused is verified by the normal reuse path below.
-    # Conditional integration stays free until boundaries are actually known.
     stages = resolved["stages"]
     controls = next((s["route"]["budget"]["effective"] for s in stages if "budget" in s["route"]), {})
     total_limit = controls.get("max_total_calls")
     timeout = controls.get("total_timeout_seconds")
     workflow_deadline = started + timeout if timeout is not None else None
-    may_reuse = {sid for sid, checkpoint in stage_checkpoints.items()
-                 if checkpoint["manifest"]["status"] != "held"}
-    if prior_manifest is not None:
-        may_reuse.update(sid for sid, art in prior_map.items()
-                         if art.get("status") in ("completed", "not_applicable"))
+    parent = {"verification": "acceptance", "integration": "verification"}
+    advisors = {sid: [s["id"] for s in stages if s.get("feed_target") == sid]
+                for sid in BUILTIN_RECIPE_STAGES}
+
+    def inputs_for(spec, outputs):
+        """Use the same projected inputs and parent identities for admission and execution."""
+        sid = spec["id"]
+        if not spec["builtin"]:
+            projected, _, parents, _ = _extract_port_values(
+                spec["reads"], story_input=story_input, builtin_outputs=outputs
+            )
+            key = normalized_sha({"stage_id": sid, "target_stage": spec["feed_target"],
+                                  "projected_ports": projected})
+            return key, parents, [], []
+        advice, upstream = [], []
+        for aid in advisors[sid]:
+            art = outputs[aid]
+            if art["status"] == "completed" and isinstance(art.get("payload"), dict):
+                items = art["payload"]["advice_items"]
+                advice.append({"stage_id": aid, "advice_items": items})
+                upstream.append({"artifact_id": f"advice:{aid}", "artifact_digest": art["artifact_digest"],
+                                 "projection_digest": normalized_sha(items)})
+            else:
+                advice.append({"stage_id": aid, "absent": True,
+                               "reason": ",".join(art.get("hold_reasons") or [art["status"]])})
+        parents = {u["artifact_digest"] for u in upstream}
+        if sid in parent:
+            parents.add(outputs[parent[sid]]["artifact_digest"])
+        key = _expected_builtin_projection_digest(
+            sid, story_input=story_input, builtin_outputs=outputs, qualified_profiles=profiles,
+            policy_constraints=policies, requested_methods=requested_methods,
+            require_boundary_obligations=require_boundary_obligations, interface_contracts=interface_contracts,
+            qualified_environments=envs, require_landed_scenario=require_landed_scenario,
+            advisory_inputs=advice,
+        )
+        return key, sorted(parents), advice, upstream
+
+    def lookup(spec, key, parents):
+        reason = None
+        if resume:
+            checkpoint, reason = _try_reuse_stage_checkpoint(
+                spec, subject=norm_subject, expected_input_sha256=key,
+                expected_parent_artifact_digests=parents, stage_checkpoints=stage_checkpoints,
+            )
+            if checkpoint is not None:
+                return checkpoint, None, True
+        previous = _try_reuse_prior(
+            spec, subject=norm_subject, expected_projected_input_digest=key,
+            prior_manifest=prior_manifest, prior_artifacts=prior_map,
+        )
+        if previous is not None and sorted({u["artifact_digest"] for u in previous["upstream"]}) == parents:
+            return previous, None, False
+        return None, reason, False
+
+    # A completed status alone is not a credit. Verify the cached dependency chain
+    # before charging any call against an aggregate or blocked stage allowance.
     mandatory = {s["id"] for s in stages if not s["optional"]}
     if require_boundary_obligations or require_landed_scenario:
         mandatory.add("integration")
-    pending = mandatory - may_reuse
+    reusable = {}
+    if (stage_checkpoints or prior_map) and (total_limit is not None or any(
+        s["route"].get("budget", {}).get("effective", {}).get("max_calls") == 0 for s in stages
+    )):
+        for spec in stages:
+            sid = spec["id"]
+            if spec["builtin"]:
+                dependencies = set(advisors[sid])
+                if sid in parent:
+                    dependencies.add(parent[sid])
+            else:
+                dependencies = {p.split(".", 1)[0] for p in spec["reads"] if not p.startswith("story.")}
+            if not dependencies.issubset(reusable):
+                continue
+            key, parents, _, _ = inputs_for(spec, reusable)
+            saved, _, _ = lookup(spec, key, parents)
+            if saved is not None:
+                reusable[sid] = saved
+        if (reusable.get("verification", {}).get("payload") or {}).get("boundary_obligations"):
+            mandatory.add("integration")
+    pending = mandatory - reusable.keys()
     blocked = [s["id"] for s in stages if s["id"] in pending
                and s["route"].get("budget", {}).get("effective", {}).get("max_calls") == 0]
     if blocked or (total_limit is not None and total_limit < len(pending)):
@@ -1636,8 +1704,6 @@ def run_planning_workflow(
     builtin_outputs: dict[str, dict] = {}
     stage_outputs: dict[str, dict] = {}
     stage_manifests: dict[str, dict] = {}
-    pending_advice: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
-    pending_upstream: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
     manifest_stages: list[dict] = []
     total_calls = 0
     reused_stages: list[str] = []
@@ -1651,7 +1717,7 @@ def run_planning_workflow(
     for spec in stages:
         sid = spec["id"]
         if (builtin_outputs.get("verification", {}).get("payload") or {}).get("boundary_obligations"):
-            if "integration" not in may_reuse:
+            if "integration" not in reusable:
                 pending.add("integration")
         pending.discard(sid)
         route = dict(spec["route"])
@@ -1660,50 +1726,20 @@ def run_planning_workflow(
         if workflow_deadline is not None:
             route["_workflow_deadline"] = workflow_deadline
         spec = {**spec, "route": route}
+        inp_key, expected_parents, adv_inputs, extra_up = inputs_for(spec, stage_outputs)
+        if spec["builtin"]:
+            forced_invalidate = invalidated_builtin
+        else:
+            sources = {p.split(".", 1)[0] for p in spec["reads"] if not p.startswith("story.")}
+            forced_invalidate = bool(sources & invalidated_set)
+        if forced_invalidate:
+            art, inv_reason, from_checkpoint = None, "upstream_invalidated", False
+        else:
+            art, inv_reason, from_checkpoint = lookup(spec, inp_key, expected_parents)
+        was_reused = art is not None
+        if was_reused:
+            reused_stages.append(sid)
         if not spec["builtin"]:
-            projected_adv, upstream_refs, parent_digests, _ = _extract_port_values(
-                spec["reads"], story_input=story_input, builtin_outputs=builtin_outputs
-            )
-            inp_key = normalized_sha({
-                "stage_id": sid,
-                "target_stage": spec["feed_target"],
-                "projected_ports": projected_adv,
-            })
-            upstream_stages_read = {
-                p.split(".", 1)[0] for p in spec["reads"] if not p.startswith("story.")
-            }
-            forced_invalidate = bool(upstream_stages_read & invalidated_set)
-            art = None
-            was_reused = False
-            inv_reason: str | None = "upstream_invalidated" if forced_invalidate else None
-
-            if not forced_invalidate and resume:
-                art, inv_reason = _try_reuse_stage_checkpoint(
-                    spec,
-                    subject=norm_subject,
-                    expected_input_sha256=inp_key,
-                    expected_parent_artifact_digests=parent_digests,
-                    stage_checkpoints=stage_checkpoints,
-                )
-                if art is not None:
-                    was_reused = True
-                    reused_stages.append(sid)
-
-            if art is None and not forced_invalidate and not was_reused:
-                reused_prior = _try_reuse_prior(
-                    spec,
-                    subject=norm_subject,
-                    expected_projected_input_digest=inp_key,
-                    prior_manifest=prior_manifest,
-                    prior_artifacts=prior_map,
-                )
-                if reused_prior is not None:
-                    prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
-                    if prior_parents == sorted(set(parent_digests)):
-                        art = reused_prior
-                        was_reused = True
-                        reused_stages.append(sid)
-
             if art is None:
                 if inv_reason is not None and inv_reason not in ("prior_held",):
                     invalidated_stages.append(sid)
@@ -1728,31 +1764,14 @@ def run_planning_workflow(
                 total_calls += int(art["route"]["calls"])
 
             stage_outputs[sid] = art
-            target = spec["feed_target"]
-            if art["status"] == "completed" and isinstance(art.get("payload"), dict):
-                pending_advice[target].append({
-                    "stage_id": sid,
-                    "advice_items": art["payload"]["advice_items"],
-                })
-                pending_upstream[target].append({
-                    "artifact_id": f"advice:{sid}",
-                    "artifact_digest": art["artifact_digest"],
-                    "projection_digest": normalized_sha(art["payload"]["advice_items"]),
-                })
-            elif spec["optional"]:
-                pending_advice[target].append({
-                    "stage_id": sid,
-                    "absent": True,
-                    "reason": ",".join(art.get("hold_reasons") or [art["status"]]),
-                })
-            else:
+            if not spec["optional"] and (art["status"] != "completed" or not isinstance(art.get("payload"), dict)):
                 overall_status = "hold"
                 hold_reasons.append(f"required_specialist_failed:{sid}")
 
             art_rel = f"stage-{sid}.json"
             actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
             if out_path is not None:
-                if was_reused and sid in stage_checkpoints:
+                if from_checkpoint:
                     orig_mf = stage_checkpoints[sid]["manifest"]
                     # Only materialize into out_path if writing to a different directory than stage_dir.
                     if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
@@ -1803,60 +1822,6 @@ def run_planning_workflow(
             if overall_status != "completed":
                 break
             continue
-
-        adv_inputs = pending_advice[sid]
-        extra_up = pending_upstream[sid]
-        expected_parents_set = {u["artifact_digest"] for u in extra_up}
-        if sid == "verification":
-            expected_parents_set.add(builtin_outputs["acceptance"]["artifact_digest"])
-        elif sid == "integration":
-            expected_parents_set.add(builtin_outputs["verification"]["artifact_digest"])
-        expected_parents = sorted(expected_parents_set)
-
-        inp_key = _expected_builtin_projection_digest(
-            sid,
-            story_input=story_input,
-            builtin_outputs=builtin_outputs,
-            qualified_profiles=profiles,
-            policy_constraints=policies,
-            requested_methods=requested_methods,
-            require_boundary_obligations=require_boundary_obligations,
-            interface_contracts=interface_contracts,
-            qualified_environments=envs,
-            require_landed_scenario=require_landed_scenario,
-            advisory_inputs=adv_inputs,
-        )
-        forced_invalidate = invalidated_builtin
-        art = None
-        was_reused = False
-        inv_reason = "upstream_invalidated" if forced_invalidate else None
-
-        if not forced_invalidate and resume:
-            art, inv_reason = _try_reuse_stage_checkpoint(
-                spec,
-                subject=norm_subject,
-                expected_input_sha256=inp_key,
-                expected_parent_artifact_digests=expected_parents,
-                stage_checkpoints=stage_checkpoints,
-            )
-            if art is not None:
-                was_reused = True
-                reused_stages.append(sid)
-
-        if art is None and not forced_invalidate and not was_reused:
-            reused_prior = _try_reuse_prior(
-                spec,
-                subject=norm_subject,
-                expected_projected_input_digest=inp_key,
-                prior_manifest=prior_manifest,
-                prior_artifacts=prior_map,
-            )
-            if reused_prior is not None:
-                prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
-                if prior_parents == sorted(set(expected_parents)):
-                    art = reused_prior
-                    was_reused = True
-                    reused_stages.append(sid)
 
         if art is None:
             if inv_reason is not None and inv_reason not in ("prior_held",):
@@ -1937,7 +1902,7 @@ def run_planning_workflow(
         art_rel = f"stage-{sid}.json"
         actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
         if out_path is not None:
-            if was_reused and sid in stage_checkpoints:
+            if from_checkpoint:
                 orig_mf = stage_checkpoints[sid]["manifest"]
                 if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
                     mf_obj, _, _ = _persist_stage_manifest_and_artifact(
