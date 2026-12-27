@@ -1,3 +1,6 @@
 fixtures/manager-m1/v1/** -text
 fixtures/invoice-v1/** text eol=lf
 .agents/skills/qa-sensei-verify/assets/** -text
+# Routing fixtures and capability evidence have byte-pinned digests.
+fixtures/llm-routing/*.json text eol=lf
+qasensei_v2/planner/provider-*.json text eol=lf

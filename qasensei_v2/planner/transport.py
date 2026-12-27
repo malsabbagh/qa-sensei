@@ -324,7 +324,9 @@ def call_stage_model(
             code="llm_route_unconfigured",
             details={"stage": stage},
         )
-    qualified_request_options(route)
+    options = qualified_request_options(route)
+    # Bind the requested wire setting, not an assertion about provider behavior.
+    evidence = {"reasoning": {**route["reasoning_capability"], **options}} if options else {}
     # Every repair uses the admitted route, regardless of a later env change
     # or an injected transport mutating the dictionary it receives.
     route = deepcopy(route)
@@ -435,6 +437,7 @@ def call_stage_model(
                     "provider": route["provider"],
                     "requested_model": route["model"],
                     "observed_model": observed_model,
+                    **evidence,
                     "base_url_host": route.get("base_url_host", ""),
                     "calls": calls,
                     "repair_attempts": repairs,
@@ -472,6 +475,7 @@ def call_stage_model(
             "provider": route["provider"],
             "requested_model": route["model"],
             "observed_model": observed_model,
+            **evidence,
             "base_url_host": route.get("base_url_host", ""),
             "calls": calls,
             "repair_attempts": repairs,

@@ -145,7 +145,11 @@ Omitted or blank environment values are unset. A model-only override can
 use a compatible configured provider/profile. When changing provider, supply
 the model at the same or higher priority unless the lower model is explicitly
 bound to that same provider. Changing provider never borrows an old endpoint
-or credential alias. Selecting `openai-compatible` as the provider through the shared file,
+or credential alias. QA refuses known first-party OpenAI model IDs on
+Ollama, and rejects both `:cloud` and `-cloud` tags on the local adapter.
+These checks apply even when both fields come from a single source. An
+unknown model name alone does not grant any optional capability.
+Selecting `openai-compatible` as the provider through the shared file,
 environment or invocation uses the first-party
 `https://api.openai.com/v1` adapter. To select a compatible custom endpoint,
 configure an explicit native profile; a model-only override retains it. The OpenAI key is
@@ -228,8 +232,11 @@ variable. QA currently declares these options:
 | `openai-compatible` | `reasoning_effort` | The exact model and Chat Completions profile support the requested value |
 | `local-ollama`, `cloud-ollama` | `think` | The exact endpoint/model exposes the requested boolean or named level |
 
-Native options tied to a specific provider/model/endpoint are discarded
-with explicit provenance when that route changes. If both applicable
+Native options bind to the provider, model and endpoint resolved at their
+own layer, even if the layer inherits those fields from a lower priority.
+A change to that tuple discards the options and records the source.
+QA-specific option maps require recognized QA adapter names. Other
+tools retain their own option namespaces. If both applicable
 portable intent and a native setting are present, their wire values must
 agree. The Ollama adapter understands the `think` protocol field, but the
 current shared capability manifest qualifies no Ollama model/setting tuple;
@@ -249,8 +256,13 @@ Unsupported capability or contradictory settings produce a typed error
 before dispatch. `workflow-explain` shows admitted settings, provenance,
 dropped options and the capability profile/catalog digest without dispatch.
 The admitted settings and capability digest are part of the live workflow
-checkpoint identity. Shared fixtures provide mock-contract verification,
-not live provider qualification.
+checkpoint identity. For stages that request reasoning, completed and held
+receipts include `route.reasoning` with the requested wire value, profile,
+capability schema, digest and qualification status. This records what QA
+requested. It cannot establish how the provider processed that setting.
+Offline replay verifies the recorded artifact without loading the current
+catalog. Legacy receipts and stages with no reasoning request omit this
+field. Shared fixtures cover mock behavior only.
 
 ## Required formal evidence
 

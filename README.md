@@ -18,9 +18,16 @@ candidate, checks and fixture bytes. Trusted checks emit one structured JSON
 observation; process exit alone is insufficient acceptance evidence.
 
 The package requires Python 3.11 or newer. See the tested interpreter and OS
-matrix in [PROGRESS.md](PROGRESS.md). No third-party runtime package is required. The canonical packaged
-CLI is `qa-sensei`; `sensei-qa` remains a compatibility alias. The source CLI
-works directly. Inspect `python qasensei.py capabilities --json` for actual limits.
+matrix in [PROGRESS.md](PROGRESS.md). The offline CLI has no third-party
+runtime dependencies. The canonical command is `qa-sensei`, with `sensei-qa`
+as a compatibility alias. Inspect `python qasensei.py capabilities --json`
+for actual limits.
+
+For [opt-in model planning](docs/staged-qa-planning.md#configure-model-routing)
+from this checkout, run `python -m pip install '.[routing-yaml]'` and then
+`qa-sensei workflow-explain`. This reads the QA defaults from `.sensei.yml`
+without contacting a model. The direct cloud route is a candidate awaiting
+live qualification. Installing the wheel elsewhere does not select a model.
 
 Use [architecture assurance](docs/architecture-assurance.md) to freeze approved
 rule checks, exercise an installed CLI and verify exact per-rule evidence offline.

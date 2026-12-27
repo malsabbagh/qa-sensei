@@ -168,7 +168,7 @@ def _validate_base_url(provider: str, raw_url: str, path: str) -> str:
     return cleaned
 
 
-def _normalize_route(route: object, path: str) -> dict:
+def _normalize_route(route: object, path: str, *, stage: str | None = None) -> dict:
     if not isinstance(route, dict):
         raise QAError(f"{path} must be an object", code="invalid_routing_config")
     _reject_secret_keys(route, path)
@@ -192,13 +192,6 @@ def _normalize_route(route: object, path: str) -> dict:
             f"{path}.model must be a valid nonempty model identifier",
             code="invalid_routing_config",
         )
-    if provider == "local-ollama" and model.endswith(":cloud"):
-        raise QAError(
-            f"{path}.model '{model}' uses ':cloud' suffix which is disallowed for local-ollama; use cloud-ollama",
-            code="invalid_routing_config",
-            details={"provider": provider, "model": model},
-        )
-
     if "base_url" in route and route["base_url"] is not None:
         base_url = _validate_base_url(provider, route["base_url"], path)
     elif provider in DEFAULT_BASE_URLS:
@@ -207,6 +200,22 @@ def _normalize_route(route: object, path: str) -> dict:
         raise QAError(
             f"{path}.base_url is required for provider {provider}",
             code="invalid_routing_config",
+        )
+
+    # Check the actual pair for every source, including native profiles.
+    # Unrecognized names remain usable without optional model capabilities.
+    if (
+        model in {"none", "unconfigured"}
+        or (provider == "local-ollama" and model.endswith((":cloud", "-cloud")))
+        or (provider in {"local-ollama", "cloud-ollama"} and known_first_party_model(model))
+        or (provider == "openai-compatible" and base_url == _FIRST_PARTY_OPENAI_BASE
+            and ":" in model and not model.startswith("ft:"))
+    ):
+        if stage is not None:
+            raise _route_missing(stage, "incompatible_model")
+        raise QAError(
+            f"{path}.model is incompatible with the selected provider",
+            code="invalid_routing_config", details={"provider": provider, "model": model},
         )
 
     if "credential_env" in route:
@@ -440,15 +449,8 @@ def resolve_stage_route(
             raise _route_missing(stage, "missing_or_incompatible_model")
         if provider == "openai-compatible":
             raw["base_url"] = endpoint
-    if (
-        (provider in {"local-ollama", "cloud-ollama"} and model_source != provider_source
-         and known_first_party_model(model))
-        or (provider == "openai-compatible" and raw.get("base_url") == _FIRST_PARTY_OPENAI_BASE
-            and ":" in model and not model.startswith("ft:"))
-    ):
-        raise _route_missing(stage, "incompatible_model")
 
-    route = _normalize_route(raw, f"{stage}.route")
+    route = _normalize_route(raw, f"{stage}.route", stage=stage)
     options = resolve_reasoning(layers, route, stage, {
         **DEFAULT_BASE_URLS, "openai-compatible": _FIRST_PARTY_OPENAI_BASE,
     })

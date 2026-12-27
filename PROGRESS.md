@@ -13,7 +13,10 @@ routes refuse model dispatch. Same-operation live resume binds the exact
 admitted route. The base/offline wheel stays dependency-free; installed YAML
 support is available via the `routing-yaml` extra. Optional reasoning follows
 the same precedence and is checked against exact adapter/model capabilities;
-missing intent sends no reasoning option. Cross-platform hosted CI and live
+missing intent sends no reasoning option. Standalone receipts bind requested
+effort and capability evidence, and older artifacts still replay offline.
+Routing fixtures retain their canonical bytes across checkout line endings.
+Cross-platform hosted CI and live
 first-party provider qualification are separate from the local fixture controls.
 
 ## Installed boundary observations (#57, #76, #77)

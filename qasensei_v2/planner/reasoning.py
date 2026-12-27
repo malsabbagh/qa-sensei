@@ -142,9 +142,8 @@ def _matches_option_binding(
     layers: list[tuple[str, dict]], index: int, route: dict, adapter_endpoints: dict,
 ) -> bool:
     """Do not carry an option set attached to an overridden route tuple."""
-    layer = layers[index][1]
-    if not any(key in layer for key in ("provider", "model", "base_url")):
-        return True
+    # Even an options-only layer can inherit a lower model or endpoint.
+    # Native controls remain tied to that tuple if a higher layer replaces it.
     available = layers[index:]
     profile = next((candidate for _, candidate in available if "provider" in candidate), None)
     model = next((candidate["model"] for _, candidate in available if "model" in candidate), route["model"])
@@ -156,13 +155,21 @@ def _matches_option_binding(
 def resolve_reasoning(layers: list[tuple[str, dict]], route: dict, stage: str, adapter_endpoints: dict) -> dict:
     """Return only the explicit proven wire option; omission means no preference."""
     provider = route["provider"]
-    invocation_options = layers[0][1].get("provider_options", {}) if layers[0][0] == "invocation" else {}
-    if invocation_options and provider not in invocation_options:
-        raise QAError(
-            "invocation provider options do not name the selected adapter",
-            code="invalid_routing_config",
-            details={"stage": stage, "provider": provider},
-        )
+    # Only QA owns the invocation, native routes and QA tool/stage maps.
+    # A shared global map can also contain other products' adapters.
+    for source, layer in layers:
+        options = layer.get("provider_options", {})
+        if not options:
+            continue
+        if source == "shared.global":
+            invalid = layer.get("provider") == provider and provider not in options
+        else:
+            invalid = bool(options.keys() - _PARAMETER.keys()) or (source == "invocation" and provider not in options)
+        if invalid:
+            raise QAError(
+                f"provider options in {source} do not name a valid QA adapter for this route",
+                code="invalid_routing_config", details={"stage": stage, "source": source},
+            )
     portable = native = None
     dropped = []
     for index, (source, layer) in enumerate(layers):
@@ -172,7 +179,8 @@ def resolve_reasoning(layers: list[tuple[str, dict]], route: dict, stage: str, a
             continue
         is_bound = _matches_option_binding(layers, index, route, adapter_endpoints)
         if consider_reasoning:
-            if is_bound:
+            # Only independent portable intent may follow a route change.
+            if is_bound or not any(key in layer for key in ("provider", "model", "base_url")):
                 portable = (source, layer)
             else:
                 dropped.append({"field": "reasoning", "source": source, "reason": "different_route"})

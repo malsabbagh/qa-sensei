@@ -208,7 +208,12 @@ class RoutingConformanceTests(unittest.TestCase):
         from unittest.mock import patch
 
         path = Path(__file__).resolve().parents[1] / "fixtures/llm-routing/route-conformance-v1.json"
-        suite = json.loads(path.read_bytes())
+        from hashlib import sha256
+
+        raw = path.read_bytes()
+        self.assertEqual(sha256(raw).hexdigest(), "321582be83102f85af8529f6d4454af630df27fae87c1228720a4206730f7f42")
+        suite = json.loads(raw)
+        self.assertEqual(len(suite["vectors"]), 18)
         self.assertEqual(suite["schema"], "sensei.llm-route-conformance/1")
         for vector in suite["vectors"]:
             with self.subTest(vector=vector["id"]):
@@ -609,6 +614,143 @@ class ReasoningRoutingTests(unittest.TestCase):
             )
         self.assertEqual(seen, ["low", "low"])
         self.assertEqual(artifact["route"]["repair_attempts"], 1)
+
+
+class RouteAdmissionRegressionTests(unittest.TestCase):
+    def test_incompatible_pairs_refuse_before_dispatch_regardless_of_source(self):
+        from unittest.mock import patch
+
+        for provider, model in (
+            ("cloud-ollama", "gpt-4o-mini"),
+            ("local-ollama", "gpt-6.3-astra"),
+            ("local-ollama", "deepseek-v4.1-flash:1214-cloud"),
+            ("local-ollama", "deepseek-v4.1-flash:cloud"),
+        ):
+            pair = {"provider": provider, "model": model}
+            for kwargs in (
+                {"invocation": pair},
+                {"shared_config": {"schema": 1, "llm": {"default": pair}}},
+                {"env": {"SENSEI_PROVIDER": provider, "SENSEI_MODEL": model}},
+                {"env": {"SENSEI_PROVIDER": provider, "SENSEI_QA_ACCEPTANCE_MODEL": model}},
+            ):
+                with self.subTest(pair=pair, inputs=kwargs), patch.dict(os.environ, {}, clear=True), patch(
+                    "qasensei_v2.planner.transport._http_post_json",
+                ) as sender:
+                    with self.assertRaises(QAError) as refused:
+                        resolve_stage_route(None, "acceptance", require_credentials=False, **kwargs)
+                    self.assertEqual(refused.exception.code, "llm_route_unconfigured")
+                    self.assertEqual(refused.exception.details["reason"], "incompatible_model")
+                    sender.assert_not_called()
+
+    def test_native_validation_and_invocation_agree_on_incompatible_pairs(self):
+        from qasensei_v2.planner import validate_planner_config
+
+        for provider, model in (
+            ("local-ollama", "deepseek-v4.1-flash:1214-cloud"),
+            ("cloud-ollama", "gpt-4.1-mini"),
+            ("cloud-ollama", "unconfigured"),
+            ("local-ollama", "none"),
+        ):
+            with self.subTest(model=model):
+                pair = {"provider": provider, "model": model}
+                with self.assertRaises(QAError) as invalid:
+                    validate_planner_config({"schema": NATIVE["schema"], "default_route": pair})
+                self.assertEqual(invalid.exception.code, "invalid_routing_config")
+                with self.assertRaises(QAError) as refused:
+                    resolve_stage_route(None, "formal", env={}, invocation=pair, require_credentials=False)
+                self.assertEqual(refused.exception.details["reason"], "incompatible_model")
+
+    def test_option_only_layer_stays_with_its_inherited_model(self):
+        shared = {"schema": 1, "llm": {
+            "default": {"provider": "openai-compatible", "model": "gpt-5.1"},
+            "tools": {"qa": {"default": {
+                "provider_options": {"openai-compatible": {"reasoning_effort": "none"}},
+            }}},
+        }}
+        original = resolve_stage_route(None, "acceptance", shared_config=shared, env={}, require_credentials=False)
+        self.assertEqual(original["request_options"], {"reasoning_effort": "none"})
+        changed = resolve_stage_route(None, "acceptance", shared_config=shared, env={
+            "SENSEI_QA_ACCEPTANCE_MODEL": "gpt-6.2-sol", "SENSEI_REASONING": "medium",
+        }, require_credentials=False)
+        self.assertEqual(changed["request_options"], {"reasoning_effort": "medium"})
+        self.assertEqual(changed["reasoning_dropped"], [
+            {"field": "provider_options", "source": "shared.tool", "reason": "different_route"},
+        ])
+
+    def test_unknown_qa_option_adapters_fail_without_affecting_other_tools(self):
+        options = {"openai-compatble": {"reasoning_effort": "medium"}}
+        pair = {"provider": "openai-compatible", "model": "gpt-6.2-sol"}
+        bad = {**pair, "provider_options": options}
+        for kwargs in (
+            {"shared_config": {"schema": 1, "llm": {"tools": {"qa": {"default": bad}}}}},
+            {"shared_config": {"schema": 1, "llm": {"default": bad}}},
+            {"invocation": {**pair, "provider_options": {
+                **options, "openai-compatible": {"reasoning_effort": "medium"},
+            }}},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(QAError) as refusal:
+                    resolve_stage_route(None, "acceptance", env={}, require_credentials=False, **kwargs)
+                self.assertEqual(refusal.exception.code, "invalid_routing_config")
+        shared = {"schema": 1, "llm": {"tools": {
+            "qa": {"default": pair},
+            "code": {"default": {"provider": "codex", "provider_options": {"codex": {"effort": "high"}}}},
+        }}}
+        result = resolve_stage_route(None, "acceptance", env={}, shared_config=shared, require_credentials=False)
+        self.assertNotIn("request_options", result)
+
+    def test_standalone_effort_is_bound_to_success_hold_and_offline_replay(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from qasensei_v2.contracts import validate_v2
+        from qasensei_v2.planner import replay_stage_artifact, verify_stage_output
+        from qasensei_v2.planner.acceptance import run_acceptance_stage
+        from test_planner_stage_manifests_profiles import _fake_transport, _story, _subject
+
+        def run(level=None, *, hold=False):
+            invocation = {"provider": "openai-compatible", "model": "gpt-6.3-astra"}
+            if level:
+                invocation["reasoning"] = level
+            route = resolve_stage_route(None, "acceptance", env={}, invocation=invocation, require_credentials=False)
+
+            def sender(admitted, messages):
+                raw, observed, usage = _fake_transport([])(admitted, messages)
+                return ("{}" if hold else raw), observed, usage
+
+            return run_acceptance_stage(
+                request_id="receipt", operation_id="op-receipt", attempt_id="att-receipt",
+                subject=_subject(), story_input=_story(), route=route, transport_fn=sender,
+            )
+
+        low, high, held, legacy = run("low"), run("high"), run("high", hold=True), run()
+        self.assertEqual(low["output_digest"], high["output_digest"])
+        self.assertNotEqual(low["artifact_digest"], high["artifact_digest"])
+        self.assertEqual(held["status"], "hold")
+        self.assertNotIn("reasoning", legacy["route"])
+        for artifact in (low, high, held, legacy):
+            validate_v2("stage-output", artifact)
+            if artifact is not legacy:
+                receipt = artifact["route"]["reasoning"]
+                self.assertEqual(receipt["reasoning_effort"], "low" if artifact is low else "high")
+                self.assertEqual(receipt["profile"], "openai.chat.text.v1")
+                self.assertEqual(receipt["catalog_sha256"], "a7242fc947f456945a5566251934fd3379f4e5b0bea9aaaaadbe14203fbf416f")
+            with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"SENSEI_REASONING": "off"}), patch(
+                "qasensei_v2.planner.reasoning._catalog", side_effect=AssertionError("replay re-resolved"),
+            ):
+                path = Path(td) / "artifact.json"
+                path.write_text(json.dumps(artifact), encoding="utf-8")
+                replay = replay_stage_artifact(path)
+                self.assertEqual(replay["route"], artifact["route"])
+                self.assertEqual(replay["model_calls_dispatched"], 0)
+        changed = deepcopy(low)
+        changed["route"]["reasoning"]["reasoning_effort"] = "high"
+        with self.assertRaises(QAError) as refusal:
+            verify_stage_output(changed)
+        self.assertEqual(refusal.exception.code, "digest_mismatch")
+        changed["route"]["reasoning"]["unknown"] = True
+        with self.assertRaises(QAError) as refusal:
+            verify_stage_output(changed)
+        self.assertEqual(refusal.exception.code, "invalid_envelope")
 
 
 class RepositoryDefaultTests(unittest.TestCase):
