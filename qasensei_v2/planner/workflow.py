@@ -343,11 +343,14 @@ def _available_ports_before(builtin_stage: str) -> frozenset[str]:
 
 
 def _route_identity(route: dict) -> dict:
-    return {
+    identity = {
         key: route.get(key)
         for key in ("stage", "provider", "model", "base_url", "credential_env",
                     "timeout_seconds", "max_tokens", "max_repair_attempts")
     }
+    if route.get("request_options"):
+        identity["request_options"] = route["request_options"]
+    return identity
 
 
 _ROUTE_ADMISSION_FILE = "planner-route-admission.json"
@@ -767,6 +770,8 @@ def explain_workflow_recipe(
                     "base_url_host": s["route"]["base_url_host"],
                     "override_applied": s["route"]["override_applied"],
                     "sources": s["route"]["route_sources"],
+                    **({key: s["route"][key] for key in ("reasoning", "request_options")}
+                       if s["route"].get("request_options") else {}),
                 },
             }
             for s in resolved["stages"]

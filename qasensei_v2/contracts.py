@@ -848,6 +848,26 @@ DEFS_V2 = {
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300},
             "max_tokens": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 32768}, {"type": "null"}]},
             "max_repair_attempts": {"type": "integer", "minimum": 0, "maximum": 3},
+            "reasoning": _choice("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+            "provider_options": {
+                "type": "object",
+                "minProperties": 1,
+                "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                "additionalProperties": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                },
+            },
+            "reasoning_capabilities": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"anyOf": [
+                    {"type": "boolean"},
+                    {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                ]},
+            },
         },
         "required": ["provider", "model"],
         "additionalProperties": False,

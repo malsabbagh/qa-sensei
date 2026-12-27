@@ -146,6 +146,7 @@ env:
   SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
   SENSEI_QA_MODEL: ${{ vars.SENSEI_QA_MODEL }}
   SENSEI_QA_ACCEPTANCE_MODEL: ${{ vars.SENSEI_QA_ACCEPTANCE_MODEL }}
+  SENSEI_QA_REASONING: ${{ vars.SENSEI_QA_REASONING }}
   SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
 ```
 
@@ -168,6 +169,57 @@ with `max_completion_tokens` when a cap is configured; it does not force a
 sampling temperature. Custom compatible endpoints retain their legacy
 request parameters. Dummy transport tests check request shape and usage;
 they are not live provider qualification.
+
+### Optional reasoning effort and native settings
+
+Set `reasoning` alongside (or independently of) a provider/model in
+`.sensei.yml`, a native QA route, or an explicit `--reasoning` flag.
+`SENSEI_REASONING`, `SENSEI_QA_REASONING`, and
+`SENSEI_QA_<STAGE>_REASONING` follow the same resolution order as the
+model. A missing or blank variable inherits; omitted reasoning stays
+omitted on the wire. `off`, `low`, `medium`, and `high` express
+portable intent. No unsupported intent is translated to a weaker setting.
+For example `off` maps to OpenAI's `none` where accepted; the GPT-6.2
+models reject that choice. A portable intent that survives a model override
+must be supported by the newly selected exact adapter, endpoint and model.
+
+For native controls use `provider_options` in routing configuration or
+explicit `--provider-options '<JSON object>'`, not as an environment
+variable. QA currently declares these options:
+
+| Provider | Native option | Accepted only when |
+| --- | --- | --- |
+| `openai-compatible` | `reasoning_effort` | The exact model and Chat Completions profile support the requested value |
+| `local-ollama`, `cloud-ollama` | `think` | The exact endpoint/model exposes the requested boolean or named level |
+
+Native options do not move to a different provider, model, or endpoint.
+If both a portable intent and a native setting are present, their wire
+values must agree. A model with only a boolean on/off control cannot
+silently substitute `true` for `low`, `medium`, or `high`.
+
+QA includes a small [documented OpenAI Chat Completions](https://developers.openai.com/api/docs/guides/reasoning)
+capability table for exact first-party models. Other supported endpoint/model
+profiles may supply an operator-qualified `reasoning_capabilities` list
+in the existing native QA JSON route. For [Ollama-compatible thinking](https://docs.ollama.com/capabilities/thinking),
+qualify the endpoint's exact model and native values, including whether
+`false` really disables the requested behavior. Example native route:
+
+```json
+{
+  "provider": "local-ollama",
+  "model": "your-qualified-local-model-id",
+  "base_url": "http://127.0.0.1:11434/api",
+  "reasoning_capabilities": ["low", "medium", "high"],
+  "provider_options": {"local-ollama": {"think": "high"}}
+}
+```
+
+This declaration binds to the exact provider, model and base URL and is
+not which model to select globally. QA does not perform live capability
+discovery. Unsupported capability or contradictory settings produce a typed
+configuration error before transport. `workflow-explain` shows the
+admitted options and their sources without dispatch; an effective option
+change changes the live workflow's route identity.
 
 ## Required formal evidence
 

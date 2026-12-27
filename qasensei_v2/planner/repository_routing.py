@@ -5,11 +5,12 @@ from pathlib import Path
 import re
 
 from ..common import QAError, loads_strict, read_regular
+from .reasoning import validate_intent, validate_option_map
 
 _MAX_ROUTING_BYTES = 65536
 _TOOL_NAMES = frozenset({"manager", "code", "qa", "review"})
 _STAGE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,95}$")
-_PAIR_FIELDS = frozenset({"provider", "model"})
+_PAIR_FIELDS = frozenset({"provider", "model", "reasoning", "provider_options"})
 
 
 def stage_env_suffix(stage_id: str) -> str:
@@ -31,19 +32,28 @@ def check_stage_ids(stages, path: str) -> None:
         seen[suffix] = stage
 
 
-def validate_pair(value: object, path: str) -> dict[str, str]:
-    if not isinstance(value, dict) or not value or set(value) - _PAIR_FIELDS:
-        raise QAError(f"{path} must be a nonempty provider/model mapping", code="invalid_routing_config")
-    if any(not isinstance(val, str) or not val.strip() for val in value.values()):
-        raise QAError(f"{path} values must be nonempty strings", code="invalid_routing_config")
-    return {key: val.strip() for key, val in value.items()}
+def validate_pair(value: object, path: str, *, allow_options: bool = True) -> dict:
+    allowed = _PAIR_FIELDS if allow_options else _PAIR_FIELDS - {"provider_options"}
+    if not isinstance(value, dict) or not value or set(value) - allowed:
+        raise QAError(f"{path} must be a nonempty routing mapping", code="invalid_routing_config")
+    out = {}
+    for key, val in value.items():
+        if key == "provider_options":
+            out[key] = validate_option_map(val, f"{path}.{key}")
+        elif not isinstance(val, str) or not val.strip():
+            raise QAError(f"{path}.{key} must be a nonempty string", code="invalid_routing_config")
+        elif key == "reasoning":
+            out[key] = validate_intent(val.strip(), f"{path}.{key}")
+        else:
+            out[key] = val.strip()
+    return out
 
 
-def _validate_stages(value: object, path: str) -> dict:
+def _validate_stages(value: object, path: str, *, allow_options: bool = True) -> dict:
     if not isinstance(value, dict):
         raise QAError(f"{path} must be a stage mapping", code="invalid_routing_config")
     check_stage_ids(value, path)
-    return {stage: validate_pair(route, f"{path}.{stage}") for stage, route in value.items()}
+    return {stage: validate_pair(route, f"{path}.{stage}", allow_options=allow_options) for stage, route in value.items()}
 
 
 def validate_repository_routing(config: object) -> dict:
@@ -113,6 +123,16 @@ def load_repository_routing(path: str | Path | None = None, *, cwd: Path | None 
                 keys.add(decoded)
             return super().construct_mapping(node, deep=deep)
 
+    # Use YAML 1.2's true/false booleans. In particular, reasoning: off is a
+    # string intent, not YAML 1.1's legacy spelling of false.
+    RouteLoader.yaml_implicit_resolvers = {
+        first: [(tag, regex) for tag, regex in pairs if tag != "tag:yaml.org,2002:bool"]
+        for first, pairs in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    RouteLoader.add_implicit_resolver(
+        "tag:yaml.org,2002:bool", re.compile(r"^(?:true|false)$", re.IGNORECASE), "tTfF",
+    )
+
     try:
         # Config is a small tree; aliases are not part of this input vocabulary.
         if any(isinstance(token, yaml.AliasToken) for token in yaml.scan(data)):
@@ -137,5 +157,8 @@ def parse_hosted_stage_routes(value: str | None) -> dict:
         raise QAError("SENSEI_STAGE_ROUTES must be strict JSON", code="invalid_routing_config") from None
     if not isinstance(decoded, dict) or set(decoded) - _TOOL_NAMES:
         raise QAError("SENSEI_STAGE_ROUTES must map known tools to stages", code="invalid_routing_config")
-    validated = {key: _validate_stages(stages, f"SENSEI_STAGE_ROUTES.{key}") for key, stages in decoded.items()}
+    validated = {
+        key: _validate_stages(stages, f"SENSEI_STAGE_ROUTES.{key}", allow_options=False)
+        for key, stages in decoded.items()
+    }
     return validated.get("qa", {})

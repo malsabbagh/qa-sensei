@@ -548,6 +548,8 @@ def _add_planner_route_args(parser):
     parser.add_argument("--sensei-config", default=None, help="Optional explicit .sensei.yml path")
     parser.add_argument("--provider", default=None, help="Explicit provider for this invocation")
     parser.add_argument("--model", default=None, help="Explicit model for this invocation")
+    parser.add_argument("--reasoning", default=None, help="Explicit supported reasoning effort for this invocation")
+    parser.add_argument("--provider-options", default=None, help="JSON options keyed by the canonical provider")
 
 
 def _planner_route_inputs(args):
@@ -556,7 +558,13 @@ def _planner_route_inputs(args):
 
     native = load_planner_config(args.config) if args.config else None
     shared = load_repository_routing(args.sensei_config)
-    invocation = {k: v for k, v in {"provider": args.provider, "model": args.model}.items() if v is not None}
+    invocation = {
+        key: value for key, value in {
+            "provider": args.provider, "model": args.model, "reasoning": args.reasoning,
+        }.items() if value is not None
+    }
+    if args.provider_options is not None:
+        invocation["provider_options"] = loads_strict(args.provider_options.encode("utf-8"))
     return native, {"shared_config": shared, "invocation": invocation}
 
 

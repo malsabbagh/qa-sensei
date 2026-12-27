@@ -10,6 +10,7 @@ Every call (initial and repair) follows the target outbound path:
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 from typing import Any, Callable
@@ -22,7 +23,7 @@ from .envelope import (
     default_sanitization_summary,
     verify_stage_output,
 )
-from .routing import _FIRST_PARTY_OPENAI_BASE
+from .reasoning import FIRST_PARTY_OPENAI_BASE, qualified_request_options
 from .sanitizer import LocalPseudonymVault, evaluate_outbound_request, resolve_sanitizer
 
 MAX_RESPONSE_BYTES = CAP
@@ -136,6 +137,7 @@ def _default_transport_call(
     route: dict,
     messages: list[dict[str, str]],
 ) -> tuple[str, str, dict]:
+    request_options = qualified_request_options(route)
     provider = route["provider"]
     base_url = route["base_url"].rstrip("/")
     cred_env = route.get("credential_env")
@@ -162,6 +164,7 @@ def _default_transport_call(
             "format": "json",
             "options": options,
         }
+        body.update(request_options)
         resp = _http_post_json(
             url, body, headers=headers, timeout_seconds=route["timeout_seconds"]
         )
@@ -169,7 +172,7 @@ def _default_transport_call(
 
     if provider == "openai-compatible":
         url = f"{base_url}/chat/completions"
-        first_party = base_url == _FIRST_PARTY_OPENAI_BASE
+        first_party = base_url == FIRST_PARTY_OPENAI_BASE
         body = {
             "model": route["model"],
             "messages": messages,
@@ -178,7 +181,8 @@ def _default_transport_call(
         # The first-party Chat Completions profile may reject custom
         # sampling and the legacy token field. Preserve custom endpoint
         # behavior instead of guessing by model name or retrying a route.
-        if not first_party:
+        body.update(request_options)
+        if not first_party and not request_options:
             body["temperature"] = 0
         if route.get("max_tokens") is not None:
             cap_key = "max_completion_tokens" if first_party else "max_tokens"
@@ -320,9 +324,10 @@ def call_stage_model(
             code="llm_route_unconfigured",
             details={"stage": stage},
         )
+    qualified_request_options(route)
     # Every repair uses the admitted route, regardless of a later env change
     # or an injected transport mutating the dictionary it receives.
-    route = dict(route)
+    route = deepcopy(route)
     sender = transport_fn or _default_transport_call
     max_repairs = route.get("max_repair_attempts", 1)
     if type(max_repairs) is not int or max_repairs < 0:
@@ -408,7 +413,7 @@ def call_stage_model(
         if attempt > 0:
             repairs += 1
         calls += 1
-        raw_content, obs_model, call_usage = sender(dict(route), messages)
+        raw_content, obs_model, call_usage = sender(deepcopy(route), messages)
         observed_model = obs_model if (isinstance(obs_model, str) and obs_model) else "unknown"
         usage_acc = _merge_usage(usage_acc, call_usage)
 

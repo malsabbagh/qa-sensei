@@ -16,6 +16,13 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from ..common import CAP, QAError, is_int, loads_strict, read_regular
+from .reasoning import (
+    FIRST_PARTY_OPENAI_BASE as _FIRST_PARTY_OPENAI_BASE,
+    resolve_reasoning,
+    validate_capabilities,
+    validate_intent,
+    validate_option_map,
+)
 from .repository_routing import (
     check_stage_ids,
     parse_hosted_stage_routes,
@@ -46,7 +53,6 @@ DEFAULT_BASE_URLS = {
 }
 
 # Canonical adapter capabilities, not default provider or model selections.
-_FIRST_PARTY_OPENAI_BASE = "https://api.openai.com/v1"
 _OPENAI_MODEL_FAMILY = re.compile(r"^(?:gpt-[0-9]|o[0-9]+(?:-|$))")
 
 DEFAULT_CREDENTIAL_ENVS = {
@@ -79,6 +85,9 @@ _ROUTE_KEYS = frozenset({
     "timeout_seconds",
     "max_tokens",
     "max_repair_attempts",
+    "reasoning",
+    "provider_options",
+    "reasoning_capabilities",
 })
 _CONFIG_KEYS = frozenset({
     "schema",
@@ -246,7 +255,7 @@ def _normalize_route(route: object, path: str) -> dict:
             code="invalid_routing_config",
         )
 
-    return {
+    normalized = {
         "provider": provider,
         "model": model,
         "base_url": base_url,
@@ -255,6 +264,15 @@ def _normalize_route(route: object, path: str) -> dict:
         "max_tokens": max_tokens,
         "max_repair_attempts": max_repair,
     }
+    if "reasoning" in route:
+        normalized["reasoning"] = validate_intent(route["reasoning"], f"{path}.reasoning")
+    if "provider_options" in route:
+        normalized["provider_options"] = validate_option_map(route["provider_options"], f"{path}.provider_options")
+    if "reasoning_capabilities" in route:
+        normalized["reasoning_capabilities"] = validate_capabilities(
+            provider, route["reasoning_capabilities"], f"{path}.reasoning_capabilities",
+        )
+    return normalized
 
 
 def validate_planner_config(config: object) -> dict:
@@ -308,7 +326,7 @@ def load_planner_config(path: str) -> dict:
 
 def _env_pair(env: Mapping[str, str], prefix: str) -> dict:
     pair = {}
-    for key in ("provider", "model"):
+    for key in ("provider", "model", "reasoning"):
         value = env.get(f"{prefix}_{key.upper()}")
         if value and value.strip():
             pair[key] = value.strip()
@@ -408,7 +426,12 @@ def resolve_stage_route(
                 if key in layer
             })
 
-    raw = {**controls, **profile, "model": model}
+    raw = {
+        **controls,
+        **{key: value for key, value in profile.items()
+           if key not in {"reasoning", "provider_options", "reasoning_capabilities"}},
+        "model": model,
+    }
     if not provider_source.startswith("native."):
         # An explicitly selected provider uses its canonical adapter profile,
         # not an endpoint or a model bound to a lower-priority custom profile.
@@ -426,6 +449,14 @@ def resolve_stage_route(
         raise _route_missing(stage, "incompatible_model")
 
     route = _normalize_route(raw, f"{stage}.route")
+    options = resolve_reasoning(layers, route, stage)
+    route_sources = {"provider": provider_source, "model": model_source}
+    if options:
+        route_sources["reasoning"] = options.pop("reasoning_source")
+        native_options_source = options.pop("provider_options_source", None)
+        if native_options_source:
+            route_sources["provider_options"] = native_options_source
+        route.update(options)
     cred_env = route["credential_env"]
     has_cred = bool(cred_env and environ.get(cred_env))
     if require_credentials and cred_env and not has_cred:
@@ -447,5 +478,5 @@ def resolve_stage_route(
         "override_applied": (provider_source, model_source) != ("native.tool", "native.tool"),
         "base_url_host": parsed.hostname or "",
         "credential_present": has_cred if cred_env else None,
-        "route_sources": {"provider": provider_source, "model": model_source},
+        "route_sources": route_sources,
     }
