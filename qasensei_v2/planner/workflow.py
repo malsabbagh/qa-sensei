@@ -1482,6 +1482,21 @@ def _try_reuse_stage_checkpoint(
     return art, None
 
 
+def _check_incomplete_result(artifact: dict, operation_id: str) -> None:
+    """A new output directory does not make an uncertain attempt safe to repeat."""
+    if artifact["operation_id"] != operation_id or artifact["status"] != "hold":
+        return
+    execution = artifact["route"].get("execution", {})
+    reasons = execution.get("finish_reasons", [])
+    if (any(reason not in ("stop", "unspecified") for reason in reasons)
+            or (reasons and len(execution.get("batch_digests", [])) > 1)
+            or any(r.startswith(("deadline_exceeded:", "artifact_too_large:", "response_too_large:"))
+                   for r in artifact["hold_reasons"])):
+        sid = artifact["stage"]
+        raise QAError(f"{sid} has an incomplete provider result, inspect it before a new operation",
+                      code="incomplete_stage_requires_review", details={"stage": sid})
+
+
 def run_planning_workflow(
     *,
     request_id: str,
@@ -1564,19 +1579,20 @@ def run_planning_workflow(
                     code="llm_route_changed",
                 )
 
-    if mode == "live" and resume:
-        for sid, saved in stage_checkpoints.items():
-            previous = saved["artifact"]
-            if saved["manifest"]["status"] != "held" or previous["operation_id"] != operation_id:
+    if mode == "live":
+        for saved in stage_checkpoints.values():
+            if saved["manifest"]["status"] == "held":
+                _check_incomplete_result(saved["artifact"], operation_id)
+        for entry in (prior_manifest or {}).get("stages", []):
+            if not isinstance(entry, dict) or entry.get("status") != "hold":
                 continue
-            execution = previous["route"].get("execution", {})
-            reasons = execution.get("finish_reasons", [])
-            if (any(reason not in ("stop", "unspecified") for reason in reasons)
-                    or (reasons and len(execution.get("batch_digests", [])) > 1)
-                    or any(r.startswith(("deadline_exceeded:", "artifact_too_large:", "response_too_large:"))
-                           for r in previous["hold_reasons"])):
-                raise QAError(f"{sid} has an incomplete provider result, inspect it before a new operation",
-                              code="incomplete_stage_requires_review", details={"stage": sid})
+            sid = entry.get("id")
+            if sid not in prior_map:
+                raise QAError("missing prior hold receipt", code="incomplete_stage_requires_review")
+            previous = verify_stage_output(prior_map[sid], expected_stage=sid)
+            if previous["artifact_digest"] != entry.get("artifact_digest"):
+                raise QAError("prior hold receipt differs from the manifest", code="digest_mismatch")
+            _check_incomplete_result(previous, operation_id)
 
     # Reserve at least one initial call for each known mandatory stage.
     # A stage that may be reused is verified by the normal reuse path below.
@@ -1589,7 +1605,8 @@ def run_planning_workflow(
     may_reuse = {sid for sid, checkpoint in stage_checkpoints.items()
                  if checkpoint["manifest"]["status"] != "held"}
     if prior_manifest is not None:
-        may_reuse.update(prior_map)
+        may_reuse.update(sid for sid, art in prior_map.items()
+                         if art.get("status") in ("completed", "not_applicable"))
     mandatory = {s["id"] for s in stages if not s["optional"]}
     if require_boundary_obligations or require_landed_scenario:
         mandatory.add("integration")

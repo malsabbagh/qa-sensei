@@ -144,8 +144,10 @@ batch (`next_batch`, one-based). The planner continues to the next part
 only after the current result validates. A partial result stays on hold.
 The index identifies missing coverage for inspection and does not authorize
 a paid replay. An interrupted provider response or an incomplete batch
-cannot be retried by resuming the same live operation. Inspect the hold
-before starting a new operation. Older receipts still replay offline.
+cannot be retried by passing `--resume` or `--prior-manifest` for the same live
+operation. Inspect the hold and confirm the provider outcome before deciding
+whether to start a new operation. With a new `--operation-id` and `--out-dir`,
+`--resume --stage-dir <previous-run>` can reuse completed checkpoints. Older receipts still replay offline.
 
 A provider-reported length stop, explicit incomplete status, refusal or
 empty response cannot produce completion, even if the content parses.
