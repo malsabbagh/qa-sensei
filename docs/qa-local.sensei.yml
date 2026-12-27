@@ -1,0 +1,12 @@
+# Explicit opt-in alternative based on the retained installed QA qualification.
+# Pass --sensei-config docs/qa-local.sensei.yml to select it instead of defaults.
+schema: 1
+llm:
+  tools:
+    qa:
+      default:
+        provider: local-ollama
+        model: "gemma4:latest"
+      stages:
+        integration:
+          model: "qwen2.5-coder:14b"

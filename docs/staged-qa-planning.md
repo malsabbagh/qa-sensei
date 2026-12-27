@@ -9,8 +9,8 @@ to work without credentials, network access, or ManagerSensei.
 ## Stage pipeline
 
 1. `qa-sensei planner-validate-config` (`sensei.qa.planner-config/1.0`):
-   global `default_route` + explicit per-stage `stage_overrides`, no raw
-   secrets in config, zero silent fallback.
+   optionally validates a legacy native JSON file. With `--stage <id>` it
+   explains the effective route without sending a model request.
 2. `qa-sensei plan-acceptance` (`sensei.qa.acceptance-plan/1.0`):
    isolated from candidate code/diffs/test results; covers every authoritative
    requirement ID; gates dependent stages on `clarification_required`.
@@ -42,6 +42,227 @@ to work without credentials, network access, or ManagerSensei.
    behavioral QA).
 7. `qa-sensei planner-replay`:
    offline zero-call verification of any frozen `stage-output/1.0` artifact.
+
+## Configure model routing
+
+Install `qa-sensei[routing-yaml]` to enable repository YAML. The base CLI
+still runs without third-party runtime dependencies for environment-only,
+native JSON, and offline QA. If a `.sensei.yml` is discovered without the
+extra, model-routed commands report `routing_yaml_unavailable` instead of
+silently ignoring the file. From a source checkout, install with
+`python -m pip install '.[routing-yaml]'` (or install that extra into the
+Python environment running the source CLI).
+
+For routed planner commands, the first configured applicable value wins:
+
+| Priority | Source |
+| --- | --- |
+| 1 | Explicit operator invocation `--provider`, `--model`, or equivalent library input |
+| 2 | OS/process environment `SENSEI_QA_<STAGE>_PROVIDER`, `SENSEI_QA_<STAGE>_MODEL` |
+| 3 | OS/process environment `SENSEI_QA_PROVIDER`, `SENSEI_QA_MODEL` |
+| 4 | OS/process environment `SENSEI_PROVIDER`, `SENSEI_MODEL` |
+| 5 | `.sensei.yml` at `llm.tools.qa.stages.<stage-id>` |
+| 6 | `.sensei.yml` at `llm.tools.qa.default` |
+| 7 | `.sensei.yml` at `llm.default` |
+| 8 | Existing QA overlay/native stage and native JSON `default_route` |
+
+The CLI finds `.sensei.yml` at the current Git checkout root (including
+worktrees); outside Git it only checks the working directory. Pass
+`--sensei-config <path>` to select a specific file; `--config <path>`
+selects the legacy QA JSON. QA does **not** read `.reviewsensei.yml`:
+it is for the Review child. `.sensei.yml` is the higher-priority shared
+routing configuration, not a replacement for QA's native planner policies
+or Review-specific review policies.
+
+### Defaults shipped in this checkout
+
+The versioned [`.sensei.yml`](../.sensei.yml) selects the
+[documented direct Ollama Cloud API route](https://ollama.com/library/deepseek-v4.1-flash:1214-cloud):
+`cloud-ollama` with `deepseek-v4.1-flash:1214`. The `-cloud` tag in
+Ollama's local CLI examples is not the model ID used by its direct Cloud API.
+Acceptance, verification, applicable integration and any registered
+adviser inherit this QA-only default. Formal design and failure analysis
+inherit it only when explicitly requested. The file does not enable
+optional features, set Review routing, or send a reasoning preference.
+This is a documented cloud candidate, **not a live-qualified QA route**;
+a live run requires the existing `OLLAMA_API_KEY` environment channel and
+uses Ollama Cloud quota. Missing credentials never fall back to local Ollama.
+
+The [local profile](qa-local.sensei.yml) is an explicit opt-in alternative:
+`local-ollama`/`gemma4:latest`, with `qwen2.5-coder:14b` for applicable
+integration. This preserves the choices from the
+[retained installed local qualification](#real-installed-wheel-live-qualification-receipt-58-76-77-78).
+It requires a local Ollama service and those model tags already installed;
+the CLI never fetches models or starts a service. Select it with
+`qa-sensei workflow-explain --sensei-config docs/qa-local.sensei.yml` or pass
+the same config flag to an explicitly requested planner command.
+
+From this checkout or the extracted source archive, install with
+`python -m pip install '.[routing-yaml]'`, then run
+`qa-sensei workflow-explain` to inspect the defaults without a model call.
+The wheel does not install checkout defaults into other directories. To
+switch all QA stages to first-party OpenAI, set `SENSEI_QA_PROVIDER` to
+`openai-compatible` and `SENSEI_QA_MODEL` to your OpenAI model; the pair
+overrides the checkout config. For just one stage, use the corresponding
+stage-scoped pair below.
+
+### Example configuration for another checkout
+
+```yaml
+schema: 1
+llm:
+  default:
+    provider: openai-compatible
+    model: your-configured-model-id
+  tools:
+    qa:
+      default:
+        model: your-qa-model-id
+      stages:
+        acceptance:
+          model: your-acceptance-model-id
+        advice-edge-cases:
+          model: your-adviser-model-id
+```
+
+| Model stage ID | Stage environment suffix | Dispatch condition |
+| --- | --- | --- |
+| `acceptance` | `ACCEPTANCE` | Acceptance planning |
+| `verification` | `VERIFICATION` | Verification planning after acceptance |
+| `integration` | `INTEGRATION` | Selected boundary obligations only |
+| `formal` | `FORMAL` | Requested and an eligible criterion is selected |
+| `failure-analysis` | `FAILURE_ANALYSIS` | Requested advisory analysis |
+| `advice-<registered-id>` | `ADVICE_<NORMALIZED_ID>` | An installed workflow recipe registers a separate adviser call |
+
+Stage suffixes uppercase letters and replace non-alphanumeric characters
+with underscores. For example, a registered adviser `edge-cases` uses
+`SENSEI_QA_ADVICE_EDGE_CASES_MODEL`. Ambiguous normalized IDs are rejected.
+A prompt-only change uses its existing stage; clarification, offline replay,
+native compilation, the formal checker, profiling, and verification of
+installed tools do not select a model of their own.
+
+Omitted or blank environment values are unset. A model-only override can
+use a compatible configured provider/profile. When changing provider, supply
+the model at the same or higher priority unless the lower model is explicitly
+bound to that same provider. Changing provider never borrows an old endpoint
+or credential alias. QA refuses known first-party OpenAI model IDs on
+Ollama, and rejects both `:cloud` and `-cloud` tags on the local adapter.
+These checks apply even when both fields come from a single source. An
+unknown model name alone does not grant any optional capability.
+Selecting `openai-compatible` as the provider through the shared file,
+environment or invocation uses the first-party
+`https://api.openai.com/v1` adapter. To select a compatible custom endpoint,
+configure an explicit native profile; a model-only override retains it. The OpenAI key is
+supplied through the existing `OPENAI_API_KEY` environment channel for the
+first-party adapter, not through YAML or repository variables. No built-in
+provider or model is silently selected.
+
+Use normal OS environment assignment before invoking the CLI; a no-call
+check is available on macOS/Linux and Windows PowerShell:
+
+```sh
+export SENSEI_PROVIDER=openai-compatible
+export SENSEI_MODEL=your-configured-model-id
+qa-sensei planner-validate-config --stage acceptance --allow-missing-credentials
+```
+
+```powershell
+$env:SENSEI_PROVIDER = "openai-compatible"
+$env:SENSEI_MODEL = "your-configured-model-id"
+qa-sensei planner-validate-config --stage acceptance --allow-missing-credentials
+```
+
+GitHub Actions repository variables do not become process variables
+automatically. The repository's deterministic QA CI does not wire any model
+keys or run model calls. In a separate, trusted workflow that intentionally
+runs the live planner, install the YAML-capable CLI, run from the trusted
+checkout, and explicitly map only the wanted caller variables to that step:
+
+```yaml
+env:
+  SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
+  SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
+  SENSEI_QA_MODEL: ${{ vars.SENSEI_QA_MODEL }}
+  SENSEI_QA_ACCEPTANCE_MODEL: ${{ vars.SENSEI_QA_ACCEPTANCE_MODEL }}
+  SENSEI_QA_REASONING: ${{ vars.SENSEI_QA_REASONING }}
+  SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
+```
+
+`SENSEI_STAGE_ROUTES` is an optional non-secret stage-variable bridge for
+operator-registered stages when individual variable names cannot be wired
+ahead of time. Example: `{"qa":{"advice-edge-cases":{"model":"your-adviser-model-id"}}}`.
+It has the same scope as per-stage environment values; conflicting values
+at that scope are errors. Do not use this bridge for keys or endpoints.
+
+An applicable live stage with no configured compatible provider/model pair
+returns `llm_route_unconfigured` rather than calling a fallback model.
+`workflow-explain` can describe an unconfigured recipe without model calls.
+Live workflow checkpoints bind exact route identity, including endpoint and
+profile. A retry preserves that route; a same-operation resume refuses to
+change it. Use a new operation/output directory and `--prior-manifest`
+for selective reuse when intentionally rerouting; use `planner-replay` for
+offline verification. The first-party adapter uses the
+[Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+with `max_completion_tokens` when a cap is configured; it does not force a
+sampling temperature. Custom compatible endpoints retain their legacy
+request parameters. Dummy transport tests check request shape and usage;
+they are not live provider qualification.
+
+### Optional reasoning effort and native settings
+
+Set `reasoning` alongside (or independently of) a provider/model in
+`.sensei.yml`, a native QA route, or an explicit `--reasoning` flag.
+`SENSEI_REASONING`, `SENSEI_QA_REASONING`, and
+`SENSEI_QA_<STAGE>_REASONING` follow the same resolution order as the
+model. A missing or blank variable inherits; omitted reasoning stays
+omitted on the wire. `off`, `low`, `medium`, and `high` express
+portable intent. No unsupported intent is translated to a weaker setting.
+For example `off` maps to OpenAI's `none` where accepted; the GPT-6.2
+models reject that choice. A standalone reasoning-only setting can carry
+across a model override only when the newly selected exact adapter, endpoint and model support it.
+Intent declared alongside provider/model is scoped to that resolved tuple
+and discarded, with its source reported, when the tuple changes.
+
+For native controls use `provider_options` in routing configuration or
+explicit `--provider-options '<JSON object>'`, not as an environment
+variable. QA currently declares these options:
+
+| Provider | Native option | Accepted only when |
+| --- | --- | --- |
+| `openai-compatible` | `reasoning_effort` | The exact model and Chat Completions profile support the requested value |
+| `local-ollama`, `cloud-ollama` | `think` | The exact endpoint/model exposes the requested boolean or named level |
+
+Native options bind to the provider, model and endpoint resolved at their
+own layer, even if the layer inherits those fields from a lower priority.
+A change to that tuple discards the options and records the source.
+QA-specific option maps require recognized QA adapter names. Other
+tools retain their own option namespaces. If both applicable
+portable intent and a native setting are present, their wire values must
+agree. The Ollama adapter understands the `think` protocol field, but the
+current shared capability manifest qualifies no Ollama model/setting tuple;
+an explicit unqualified request fails instead of assuming a level.
+
+QA packages the
+[shared non-selecting capability catalog](../qasensei_v2/planner/provider-capabilities-v1.json).
+Only its exact `openai.chat.text.v1` rows qualify reasoning on QA's current
+OpenAI adapter. QA does not substitute Chat Completions for a Responses
+profile; for example, GPT‑6.3 Astra's Responses `max` is not supported by
+QA's Chat adapter. The catalog never chooses a provider or model. A native
+QA profile's optional `reasoning_capabilities` can only narrow documented
+values for its matching route; a declaration cannot qualify a custom origin
+or add a capability. No live discovery or fallback is performed.
+
+Unsupported capability or contradictory settings produce a typed error
+before dispatch. `workflow-explain` shows admitted settings, provenance,
+dropped options and the capability profile/catalog digest without dispatch.
+The admitted settings and capability digest are part of the live workflow
+checkpoint identity. For stages that request reasoning, completed and held
+receipts include `route.reasoning` with the requested wire value, profile,
+capability schema, digest and qualification status. This records what QA
+requested. It cannot establish how the provider processed that setting.
+Offline replay verifies the recorded artifact without loading the current
+catalog. Legacy receipts and stages with no reasoning request omit this
+field. Shared fixtures cover mock behavior only.
 
 ## Required formal evidence
 
@@ -319,7 +540,7 @@ required.
   `model` vs `route.model` conflicts, role allowlist (`qa-specialist`,
   `qa-advisor`), stage ID collisions, unknown/forward/cyclic ports, and feed
   targets (accepting `.advice` ports only).
-- `qa-sensei plan-workflow --config <cfg.json> --story <story.json> --subject <subj.json> --profiles <ids> [--workflow <overlay.json>] [--prior-manifest <workflow-manifest.json>] --out-dir <dir>`:
+- `qa-sensei plan-workflow [--config <cfg.json>] --story <story.json> --subject <subj.json> --profiles <ids> [--workflow <overlay.json>] [--prior-manifest <workflow-manifest.json>] --out-dir <dir>`:
   executes the ordered effective recipe over the existing stateless transport,
   local sanitizer, validators, and `sensei.qa.stage-output/1.0` envelopes.
   Inserts `qa-advice/1` specialists (`sensei.qa.advice/1.0`, `advisory_only: true`,

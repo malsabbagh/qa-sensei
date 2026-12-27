@@ -14,6 +14,7 @@ from copy import deepcopy
 from typing import Any, Iterable
 
 from ..common import QAError, S40, S64, is_int, normalized_sha
+from ..contracts import InvalidV2, validate_v2
 
 STAGE_INPUT_SCHEMAS = {
     "acceptance": "sensei.qa.acceptance-input/1.0",
@@ -244,7 +245,17 @@ def _validate_sanitization(summary: object) -> dict:
 
 
 def _validate_route_receipt(route: object) -> dict:
-    obj = _assert_exact_keys(route, _ROUTE_RECEIPT_KEYS, "route")
+    # Verify historical evidence without resolving today's route or catalog.
+    extra = {}
+    if isinstance(route, dict) and "reasoning" in route:
+        try:
+            validate_v2("stage-reasoning-receipt", route["reasoning"])
+        except InvalidV2 as exc:
+            raise QAError("invalid route.reasoning receipt", code="invalid_envelope") from exc
+        if route.get("provider") != "openai-compatible" or route.get("base_url_host") != "api.openai.com":
+            raise QAError("reasoning receipt does not match the adapter", code="invalid_envelope")
+        extra["reasoning"] = dict(route["reasoning"])
+    obj = _assert_exact_keys(route, _ROUTE_RECEIPT_KEYS.union(extra), "route")
     if obj["mode"] not in ROUTE_MODES:
         raise QAError(f"invalid route.mode: {obj['mode']!r}", code="invalid_envelope")
     if not is_int(obj["calls"]) or obj["calls"] < 0:
@@ -272,6 +283,7 @@ def _validate_route_receipt(route: object) -> dict:
         "repair_attempts": obj["repair_attempts"],
         "usage": dict(usage),
         "mode": obj["mode"],
+        **extra,
     }
 
 

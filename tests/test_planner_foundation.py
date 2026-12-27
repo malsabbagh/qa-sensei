@@ -460,11 +460,11 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
             self.assertEqual(replayed["replay_route"]["mode"], "replay")
             self.assertEqual(replayed["replay_route"]["calls"], 0)
 
-            # CLI validation and replay with scrubbed env (no credentials)
+            # Isolate the native config from the checkout defaults and credentials.
             clean_env = {"PATH": os.environ.get("PATH", "")}
             res_cfg = subprocess.run(
                 _cli() + ["planner-validate-config", "--config", str(cfg_path), "--stage", "verification"],
-                capture_output=True, text=True, env=clean_env, check=False,
+                capture_output=True, text=True, env=clean_env, cwd=tmp, check=False,
             )
             self.assertEqual(res_cfg.returncode, 0, res_cfg.stdout + res_cfg.stderr)
             self.assertEqual(json.loads(res_cfg.stdout)["resolved_route"]["model"], "qwen2.5-coder:14b")
@@ -472,7 +472,7 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
             # Missing credential on CLI holds with exit 2
             res_hold = subprocess.run(
                 _cli() + ["planner-validate-config", "--config", str(cfg_path), "--stage", "integration"],
-                capture_output=True, text=True, env=clean_env, check=False,
+                capture_output=True, text=True, env=clean_env, cwd=tmp, check=False,
             )
             self.assertEqual(res_hold.returncode, 2)
             self.assertEqual(json.loads(res_hold.stdout)["code"], "missing_credentials")
@@ -480,7 +480,7 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
             # CLI replay
             res_rep = subprocess.run(
                 _cli() + ["planner-replay", "--artifact", str(art_path), "--stage", "acceptance"],
-                capture_output=True, text=True, env=clean_env, check=False,
+                capture_output=True, text=True, env=clean_env, cwd=tmp, check=False,
             )
             self.assertEqual(res_rep.returncode, 0, res_rep.stdout + res_rep.stderr)
             rep_obj = json.loads(res_rep.stdout)
@@ -490,7 +490,7 @@ class SelectiveContextAndEnvelopeTests(unittest.TestCase):
             # Verify existing v1/v2 capabilities still work
             res_cap = subprocess.run(
                 _cli() + ["capabilities", "--profiles", "--json"],
-                capture_output=True, text=True, env=clean_env, check=False,
+                capture_output=True, text=True, env=clean_env, cwd=tmp, check=False,
             )
             self.assertEqual(res_cap.returncode, 0, res_cap.stdout + res_cap.stderr)
             self.assertEqual(json.loads(res_cap.stdout)["schema"], "sensei.qa.capabilities/2.0")

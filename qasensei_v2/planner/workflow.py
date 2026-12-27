@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..common import (
     CAP,
@@ -59,6 +59,7 @@ from .integration import (
     _check_no_commands,
     run_integration_stage,
 )
+from .repository_routing import check_stage_ids
 from .routing import (
     _MODEL_RE,
     _normalize_route,
@@ -293,33 +294,33 @@ def _resolve_entry_route(
     planner_config: dict | None,
     *,
     require_credentials: bool,
+    allow_unconfigured: bool,
+    shared_config: dict | None,
+    invocation: dict | None,
+    env: Mapping[str, str] | None,
+    advisory_ids: tuple[str, ...],
 ) -> dict:
-    """Resolve an effective route without silent fallback."""
-    if route_spec and route_spec.get("route") is not None:
-        r = dict(route_spec["route"])
-        from urllib.parse import urlsplit
-        import os
-
-        cred_env = r["credential_env"]
-        has_cred = bool(cred_env and os.environ.get(cred_env))
-        if require_credentials and cred_env and not has_cred:
-            raise QAError(
-                f"missing required credential env var '{cred_env}' for stage '{stage_name}'",
-                code="missing_credentials",
-                details={"stage": stage_name, "credential_env": cred_env},
-            )
-        return {
-            **r,
-            "stage": stage_name,
-            "override_applied": True,
-            "base_url_host": urlsplit(r["base_url"]).hostname or "",
-            "credential_present": has_cred if cred_env else None,
-        }
-
-    if planner_config is None:
+    """Resolve built-in and advisory stages independently, without sister-stage fallback."""
+    route_id = stage_name if stage_name in BUILTIN_RECIPE_STAGES else f"advice-{stage_name}"
+    native_route = None
+    if route_spec:
+        native_route = route_spec["route"] or {"model": route_spec["model"]}
+    try:
+        return resolve_stage_route(
+            planner_config, route_id, shared_config=shared_config, invocation=invocation,
+            env=env, native_stage=native_route, advisory_ids=advisory_ids,
+            require_credentials=require_credentials,
+        )
+    except QAError as exc:
+        if not allow_unconfigured or exc.code != "llm_route_unconfigured":
+            raise
+        if exc.details.get("reason") != "missing_provider_and_model":
+            raise
+        # Explain and not-applicable integration use this marker; live dispatch
+        # refuses it if the stage actually has work.
         return {
             "provider": "unconfigured",
-            "model": route_spec["model"] if (route_spec and route_spec.get("model")) else "unconfigured",
+            "model": "unconfigured",
             "base_url": "",
             "base_url_host": "",
             "credential_env": None,
@@ -327,27 +328,10 @@ def _resolve_entry_route(
             "timeout_seconds": None,
             "max_tokens": None,
             "max_repair_attempts": None,
-            "stage": stage_name,
-            "override_applied": bool(route_spec and route_spec.get("model")),
+            "stage": route_id,
+            "override_applied": False,
+            "route_sources": {},
         }
-
-    base_stage = stage_name if stage_name in BUILTIN_RECIPE_STAGES else "verification"
-    resolved = resolve_stage_route(
-        planner_config,
-        base_stage,
-        require_credentials=require_credentials,
-    )
-    if route_spec and route_spec.get("model"):
-        model = route_spec["model"]
-        if resolved["provider"] == "local-ollama" and model.endswith(":cloud"):
-            raise QAError(
-                f"stage '{stage_name}' model '{model}' uses ':cloud' suffix disallowed for local-ollama",
-                code="invalid_routing_config",
-            )
-        resolved["model"] = model
-        resolved["override_applied"] = True
-    resolved["stage"] = stage_name
-    return resolved
 
 
 def _available_ports_before(builtin_stage: str) -> frozenset[str]:
@@ -358,6 +342,48 @@ def _available_ports_before(builtin_stage: str) -> frozenset[str]:
     return frozenset(ports)
 
 
+def _route_identity(route: dict) -> dict:
+    identity = {
+        key: route.get(key)
+        for key in ("stage", "provider", "model", "base_url", "credential_env",
+                    "timeout_seconds", "max_tokens", "max_repair_attempts")
+    }
+    if route.get("request_options"):
+        identity["request_options"] = route["request_options"]
+        identity["reasoning_capability"] = route["reasoning_capability"]
+    return identity
+
+
+_ROUTE_ADMISSION_FILE = "planner-route-admission.json"
+
+
+def _read_route_admission(directory: Path) -> dict | None:
+    try:
+        record = loads_strict(read_regular(directory / _ROUTE_ADMISSION_FILE, limit=CAP))
+    except FileNotFoundError:
+        return None
+    if not isinstance(record, dict) or record.get("schema") != "sensei.qa.route-admission/1.0":
+        raise QAError("invalid planner route admission record", code="invalid_route_admission")
+    digest = record.get("admission_sha256")
+    if digest != normalized_sha({k: v for k, v in record.items() if k != "admission_sha256"}):
+        raise QAError("planner route admission digest mismatch", code="invalid_route_admission")
+    return record
+
+
+def _route_admission(resolved: dict, subject: dict, operation_id: str) -> dict:
+    record = {
+        "schema": "sensei.qa.route-admission/1.0",
+        "operation_id": operation_id,
+        "subject_sha256": normalized_sha(subject),
+        "route_digests": {
+            spec["id"]: normalized_sha(_route_identity(spec["route"]))
+            for spec in resolved["stages"]
+        },
+    }
+    record["admission_sha256"] = normalized_sha(record)
+    return record
+
+
 def _compute_stage_profile_digest(stage_spec: dict) -> str:
     return normalized_sha({
         "stage_id": stage_spec["id"],
@@ -365,11 +391,7 @@ def _compute_stage_profile_digest(stage_spec: dict) -> str:
         "role": stage_spec["role"],
         "prompt_version": stage_spec["prompt_version"],
         "prompt_sha256": stage_spec["prompt_sha256"],
-        "route_identity": {
-            "provider": stage_spec["route"]["provider"],
-            "model": stage_spec["route"]["model"],
-            "base_url_host": stage_spec["route"]["base_url_host"],
-        },
+        "route_identity": _route_identity(stage_spec["route"]),
         "reads": list(stage_spec["reads"]),
         "feeds": list(stage_spec["feeds"]),
         "optional": bool(stage_spec["optional"]),
@@ -395,6 +417,10 @@ def resolve_workflow_recipe(
     overlay_sha256: str | None = None,
     planner_config: dict | None = None,
     require_credentials: bool = False,
+    allow_unconfigured: bool = True,
+    shared_config: dict | None = None,
+    invocation: dict | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Resolve and preflight-validate `qa-default/1` plus optional overlay."""
     norm_cfg = validate_planner_config(planner_config) if planner_config is not None else None
@@ -571,6 +597,12 @@ def resolve_workflow_recipe(
                 "optional": optional,
             })
 
+    advisory_ids = tuple(spec["id"] for spec in additions)
+    check_stage_ids((f"advice-{sid}" for sid in advisory_ids), "registered QA advisors")
+    route_options = dict(
+        shared_config=shared_config, invocation=invocation, env=env, advisory_ids=advisory_ids,
+        require_credentials=require_credentials,
+    )
     # Assemble ordered stages with specialists placed directly before their `before` target.
     stages: list[dict] = []
     for builtin in BUILTIN_RECIPE_STAGES:
@@ -587,7 +619,8 @@ def resolve_workflow_recipe(
                     p_ref = "builtin"
                 p_sha = sha256_bytes(p_text.encode("utf-8"))
                 route = _resolve_entry_route(
-                    spec["route_spec"], spec["id"], norm_cfg, require_credentials=require_credentials
+                    spec["route_spec"], spec["id"], norm_cfg,
+                    allow_unconfigured=allow_unconfigured, **route_options,
                 )
                 entry_obj = {
                     "id": spec["id"],
@@ -625,7 +658,8 @@ def resolve_workflow_recipe(
             p_ref = "builtin"
         p_sha = sha256_bytes(p_text.encode("utf-8"))
         route = _resolve_entry_route(
-            ovr["route_spec"] if ovr else None, builtin, norm_cfg, require_credentials=require_credentials
+            ovr["route_spec"] if ovr else None, builtin, norm_cfg,
+            allow_unconfigured=allow_unconfigured or builtin == "integration", **route_options,
         )
         default_reads = (
             sorted(SOURCE_PORTS)
@@ -689,6 +723,9 @@ def explain_workflow_recipe(
     overlay_sha256: str | None = None,
     planner_config: dict | None = None,
     qualified_profiles: list[str] | None = None,
+    shared_config: dict | None = None,
+    invocation: dict | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Zero-call preflight and explain view (`sensei.qa.workflow-plan/1.0`)."""
     resolved = resolve_workflow_recipe(
@@ -697,6 +734,7 @@ def explain_workflow_recipe(
         overlay_sha256=overlay_sha256,
         planner_config=planner_config,
         require_credentials=False,
+        shared_config=shared_config, invocation=invocation, env=env,
     )
     return {
         "schema": WORKFLOW_PLAN_SCHEMA,
@@ -732,6 +770,9 @@ def explain_workflow_recipe(
                     "model": s["route"]["model"],
                     "base_url_host": s["route"]["base_url_host"],
                     "override_applied": s["route"]["override_applied"],
+                    "sources": s["route"]["route_sources"],
+                    **{key: s["route"][key] for key in ("reasoning", "request_options", "reasoning_capability", "reasoning_dropped")
+                       if key in s["route"]},
                 },
             }
             for s in resolved["stages"]
@@ -992,6 +1033,12 @@ def _try_reuse_prior(
 
 
 def _ensure_route_credentials(route: dict, stage_id: str) -> None:
+    if route.get("provider") == "unconfigured":
+        raise QAError(
+            f"stage '{stage_id}' has no configured LLM route",
+            code="llm_route_unconfigured",
+            details={"stage": stage_id, "reason": "missing_provider_and_model"},
+        )
     import os
 
     cred_env = route.get("credential_env")
@@ -1450,7 +1497,9 @@ def run_planning_workflow(
     subject: dict,
     story_input: dict,
     qualified_profiles: list[str] | set[str],
-    planner_config: dict,
+    planner_config: dict | None = None,
+    shared_config: dict | None = None,
+    invocation: dict | None = None,
     overlay: dict | None = None,
     overlay_dir: Path | None = None,
     overlay_sha256: str | None = None,
@@ -1482,6 +1531,8 @@ def run_planning_workflow(
         overlay_sha256=overlay_sha256,
         planner_config=planner_config,
         require_credentials=False,
+        allow_unconfigured=mode != "live",
+        shared_config=shared_config, invocation=invocation,
     )
     profiles = sorted(set(qualified_profiles))
     envs = sorted(set(qualified_environments or profiles))
@@ -1503,11 +1554,37 @@ def run_planning_workflow(
         # Fail closed immediately on any tampered/corrupted/swapped per-stage manifest.
         stage_checkpoints = load_stage_manifests(eff_stage_dir)
 
+    admission = _route_admission(resolved, norm_subject, operation_id) if mode == "live" else None
+    if admission is not None and resume:
+        prior_admission = _read_route_admission(eff_stage_dir)
+        if prior_admission is None and stage_checkpoints:
+            raise QAError(
+                "live checkpoint has no saved route admission; replay it offline or start a new operation",
+                code="missing_route_admission",
+            )
+        if prior_admission is not None:
+            if prior_admission.get("subject_sha256") != admission["subject_sha256"]:
+                raise QAError("live checkpoint belongs to a different subject", code="subject_mismatch")
+            if prior_admission.get("operation_id") == operation_id and prior_admission != admission:
+                raise QAError(
+                    "live route changed for this operation; restore the admitted route or use a new operation and output directory",
+                    code="llm_route_changed",
+                )
+
     if out_path is not None:
         if resume:
             _mkdir_p_0700(out_path)
         else:
             ensure_dir_0700(str(out_path))
+        if admission is not None:
+            existing_admission = _read_route_admission(out_path)
+            if existing_admission is None:
+                write_exclusive(out_path / _ROUTE_ADMISSION_FILE, canon(admission))
+            elif existing_admission != admission:
+                raise QAError(
+                    "output directory already binds a different live operation or route",
+                    code="llm_route_changed",
+                )
 
     builtin_outputs: dict[str, dict] = {}
     stage_outputs: dict[str, dict] = {}

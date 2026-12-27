@@ -291,6 +291,9 @@
             "replay",
             "mock"
           ]
+        },
+        "reasoning": {
+          "$ref": "#/$defs/stage-reasoning-receipt"
         }
       },
       "required": [
@@ -346,6 +349,44 @@
         "total_tokens",
         "cost_usd",
         "known"
+      ],
+      "additionalProperties": false
+    },
+    "stage-reasoning-receipt": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "const": "openai.chat.text.v1"
+        },
+        "catalog_schema": {
+          "const": "sensei.provider-capability-catalog/1"
+        },
+        "catalog_sha256": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "status": {
+          "const": "documented-contract-not-live-qualified"
+        },
+        "reasoning_effort": {
+          "enum": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      },
+      "required": [
+        "profile",
+        "catalog_schema",
+        "catalog_sha256",
+        "status",
+        "reasoning_effort"
       ],
       "additionalProperties": false
     },

@@ -37,7 +37,6 @@ from qasensei_v2.profiles.container_service import (
     run_container_service_plan,
 )
 from qasensei_v2.profiles.installed_package import run_installed_package_plan
-from qasensei_v2.workspace import init_workspace_run, inspect_workspace_run
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTES_CLI_BUILDER = ROOT / "fixtures" / "notes-cli-v2" / "builder.py"
@@ -509,7 +508,8 @@ class PlannerStageManifestTests(unittest.TestCase):
             finally:
                 sym_dir.unlink()
 
-            # 6. Profile drift on verification cleanly invalidates verification + integration, reusing acceptance!
+            # 6. Route drift holds the old operation. A new operation can
+            # selectively reuse the unchanged acceptance checkpoint.
             drift_cfg = deepcopy(cfg)
             drift_cfg["stage_overrides"]["verification"] = {
                 "provider": "local-ollama",
@@ -520,17 +520,23 @@ class PlannerStageManifestTests(unittest.TestCase):
                 "max_repair_attempts": 0,
             }
             calls_drift: list[dict] = []
-            res_drift = run_planning_workflow(
+            common = dict(
                 request_id="r-drift",
-                operation_id="op1",
                 subject=_subject(),
                 story_input=_story(),
                 qualified_profiles=["installed-package/1"],
                 planner_config=drift_cfg,
                 interface_contracts=_contracts(),
-                out_dir=out_dir,
+                stage_dir=out_dir,
                 resume=True,
                 transport_fn=_fake_transport(calls_drift),
+            )
+            with self.assertRaises(QAError) as route_drift:
+                run_planning_workflow(operation_id="op1", out_dir=out_dir, **common)
+            self.assertEqual(route_drift.exception.code, "llm_route_changed")
+            self.assertEqual(calls_drift, [])
+            res_drift = run_planning_workflow(
+                operation_id="op1-new-route", out_dir=root / "new-route", **common,
             )
             self.assertEqual(res_drift["manifest"]["reused_stages"], ["acceptance"])
             self.assertEqual(res_drift["manifest"]["executed_stages"], ["verification", "integration"])
@@ -622,6 +628,11 @@ class PlannerStageManifestTests(unittest.TestCase):
             self.assertEqual(res_req2["manifest"]["executed_stages"], ["opt-adv", "verification", "integration"])
 
     def test_workspace_checkpoint_binding(self):
+        # Routing tests also use this module's fixtures on Windows. Only this
+        # workspace test needs the POSIX file-locking implementation.
+        import sqlite3
+        from qasensei_v2.workspace import INDEX_DB_REL, init_workspace_run, inspect_workspace_run, run_directory
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             sensei_dir = root / "sensei"
@@ -651,8 +662,6 @@ class PlannerStageManifestTests(unittest.TestCase):
             self.assertEqual(insp["issues"], [])
             self.assertGreaterEqual(insp["stage_count"], 3)
             self.assertGreaterEqual(insp["pin_count"], 3)
-            import sqlite3
-            from qasensei_v2.workspace import INDEX_DB_REL, run_directory
             rdir = run_directory(sensei_dir, ns)
             conn = sqlite3.connect(str(rdir / INDEX_DB_REL))
             try:

@@ -1,0 +1,9 @@
+# QA-only routing defaults. This cloud route is a documented candidate;
+# it does not imply live QA qualification or enable optional planner stages.
+schema: 1
+llm:
+  tools:
+    qa:
+      default:
+        provider: cloud-ollama
+        model: "deepseek-v4.1-flash:1214"
