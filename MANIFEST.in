@@ -1,3 +1,4 @@
+include .sensei.yml
 include LICENSE README.md CONTRIBUTING.md SECURITY.md PROGRESS.md ROADMAP.md
 recursive-include docs *.md
 graft .agents/skills

@@ -74,6 +74,31 @@ it is for the Review child. `.sensei.yml` is the higher-priority shared
 routing configuration, not a replacement for QA's native planner policies
 or Review-specific review policies.
 
+### Defaults shipped in this checkout
+
+The versioned [`.sensei.yml`](../.sensei.yml) uses the existing
+[installed local planner qualification](#real-installed-wheel-live-qualification-receipt-58-76-77-78):
+`local-ollama` with `gemma4:latest` for acceptance, verification, and
+registered advisers, and `qwen2.5-coder:14b` for applicable integration.
+Formal design and failure analysis inherit `gemma4:latest` when explicitly
+requested; setting their routes does not activate them. The file declares
+no Review route and sends no reasoning preference by default. Local live
+runs require Ollama and those model tags to already be installed; the CLI
+does not fetch models, start a service, or switch to a cloud endpoint.
+
+From this checkout or the extracted source archive, install with
+`python -m pip install '.[routing-yaml]'`, then run
+`qa-sensei workflow-explain` to see the applicable recipe defaults without a
+model call. The wheel does not install this repository configuration into
+other working directories. Use explicit environment variables or place a
+`.sensei.yml` in another checkout to configure those runs. To switch all
+QA planner stages to first-party OpenAI, set both `SENSEI_QA_PROVIDER` to
+`openai-compatible` and `SENSEI_QA_MODEL` to your OpenAI model; these tool
+variables override even the versioned integration route. For just one
+stage, use the corresponding stage-scoped pair below.
+
+### Example configuration for another checkout
+
 ```yaml
 schema: 1
 llm:

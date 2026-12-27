@@ -1,0 +1,12 @@
+# QA-only routing defaults from the retained installed planner qualification.
+# This config selects models only; it never enables optional planner stages.
+schema: 1
+llm:
+  tools:
+    qa:
+      default:
+        provider: local-ollama
+        model: "gemma4:latest"
+      stages:
+        integration:
+          model: "qwen2.5-coder:14b"

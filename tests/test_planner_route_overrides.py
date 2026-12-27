@@ -601,3 +601,63 @@ class ReasoningRoutingTests(unittest.TestCase):
             )
         self.assertEqual(seen, ["low", "low"])
         self.assertEqual(artifact["route"]["repair_attempts"], 1)
+
+
+class RepositoryDefaultTests(unittest.TestCase):
+    def test_versioned_defaults_cover_registered_stages_and_remain_checkout_local(self):
+        defaults = Path(__file__).resolve().parents[1] / ".sensei.yml"
+        contents = defaults.read_bytes()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("SENSEI_")}
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td)
+            root = outside / "qa-checkout"
+            root.mkdir()
+            (root / ".git").mkdir()
+            (root / ".sensei.yml").write_bytes(contents)
+            expected = {
+                "acceptance": "gemma4:latest", "verification": "gemma4:latest",
+                "integration": "qwen2.5-coder:14b", "formal": "gemma4:latest",
+                "failure-analysis": "gemma4:latest",
+            }
+            for stage, model in expected.items():
+                with self.subTest(stage=stage):
+                    result = subprocess.run(
+                        [*_cli(), "planner-validate-config", "--stage", stage],
+                        cwd=root, env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    route = json.loads(result.stdout)["resolved_route"]
+                    self.assertEqual((route["provider"], route["model"]), ("local-ollama", model))
+                    self.assertNotIn("request_options", route)
+            check = subprocess.run(
+                [*_cli(), "planner-validate-config", "--stage", "integration", "--allow-missing-credentials"],
+                cwd=root, env={**env, "SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-6.2-sol"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            route = json.loads(check.stdout)["resolved_route"]
+            self.assertEqual((route["provider"], route["model"]), ("openai-compatible", "gpt-6.2-sol"))
+            overlay = root / "overlay.json"
+            overlay.write_text(json.dumps({
+                "schema": "sensei.qa.workflow-overlay/1.0", "base": "qa-default/1", "add": [{
+                    "id": "edge-cases", "kind": "qa-advice/1", "before": "verification",
+                    "reads": ["acceptance.criteria"], "feeds": "verification.advice",
+                }],
+            }), encoding="utf-8")
+            explain = subprocess.run(
+                [*_cli(), "workflow-explain", "--workflow", str(overlay)],
+                cwd=root, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(explain.returncode, 0, explain.stdout + explain.stderr)
+            plan = json.loads(explain.stdout)
+            self.assertEqual(plan["model_calls_dispatched"], 0)
+            self.assertEqual([entry["id"] for entry in plan["stages"]], [
+                "acceptance", "edge-cases", "verification", "integration",
+            ])
+            self.assertEqual(plan["stages"][1]["route"]["model"], "gemma4:latest")
+            missing = subprocess.run(
+                [*_cli(), "planner-validate-config", "--stage", "acceptance"],
+                cwd=outside, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("llm_route_unconfigured", missing.stdout + missing.stderr)
