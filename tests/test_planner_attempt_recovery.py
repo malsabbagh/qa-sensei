@@ -412,6 +412,25 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 self.assertFalse(stages.exists())
                 self.assertTrue((retained / "acceptance/attempts/00000001.json").is_file())
 
+    def test_completed_copy_projects_into_fresh_destination_without_dispatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "original"
+            original = _run(source, _fake_transport([]))
+            copied = shutil.copytree(source, source.with_name("copy"))
+            destination = source.with_name("projection")
+            calls = []
+            self.assertFalse(destination.exists())
+            for _ in range(2):
+                projected = _run(destination, _fake_transport(calls), resume=True, stage_dir=copied)
+                self.assertEqual(projected["stage_outputs"], original["stage_outputs"])
+                self.assertEqual(projected["manifest"]["total_model_calls"], 0)
+                self.assertEqual(projected["manifest"]["executed_stages"], [])
+                self.assertEqual(calls, [])
+                for sid in original["stage_outputs"]:
+                    manifest, artifact, _ = workflow.stage_manifest_paths(source, sid)
+                    for path in (manifest, artifact, source / f"stage-{sid}.json"):
+                        self.assertEqual((destination / path.relative_to(source)).read_bytes(), path.read_bytes())
+
     def test_separate_projection_cannot_populate_another_native_writer(self):
         with tempfile.TemporaryDirectory() as td:
             source = Path(td) / "original"
@@ -486,8 +505,11 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertEqual(self._calls(output).count(ACCEPTANCE), 1)
             artifact_before = art.read_bytes()
             manifest_before = mf.read_bytes()
+            # The manifest survived, but its stage projection needs reconstruction.
+            art.unlink()
             result = self._child(output, "none", resume=True)
             self.assertEqual(result["total_model_calls"], 0)
+            self.assertEqual(self._calls(output), [ACCEPTANCE, VERIFICATION, INTEGRATION])
             self.assertEqual(art.read_bytes(), artifact_before)
             self.assertEqual(mf.read_bytes(), manifest_before)
 
@@ -597,7 +619,7 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 self.assertFalse(list(output.glob("stages/*/*manifest*")))
 
     def test_workspace_pin_event_and_aggregate_recovery_do_not_duplicate(self):
-        for fault in ("before_event", "after_event", "after_commit"):
+        for fault in ("before_event", "after_append_before_insert", "after_commit"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
                 base = Path(td)
                 root = base / "sensei"
@@ -607,11 +629,15 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 ns = run["run_namespace"]
                 path = base / "out"
                 calls = []
-                field = "_write_manifest" if fault == "after_commit" else "_append_event_line"
+                field = {
+                    "before_event": "_append_event_line",
+                    "after_append_before_insert": "_ensure_planner_event_line",
+                    "after_commit": "_write_manifest",
+                }[fault]
                 original = getattr(workspace, field)
 
                 def interrupted(*args, **kwargs):
-                    if fault == "after_event":
+                    if fault == "after_append_before_insert":
                         original(*args, **kwargs)
                     raise OSError("injected workspace publication failure")
 
@@ -619,9 +645,21 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                     _run(path, _fake_transport(calls), root=root, namespace=ns)
                 self.assertEqual([c["schema"] for c in calls], [ACCEPTANCE])
                 run_dir = workspace.run_directory(root, ns)
+                prefix = (run_dir / workspace.EVENTS_JSONL_REL).read_bytes()
+                if fault == "after_append_before_insert":
+                    # The journal has the acceptance event. The interrupted transaction
+                    # must leave neither an event row nor a pin that skips recovery.
+                    self.assertEqual(json.loads(prefix.splitlines()[-1])["stage_id"], "planner.acceptance")
+                    with closing(sqlite3.connect(run_dir / workspace.INDEX_DB_REL)) as db:
+                        self.assertIsNone(db.execute(
+                            "SELECT 1 FROM stages WHERE stage_id='planner.acceptance' UNION ALL "
+                            "SELECT 1 FROM events WHERE stage_id='planner.acceptance' UNION ALL "
+                            "SELECT 1 FROM pins WHERE kind='planner_stage_manifest:acceptance'"
+                        ).fetchone())
                 second = _run(path, _fake_transport(calls), resume=True, root=root, namespace=ns)
                 self.assertEqual(second["manifest"]["reused_stages"], ["acceptance"])
                 logs_after = (run_dir / workspace.EVENTS_JSONL_REL).read_bytes()
+                self.assertTrue(logs_after.startswith(prefix))
                 third = _run(path, _fake_transport(calls), resume=True, root=root, namespace=ns)
                 self.assertEqual(third["manifest"]["total_model_calls"], 0)
                 self.assertEqual((run_dir / workspace.EVENTS_JSONL_REL).read_bytes(), logs_after)
@@ -633,6 +671,11 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                     self.assertEqual(db.execute(
                         "SELECT COUNT(*) FROM events WHERE event_kind='qa.planner.stage.recorded.v1'"
                     ).fetchone()[0], 3)
+                    self.assertEqual(logs_after, b"".join(
+                        row[0].encode("utf-8") for row in db.execute(
+                            "SELECT event_json FROM events ORDER BY native_sequence"
+                        )
+                    ))
                 self.assertEqual(workspace.inspect_workspace_run(root, ns)["issues"], [])
 
     def test_read_only_workspace_copy_refuses_before_send(self):
