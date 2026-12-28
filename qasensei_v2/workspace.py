@@ -1543,34 +1543,37 @@ def _planner_event_lines(rdir: Path) -> Iterator[tuple[int, bytes]]:
             seq += 1
 
 
-def _check_planner_event_prefix(conn: sqlite3.Connection, rdir: Path, next_sequence: int) -> None:
-    """A new dispatch requires every committed event and no uncommitted tail."""
+def _check_planner_event_prefix(
+    conn: sqlite3.Connection, rdir: Path, next_sequence: int, *, replay_line: bytes | None = None,
+) -> bool:
+    """Match all earlier rows. Only recovery may find an already published target."""
     rows = conn.execute("SELECT native_sequence, event_json FROM events ORDER BY native_sequence")
     count = 0
+    found = False
     with contextlib.closing(_planner_event_lines(rdir)) as lines:
         for seq, line in lines:
+            if replay_line is not None and seq >= next_sequence:
+                # The append can survive a rolled-back insert. A committed
+                # stage can also be replayed before later stages in the log.
+                if seq == next_sequence:
+                    _require(line == replay_line, "integrity_failure",
+                             "Conflicting planner event at the original sequence.")
+                    found = True
+                continue
             row = rows.fetchone()
             _require(row is not None and row["native_sequence"] == seq
+                     and isinstance(row["event_json"], str)
                      and row["event_json"].encode("utf-8") == line, "integrity_failure",
                      "Planner event projection disagrees with the workspace journal.")
             count += 1
-    _require(count == next_sequence and rows.fetchone() is None, "integrity_failure",
+    _require(count == next_sequence and (replay_line is not None or rows.fetchone() is None), "integrity_failure",
              "Planner event history is incomplete; reconcile the workspace before dispatch.")
+    return found
 
 
-def _ensure_planner_event_line(rdir: Path, event_doc: dict[str, Any]) -> None:
+def _ensure_planner_event_line(conn: sqlite3.Connection, rdir: Path, event_doc: dict[str, Any]) -> None:
     """Finish one event under the caller's workspace writer lock, held through append."""
-    expected = canon(event_doc)
-    seq = event_doc["native_sequence"]
-    last = -1
-    found = False
-    with contextlib.closing(_planner_event_lines(rdir)) as lines:
-        for last, line in lines:
-            if last == seq:
-                _require(line == expected, "integrity_failure", "Conflicting planner event at the original sequence.")
-                found = True
-    if not found:
-        _require(last + 1 == seq, "integrity_failure", "Missing earlier planner event; manually reconcile the journal.")
+    if not _check_planner_event_prefix(conn, rdir, event_doc["native_sequence"], replay_line=canon(event_doc)):
         _append_event_line(rdir, event_doc)
 
 
@@ -1679,7 +1682,7 @@ def _emit_checkpoint_and_event(
     }
     validate_event(event_doc)
     if recoverable_planner_projection:
-        _ensure_planner_event_line(rdir, event_doc)
+        _ensure_planner_event_line(conn, rdir, event_doc)
     else:
         _append_event_line(rdir, event_doc)
 
@@ -4695,7 +4698,7 @@ def record_planner_stage_checkpoint(
                          and ckpt["native_sequence"] == ev["native_sequence"]
                          and ckpt["output_refs"] == [mf_ref] and ev["artifact_refs"] == [mf_ref["sha256"]],
                          "integrity_failure", "Original planner checkpoint disagrees with its pinned manifest.")
-                _ensure_planner_event_line(rdir, ev)
+                _ensure_planner_event_line(conn, rdir, ev)
                 _write_manifest(rdir, meta)
                 _write_derived_status_files(root, rdir)
                 return {"stage_id": stage_id, "status": status, "manifest_artifact_ref": mf_ref,

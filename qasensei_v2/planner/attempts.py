@@ -1,7 +1,7 @@
 """Local planner attempt authority. Manifests and stage artifacts are projections."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -30,28 +30,34 @@ def reconciliation_required(stage_id, reason, *, attempt_id=None):
     )
 
 
-def _sync_directory(path):
-    # Unlike the best-effort sync for projections, loss of the authoritative
-    # directory entry must prevent sending a request.
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def _sync_run_ancestry(path, root):
     if os.name == "nt":
         # record_io flushes the file and performs a write-through publication.
         return
-    # Bound the sync to this record's lexical ancestry, including the
-    # directory entry for the run itself. Never walk past its parent.
-    if not path.is_relative_to(root) or ".." in path.parts:
+    if not root.name or not path.is_relative_to(root) or ".." in path.parts:
         raise QAError("Invalid planner sync path.", code="unsafe_path")
-    for _ in range(len(path.parts) - len(root.parts) + 1):
-        _sync_directory(path)
-        path = path.parent
-    _sync_directory(root.parent)
+    # Pin the chain from the run's parent down. A rename during the
+    # bottom-up sync must never redirect a later fsync to a different run.
+    with ExitStack() as stack:
+        directory = None
+        current = root.parent
+        chain = []
+        writer = _admission.get()
+        for part in (None, root.name, *path.relative_to(root).parts):
+            if part is not None:
+                current = current / part
+            directory = os.open(current if part is None else part,
+                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            stack.callback(os.close, directory)
+            identity = os.fstat(directory)
+            if current == root and writer is not None and _owner_digest(root, identity) != writer.owner:
+                raise reconciliation_required(None, "original_run_directory_unavailable")
+            chain.append((current, directory, identity))
+        for _, fd, _ in reversed(chain):
+            os.fsync(fd)
+        for current, _, identity in chain:
+            if not os.path.samestat(checked_directory(current), identity):
+                raise QAError("Planner directory changed during sync.", code="unsafe_path")
 
 
 @dataclass(frozen=True)
@@ -87,10 +93,7 @@ def _writer(root, owner):
 
 def _owner_digest(root, file_id=None):
     if file_id is None:
-        try:
-            file_id = checked_directory(root)
-        except QAError as exc:
-            raise NotADirectoryError(root) from exc
+        file_id = checked_directory(root)
     return normalized_sha({"path": str(root), "device": file_id.st_dev, "inode": file_id.st_ino})
 
 
@@ -271,6 +274,12 @@ class StageAttempt:
                 marker = read_run(self.root, self.intent["binding"]["operation_id"])
                 matches = (marker is not None and marker["mode"] == "native_writer"
                            and marker["owner_sha256"] == writer.owner)
+        except QAError as exc:
+            if exc.code not in {"symlink_rejected", "unsafe_path"}:
+                raise
+            hold = reconciliation_required(sid, "original_run_directory_unavailable", attempt_id=self.attempt_id)
+            hold.details["path_error"] = exc.code
+            raise hold from exc
         except (FileNotFoundError, NotADirectoryError):
             matches = False
         if not matches:

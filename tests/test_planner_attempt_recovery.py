@@ -154,19 +154,48 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "Windows uses write-through publication")
     def test_directory_sync_stops_at_the_run_parent(self):
-        root = Path("work/run")
-        path = root / "stages/acceptance/attempts"
-        synced = []
-        with patch.object(attempts, "_sync_directory", synced.append):
-            attempts._sync_run_ancestry(root, root)
-            self.assertEqual(synced, [root, root.parent])
-            synced.clear()
-            attempts._sync_run_ancestry(path, root)
-            self.assertEqual(synced, [path, path.parent, root / "stages", root, root.parent])
-            synced.clear()
-            with self.assertRaises(QAError):
-                attempts._sync_run_ancestry(root.with_name("unrelated"), root)
-            self.assertEqual(synced, [])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "run"
+            path = root / "stages/acceptance/attempts"
+            path.mkdir(parents=True)
+            chain = [path, path.parent, root / "stages", root, root.parent]
+            expected = [item.stat().st_ino for item in chain]
+            synced = []
+
+            def observe(fd):
+                synced.append(os.fstat(fd).st_ino)
+
+            with patch.object(os, "fsync", observe):
+                attempts._sync_run_ancestry(root, root)
+                self.assertEqual(synced, expected[-2:])
+                synced.clear()
+                attempts._sync_run_ancestry(path, root)
+                self.assertEqual(synced, expected)
+                synced.clear()
+                with self.assertRaises(QAError):
+                    attempts._sync_run_ancestry(root.with_name("unrelated"), root)
+                self.assertEqual(synced, [])
+
+    @unittest.skipIf(os.name == "nt", "Windows uses write-through publication")
+    def test_directory_sync_never_flushes_a_replacement_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "run"
+            path = root / "stages/acceptance/attempts"
+            path.mkdir(parents=True)
+            original = {item.stat().st_ino for item in (path, path.parent, root / "stages", root, root.parent)}
+            synced = []
+
+            def replace_after_first_sync(fd):
+                synced.append(os.fstat(fd).st_ino)
+                if len(synced) == 1:
+                    root.rename(root.with_name("original"))
+                    path.mkdir(parents=True)
+
+            with patch.object(os, "fsync", replace_after_first_sync), self.assertRaises(QAError) as held:
+                attempts._sync_run_ancestry(path, root)
+            self.assertEqual(held.exception.code, "unsafe_path")
+            self.assertTrue(synced)
+            self.assertLessEqual(set(synced), original)
 
     def test_retargeted_parent_cannot_receive_even_the_writer_lock(self):
         with tempfile.TemporaryDirectory() as td:
@@ -459,6 +488,7 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 self.assertEqual(exc.exception.details["reason"], "original_run_directory_unavailable")
                 self.assertEqual(calls, [])
                 self.assertTrue(path.is_symlink())
+                self.assertEqual(exc.exception.details["path_error"], "symlink_rejected")
                 self.assertFalse((other / "stages").exists())
                 self.assertFalse((moved / "stages").exists())
 
@@ -692,6 +722,47 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 self.assertEqual(log.read_bytes(), before)
                 self.assertFalse(list(output.glob("stages/*/attempts/*.json")))
                 self.assertFalse(list(output.glob("stages/*/*manifest*")))
+
+    def test_replaying_a_workspace_event_requires_the_exact_earlier_index_rows(self):
+        for state in ("committed", "missing_tail", "append_before_insert"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as td:
+                root, output = Path(td) / "sensei", Path(td) / "out"
+                ns = workspace.init_workspace_run(
+                    root, repository_id="malsabbagh/demo", native_run_id="wf-prefix", story_id="prefix",
+                )["run_namespace"]
+                directory = workspace.run_directory(root, ns)
+                journal = directory / workspace.EVENTS_JSONL_REL
+                index = directory / workspace.INDEX_DB_REL
+                if state == "append_before_insert":
+                    publish = workspace._ensure_planner_event_line
+
+                    def interrupt(*args, **kwargs):
+                        publish(*args, **kwargs)
+                        raise OSError("interrupted insert")
+
+                    with patch.object(workspace, "_ensure_planner_event_line", interrupt):
+                        with self.assertRaisesRegex(OSError, "interrupted insert"):
+                            _run(output, _fake_transport([]), root=root, namespace=ns)
+                else:
+                    _run(output, _fake_transport([]), root=root, namespace=ns)
+                if state == "missing_tail":
+                    journal.write_bytes(b"".join(journal.read_bytes().splitlines(keepends=True)[:-1]))
+                before = journal.read_bytes()
+                with closing(sqlite3.connect(index)) as db, db:
+                    row = db.execute("SELECT event_json FROM events WHERE native_sequence=0").fetchone()
+                    event = json.loads(row[0])
+                    event["summary"] = "Different valid entry at the same index"
+                    db.execute("UPDATE events SET event_json=? WHERE native_sequence=0",
+                               (workspace.canon(event).decode("utf-8"),))
+                    count = db.execute("SELECT COUNT(*) FROM events").fetchone()
+                calls = []
+                with self.assertRaises(QAError) as held:
+                    _run(output, _fake_transport(calls), resume=True, root=root, namespace=ns)
+                self.assertEqual(held.exception.code, "integrity_failure")
+                self.assertEqual(calls, [])
+                self.assertEqual(journal.read_bytes(), before)
+                with closing(sqlite3.connect(index)) as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone(), count)
 
     def test_workspace_pin_event_and_aggregate_recovery_do_not_duplicate(self):
         for fault in ("before_event", "after_append_before_insert", "after_commit"):
