@@ -11,10 +11,10 @@ inference:
 
 decision:
   enabled: true
-  provider: openai
-  model: gpt-6-luna
+  provider: cloud-ollama
+  model: clef
   allow_remote: true
-  api_key_env: OPENAI_API_KEY
+  api_key_env: OLLAMA_API_KEY
 
 # GitHub publication and conversation policy.
 github:
