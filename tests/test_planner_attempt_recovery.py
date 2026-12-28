@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from qasensei_v2.common import QAError
-from qasensei_v2.planner import attempts, workflow
+from qasensei_v2.planner import attempts, record_io, workflow
 from qasensei_v2.planner.envelope import default_sanitization_summary
 from qasensei_v2 import workspace
 from test_planner_stage_manifests_profiles import (
@@ -132,6 +132,41 @@ def _child_run(path, boundary, *, resume=False):
 
 
 class PlannerAttemptRecoveryTests(unittest.TestCase):
+    def test_writer_rechecks_the_admitted_directory_when_locking(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "run"
+            original_writer = attempts._writer
+
+            def replace_before_lock(path, owner):
+                path.rename(path.with_name("original"))
+                path.mkdir()
+                return original_writer(path, owner)
+
+            calls = []
+            with patch.object(attempts, "_writer", replace_before_lock), self.assertRaises(QAError) as held:
+                _run(root, _fake_transport(calls))
+            self.assertEqual(held.exception.code, "planner_reconciliation_required")
+            self.assertEqual(held.exception.details["reason"], "original_run_directory_unavailable")
+            self.assertFalse((root / attempts.RUN_FILE).exists())
+            self.assertFalse((root / "planner-route-admission.json").exists())
+            self.assertEqual(calls, [])
+
+    def test_recovery_inputs_require_private_files_before_decoding(self):
+        for target in ("planner-route-admission.json", "stages/acceptance/stage-manifest.json",
+                       "stages/acceptance/stage-acceptance.json"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "run"
+                _run(root, _fake_transport([]))
+                os.link(root / target, root.with_name("second-name"))
+                calls = []
+                with self.assertRaises(QAError) as held:
+                    if target.startswith("stages/"):
+                        workflow.load_stage_manifests(root)
+                    else:
+                        _run(root, _fake_transport(calls), resume=True)
+                self.assertEqual(held.exception.code, "unsafe_path")
+                self.assertEqual(calls, [])
+
     def test_private_records_remain_rooted_at_every_parent(self):
         for index in range(4):
             with self.subTest(index=index), tempfile.TemporaryDirectory() as td:
@@ -148,6 +183,52 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 with self.assertRaises(QAError):
                     attempts.write_exclusive(record.with_name("00000002.json"), b"new", root=root)
                 self.assertFalse(record.with_name("00000002.json").exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows pins the writer directory against rename")
+    def test_aggregate_projection_cannot_move_to_a_replacement_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "run"
+            detached = root.with_name("detached")
+            publish = workflow.write_atomic
+
+            def replace_before_aggregate(path, data, **kwargs):
+                if Path(path).name == "workflow-manifest.json":
+                    root.rename(detached)
+                    root.mkdir()
+                return publish(path, data, **kwargs)
+
+            with patch.object(workflow, "write_atomic", replace_before_aggregate), self.assertRaises(QAError):
+                _run(root, _fake_transport([]))
+            self.assertTrue((detached / attempts.RUN_FILE).is_file())
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_first_windows_attempt_keeps_each_parent_pinned_while_creating_children(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            journal = root / "stages/acceptance/attempts/00000001.json"
+            pins = []
+            created = []
+
+            def pin(path, stack):
+                pins.append(path)
+                stack.callback(pins.pop)
+
+            def mkdir(path, mode, *, dir_fd):
+                self.assertIsNone(dir_fd)
+                self.assertEqual(pins[-1], path.parent)
+                created.append(path)
+                os.mkdir(path, mode)
+
+            # Exercise the Windows descent on every OS without replacing
+            # process-wide platform flags or requiring Windows privileges.
+            windows = SimpleNamespace(name="nt", path=os.path, mkdir=mkdir)
+            with patch.object(record_io, "os", windows), patch.object(record_io, "_pin_windows_directory", pin):
+                with record_io._parent(root, journal, create=True):
+                    self.assertEqual(pins, [root, root / "stages", journal.parent.parent, journal.parent])
+                    self.assertEqual(created, pins[1:])
+                self.assertEqual(pins, [])
 
     def test_flat_projection_link_stops_recovery_before_dispatch(self):
         with tempfile.TemporaryDirectory() as td:

@@ -13,7 +13,7 @@ from uuid import uuid4
 from ..common import (
     CAP, QAError, S64, canon, check_path_no_symlink, loads_strict, normalized_sha,
 )
-from .record_io import read_planner_record, write_atomic, write_exclusive, writer_lock
+from .record_io import checked_directory, read_planner_record, write_atomic, write_exclusive, writer_lock
 
 ATTEMPT_SCHEMA = "sensei.qa.planner-attempt/1.0"
 RUN_SCHEMA = "sensei.qa.planner-run/1.0"
@@ -65,7 +65,11 @@ _admission = ContextVar("planner_writer_admission", default=None)
 
 @contextmanager
 def _writer(root, owner):
-    with writer_lock(root):
+    with writer_lock(root) as locked:
+        # Compare the pinned root of the lock with the original admission
+        # before trusting a marker or publishing one into this directory.
+        if _owner_digest(root, locked) != owner:
+            raise reconciliation_required(None, "original_run_directory_unavailable")
         try:
             stages = (root / "stages").lstat()
         except FileNotFoundError:
@@ -77,10 +81,12 @@ def _writer(root, owner):
             _admission.reset(token)
 
 
-def _owner_digest(root):
-    file_id = root.lstat()
-    if not stat.S_ISDIR(file_id.st_mode):
-        raise NotADirectoryError(root)
+def _owner_digest(root, file_id=None):
+    if file_id is None:
+        try:
+            file_id = checked_directory(root)
+        except QAError as exc:
+            raise NotADirectoryError(root) from exc
     return normalized_sha({"path": str(root), "device": file_id.st_dev, "inode": file_id.st_ino})
 
 
@@ -137,20 +143,20 @@ def planner_writer(fn):
             new_root = False
             if not kwargs.get("resume"):
                 raise QAError("Planner output directory already exists.", code="output_exists") from None
-        if root.is_symlink() or not root.is_dir():
-            raise QAError("Planner output must be a real directory.", code="unsafe_path")
-        # Resolve parent aliases once, keeping the admitted leaf for no-follow checks.
-        root = root.absolute()
-        root = root.parent.resolve() / root.name
+        # Capture the leaf before resolving any parent aliases. The lock must
+        # land in this same directory, even when the path still looks valid.
         try:
-            owner = _owner_digest(root)
+            admitted = checked_directory(root)
+            root = root.absolute()
+            root = root.parent.resolve() / root.name
+            owner = _owner_digest(root, admitted)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise reconciliation_required(None, "original_run_directory_unavailable") from exc
-        record = read_run(root, operation_id)
-        if record and (record["owner_sha256"] != owner
-                       or (record["mode"] == "projection" and not separate_source)):
-            raise reconciliation_required(None, "planner_copy_is_not_original_writer")
         with _writer(root, owner):
+            record = read_run(root, operation_id)
+            if record and (record["owner_sha256"] != owner
+                           or (record["mode"] == "projection" and not separate_source)):
+                raise reconciliation_required(None, "planner_copy_is_not_original_writer")
             if new_root:
                 run = {"schema": RUN_SCHEMA, "operation_id": operation_id, "owner_sha256": owner,
                        "mode": "projection" if separate_source else "native_writer"}

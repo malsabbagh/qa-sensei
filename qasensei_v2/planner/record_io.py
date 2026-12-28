@@ -1,5 +1,6 @@
 """Rooted planner records, with one nonblocking writer per run directory."""
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import errno
 import os
 from pathlib import Path
@@ -9,6 +10,11 @@ from uuid import uuid4
 from ..common import CAP, QAError, safe_rel, write_all
 
 
+# All writer-owned records, including the final aggregate projection, must
+# still descend from the directory in which this invocation holds its lock.
+_locked_roots = ContextVar("planner_locked_roots", default=())
+
+
 def _checked(path, *, directory=False):
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -16,6 +22,10 @@ def _checked(path, *, directory=False):
     if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
         raise QAError("Invalid planner record path.", code="unsafe_path")
     return info
+
+
+def checked_directory(path):
+    return _checked(path, directory=True)
 
 
 def _pin_windows_directory(path, stack):
@@ -56,10 +66,10 @@ def _parent(root, path, *, create=False):
                         os.mkdir(current if directory is None else part, 0o700, dir_fd=directory)
                     except FileExistsError:
                         pass
-            expected = _checked(current, directory=True)
+            expected = checked_directory(current)
             if os.name == "nt":
                 _pin_windows_directory(current, stack)
-                actual = _checked(current, directory=True)
+                actual = checked_directory(current)
             else:
                 directory = os.open(current if part is None else part,
                                     os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
@@ -67,16 +77,21 @@ def _parent(root, path, *, create=False):
                 actual = os.fstat(directory)
             if not os.path.samestat(expected, actual):
                 raise QAError("Planner parent changed.", code="unsafe_path")
+            if part is None:
+                for locked_root, origin in _locked_roots.get():
+                    if root == locked_root and not os.path.samestat(origin, actual):
+                        raise QAError("Planner writer directory changed.", code="unsafe_path")
             identities.append((current, actual))
-        yield directory
+        # Keep the identity of the opened root, even when the record is nested.
+        yield directory, identities[0][1]
         for current, actual in identities:
-            if not os.path.samestat(_checked(current, directory=True), actual):
+            if not os.path.samestat(checked_directory(current), actual):
                 raise QAError("Planner parent changed.", code="unsafe_path")
 
 
 @contextmanager
 def _open_record(path, root, *, lock=False):
-    with _parent(root, path) as directory:
+    with _parent(root, path) as (directory, origin):
         try:
             before = _checked(path)
         except FileNotFoundError:
@@ -92,13 +107,13 @@ def _open_record(path, root, *, lock=False):
                     or (before is not None and not os.path.samestat(before, actual))
                     or not os.path.samestat(_checked(path), actual)):
                 raise QAError("Planner record changed.", code="unsafe_path")
-            yield fd
+            yield fd, origin
         finally:
             os.close(fd)
 
 
 def read_planner_record(path, *, root, limit=CAP):
-    with _open_record(Path(path), root) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+    with _open_record(Path(path), root) as (fd, _), os.fdopen(fd, "rb", closefd=False) as stream:
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise QAError("Planner record exceeds the byte limit.", code="byte_limit_exceeded")
@@ -107,7 +122,7 @@ def read_planner_record(path, *, root, limit=CAP):
 
 @contextmanager
 def writer_lock(root):
-    with _open_record(root / ".qa-planner-writer.lock", root, lock=True) as fd:
+    with _open_record(root / ".qa-planner-writer.lock", root, lock=True) as (fd, origin):
         try:
             if os.name == "nt":
                 import msvcrt
@@ -122,9 +137,11 @@ def writer_lock(root):
                 raise
             raise QAError("Another process owns the planner run writer lock.",
                           code="concurrent_writer_conflict") from exc
+        token = _locked_roots.set((*_locked_roots.get(), (root, origin)))
         try:
-            yield
+            yield origin
         finally:
+            _locked_roots.reset(token)
             if os.name == "nt":
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             # POSIX flock follows the open file description until close.
@@ -145,7 +162,7 @@ def _publish_windows(tmp, target, replace):
 
 def _publish(path, data, *, mode, root, replace):
     path = Path(path)
-    with _parent(root, path, create=True) as directory:
+    with _parent(root, path, create=True) as (directory, _):
         if os.path.lexists(path):
             _checked(path)
             if not replace:

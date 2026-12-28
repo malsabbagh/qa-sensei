@@ -27,12 +27,10 @@ from ..common import (
     QAError,
     S64,
     canon,
-    check_path_no_symlink,
     fsync_dir,
     loads_strict,
     normalized_sha,
     now_iso,
-    read_regular,
     safe_rel,
     sha256_bytes,
 )
@@ -361,7 +359,7 @@ _ROUTE_ADMISSION_FILE = "planner-route-admission.json"
 
 def _read_route_admission(directory: Path) -> dict | None:
     try:
-        record = loads_strict(read_regular(directory / _ROUTE_ADMISSION_FILE, limit=CAP))
+        record = loads_strict(read_planner_record(directory / _ROUTE_ADMISSION_FILE, root=directory))
     except FileNotFoundError:
         return None
     if not isinstance(record, dict) or record.get("schema") != "sensei.qa.route-admission/1.0":
@@ -1282,9 +1280,9 @@ def verify_stage_manifest(
     if verify_output_bytes:
         if base_dir is None:
             raise QAError("base_dir is required to verify stage output bytes", code="invalid_stage_manifest")
-        art_path = check_path_no_symlink(str(base_dir), out_rel)
+        art_path = Path(base_dir) / out_rel
         try:
-            raw_bytes = read_regular(art_path, limit=CAP)
+            raw_bytes = read_planner_record(art_path, root=base_dir)
         except FileNotFoundError as exc:
             raise QAError(
                 f"stage '{safe_id}' output artifact missing: {out_rel}",
@@ -1341,10 +1339,10 @@ def load_stage_manifests(stage_dir: str | Path, *, _omit: set[str] | None = None
         if _omit and safe_id in _omit:
             continue
         mf_rel = f"stages/{safe_id}/stage-manifest.json"
-        mf_path = check_path_no_symlink(str(base), mf_rel)
+        mf_path = base / mf_rel
         if not os.path.lexists(mf_path):
             continue
-        raw_mf = read_regular(mf_path, limit=CAP)
+        raw_mf = read_planner_record(mf_path, root=base)
         mf_obj = loads_strict(raw_mf)
         verified_mf, art_obj = verify_stage_manifest(
             mf_obj,
