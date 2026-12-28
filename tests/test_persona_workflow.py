@@ -295,19 +295,27 @@ class PersonaWorkflowTests(unittest.TestCase):
             prior = run_planning_workflow(**common, operation_id="prior", out_dir=stage_dir,
                                           invocation={"max_total_calls": 3})
             self.assertEqual(prior["manifest"]["status"], "completed")
-            for saved in ({"resume": True, "stage_dir": stage_dir},
-                          {"prior_manifest": prior["manifest"], "prior_artifacts": prior["stage_outputs"]}):
-                with self.subTest(source=next(iter(saved))):
+            for source, op_prefix, saved in (
+                ("resume", ("prior", "prior"), {"resume": True, "stage_dir": stage_dir}),
+                ("prior_manifest", ("reuse", "changed"),
+                 {"prior_manifest": prior["manifest"], "prior_artifacts": prior["stage_outputs"]}),
+            ):
+                with self.subTest(source=source):
                     calls.clear()
-                    replay = run_planning_workflow(**common, operation_id="reuse", **saved,
+                    replay = run_planning_workflow(**common, operation_id=op_prefix[0], **saved,
                                                    invocation={"max_total_calls": 3})
                     self.assertEqual(replay["manifest"]["total_model_calls"], 0)
                     with self.assertRaises(QAError) as held:
-                        run_planning_workflow(**common, operation_id="changed", **saved,
+                        run_planning_workflow(**common, operation_id=op_prefix[1], **saved,
                                               invocation={"max_total_calls": 1})
                     self.assertEqual(held.exception.code, "insufficient_call_budget")
                     self.assertEqual(held.exception.details["minimum_calls"], 3)
                     self.assertEqual(calls, [])
+            with self.assertRaises(QAError) as wrong_op:
+                run_planning_workflow(**common, operation_id="changed", resume=True, stage_dir=stage_dir,
+                                      invocation={"max_total_calls": 1})
+            self.assertEqual(wrong_op.exception.code, "planner_reconciliation_required")
+            self.assertEqual(calls, [])
 
     def test_budget_change_invalidates_existing_live_admission(self):
         with tempfile.TemporaryDirectory() as directory:

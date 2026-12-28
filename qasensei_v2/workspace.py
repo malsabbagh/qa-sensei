@@ -22,7 +22,7 @@ import tempfile
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from . import __version__
 from . import evidence
@@ -1514,11 +1514,74 @@ def _append_event_line(rdir: Path, event_doc: dict[str, Any]) -> None:
     line = canon(event_doc)
     fd = os.open(str(ev_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
+        info = os.fstat(fd)
+        _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "integrity_failure",
+                 "Planner event log is not a regular single-link file.")
         write_all(fd, line)
         os.fsync(fd)
     finally:
         os.close(fd)
     fsync_dir(str(ev_path.parent))
+
+
+def _planner_event_lines(rdir: Path) -> Iterator[tuple[int, bytes]]:
+    """Read the bounded, contiguous workspace export without repairing it."""
+    ev_path = rdir / EVENTS_JSONL_REL
+    _require_regular_non_symlink(ev_path.parent, expect_dir=True)
+    try:
+        fd = os.open(ev_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "integrity_failure",
+                 "Planner event log is not a regular single-link file.")
+        seq = 0
+        while line := stream.readline(CAP + 1):
+            _require(len(line) <= CAP and line.endswith(b"\n"), "integrity_failure",
+                     "Planner event log has an incomplete line; manually reconcile it.")
+            event = validate_event(loads_strict(line))
+            _require(event["native_sequence"] == seq, "integrity_failure",
+                     "Planner event log order disagrees with the journal.")
+            yield seq, line
+            seq += 1
+
+
+def _check_planner_event_prefix(
+    conn: sqlite3.Connection, rdir: Path, next_sequence: int, *, replay_line: bytes | None = None,
+) -> bool:
+    """Match all earlier rows. Only recovery may find an already published target."""
+    rows = conn.execute("SELECT native_sequence, event_json FROM events ORDER BY native_sequence")
+    count = 0
+    found = False
+    with contextlib.closing(_planner_event_lines(rdir)) as lines:
+        for seq, line in lines:
+            if replay_line is not None and seq >= next_sequence:
+                # The append can survive a rolled-back insert. A committed
+                # stage can also be replayed before later stages in the log.
+                if seq == next_sequence:
+                    _require(line == replay_line, "integrity_failure",
+                             "Conflicting planner event at the original sequence.")
+                    found = True
+                else:
+                    _require(found, "integrity_failure",
+                             "Planner event log skipped the target sequence.")
+                continue
+            row = rows.fetchone()
+            _require(row is not None and row["native_sequence"] == seq
+                     and isinstance(row["event_json"], str)
+                     and row["event_json"].encode("utf-8") == line, "integrity_failure",
+                     "Planner event projection disagrees with the workspace journal.")
+            count += 1
+    _require(count == next_sequence and (replay_line is not None or rows.fetchone() is None), "integrity_failure",
+             "Planner event history is incomplete; reconcile the workspace before dispatch.")
+    return found
+
+
+def _ensure_planner_event_line(conn: sqlite3.Connection, rdir: Path, event_doc: dict[str, Any]) -> None:
+    """Finish one event under the caller's workspace writer lock, held through append."""
+    if not _check_planner_event_prefix(conn, rdir, event_doc["native_sequence"], replay_line=canon(event_doc)):
+        _append_event_line(rdir, event_doc)
 
 
 def _emit_checkpoint_and_event(
@@ -1541,10 +1604,17 @@ def _emit_checkpoint_and_event(
     redacted_reason: str | None = None,
     freshness_mode: str = "fresh_readback",
     update_derived_status: bool = True,
+    recoverable_planner_projection: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     meta = _get_meta(conn)
     seq = int(meta["next_sequence"])
-    ts = now_iso()
+    safe_stage = SAFE_STAGE_FILE_RE.sub("-", stage_id).strip("-") or "stage"
+    ckpt_name = f"{seq:06d}-{safe_stage}.checkpoint.json"
+    ckpt_rel = f"checkpoints/{ckpt_name}"
+    previous_ckpt = None
+    if recoverable_planner_projection and os.path.lexists(rdir / ckpt_rel):
+        previous_ckpt = validate_checkpoint(loads_strict(read_regular(str(rdir / ckpt_rel), limit=CAP)))
+    ts = previous_ckpt["recorded_at"] if previous_ckpt is not None else now_iso()
     eff_rev = int(meta["admitted_revision"]) if revision is None else int(revision)
     eff_subject = meta["subject_ref"] if subject_ref is None else subject_ref
     reason = (redacted_reason or summary)[:512]
@@ -1585,10 +1655,10 @@ def _emit_checkpoint_and_event(
     }
     validate_checkpoint(ckpt_doc, run_dir=rdir, verify_bytes=False)
 
-    safe_stage = SAFE_STAGE_FILE_RE.sub("-", stage_id).strip("-") or "stage"
-    ckpt_name = f"{seq:06d}-{safe_stage}.checkpoint.json"
-    ckpt_rel = f"checkpoints/{ckpt_name}"
-    write_exclusive(str(rdir / ckpt_rel), canon(ckpt_doc), mode=0o600)
+    if previous_ckpt is None:
+        write_exclusive(str(rdir / ckpt_rel), canon(ckpt_doc), mode=0o600)
+    else:
+        _require(previous_ckpt == ckpt_doc, "integrity_failure", "Conflicting planner checkpoint projection.")
 
     ev_id = f"ev-qa-{seq:06d}"
     artifact_shas = sorted({r["sha256"] for r in (*input_refs, *output_refs)})
@@ -1618,7 +1688,10 @@ def _emit_checkpoint_and_event(
         "contains_raw_prompt": False,
     }
     validate_event(event_doc)
-    _append_event_line(rdir, event_doc)
+    if recoverable_planner_projection:
+        _ensure_planner_event_line(conn, rdir, event_doc)
+    else:
+        _append_event_line(rdir, event_doc)
 
     conn.execute(
         """INSERT INTO stages (stage_id, attempt_id, revision, native_sequence, checkpoint_file,
@@ -4534,6 +4607,26 @@ def backup_workspace_run(
     }
 
 
+def preflight_planner_stage_writer(sensei_root: str | Path, run_namespace: str, stage_id: str) -> None:
+    """Fail locally before a new model attempt if its workspace cannot accept it."""
+    rdir = run_directory(Path(sensei_root), validate_run_namespace(run_namespace))
+    db_path = rdir / INDEX_DB_REL
+    _require_regular_non_symlink(rdir, allow_missing=False, expect_dir=True)
+    with _acquire_writer_lock(rdir), contextlib.closing(_open_db(db_path, readonly=True)) as conn:
+        conn.execute("BEGIN")
+        meta = _get_meta(conn)
+        _assert_writer_eligible(rdir, meta, db_path)
+        _check_planner_event_prefix(conn, rdir, int(meta["next_sequence"]))
+        safe_stage = SAFE_STAGE_FILE_RE.sub("-", stage_id).strip("-") or "stage"
+        existing = conn.execute(
+            "SELECT 1 FROM pins WHERE revision=? AND kind=? AND attempt_id IS NULL",
+            (int(meta["admitted_revision"]), f"planner_stage_manifest:{safe_stage}"),
+        ).fetchone()
+        _require(existing is None, "planner_workspace_stage_already_pinned",
+                 "This workspace revision already pins the stage. Verify its existing result "
+                 "or admit a separate revision before dispatching.")
+
+
 def record_planner_stage_checkpoint(
     sensei_root: str | Path,
     run_namespace: str,
@@ -4588,19 +4681,48 @@ def record_planner_stage_checkpoint(
                 classification="immutable_snapshot",
                 provenance="planner",
             )
-            _record_pin(
-                conn,
-                attempt_id=None,
-                revision=int(meta["admitted_revision"]),
-                kind=f"planner_stage_manifest:{safe_stage}",
-                sha256=mf_ref["sha256"],
-                locator=mf_ref["relative_path"],
-            )
+            revision = int(meta["admitted_revision"])
+            pin_kind = f"planner_stage_manifest:{safe_stage}"
+            planner_stage = f"planner.{safe_stage}"
+            existing = conn.execute(
+                "SELECT sha256, locator FROM pins WHERE revision=? AND kind=? AND attempt_id IS NULL",
+                (revision, pin_kind),
+            ).fetchall()
+            if existing:
+                _require(all(row["sha256"] == mf_ref["sha256"] and row["locator"] == mf_ref["relative_path"]
+                             for row in existing), "integrity_failure",
+                         "Existing planner checkpoint pin conflicts in this workspace revision.")
+                rows = conn.execute(
+                    """SELECT e.event_json, s.checkpoint_file
+                       FROM events e JOIN stages s USING(native_sequence)
+                       WHERE e.stage_id=? AND e.revision=? AND e.event_kind='qa.planner.stage.recorded.v1'""",
+                    (planner_stage, revision),
+                ).fetchall()
+                _require(len(rows) == 1, "integrity_failure", "Original planner checkpoint event is ambiguous.")
+                ckpt = validate_checkpoint(loads_strict(read_regular(str(rdir / rows[0]["checkpoint_file"]), limit=CAP)))
+                ev = validate_event(loads_strict(rows[0]["event_json"]))
+                _require(ckpt["stage_id"] == planner_stage and ckpt["revision"] == revision
+                         and ckpt["native_sequence"] == ev["native_sequence"]
+                         and ckpt["output_refs"] == [mf_ref] and ev["artifact_refs"] == [mf_ref["sha256"]]
+                         and ckpt["execution_state"] == exec_state
+                         and ckpt["effect_certainty"] == eff_cert
+                         and ckpt["acknowledgment_state"] == ack_state
+                         and ckpt["next_safe_action"] == next_action
+                         and ev["acknowledgment_state"] == ack_state
+                         and ev["next_safe_action"] == next_action,
+                         "integrity_failure", "Original planner checkpoint disagrees with its pinned manifest.")
+                _ensure_planner_event_line(conn, rdir, ev)
+                _write_manifest(rdir, meta)
+                _write_derived_status_files(root, rdir)
+                return {"stage_id": stage_id, "status": status, "manifest_artifact_ref": mf_ref,
+                        "checkpoint": ckpt, "event": ev}
+            _record_pin(conn, attempt_id=None, revision=revision, kind=pin_kind,
+                        sha256=mf_ref["sha256"], locator=mf_ref["relative_path"])
             reason = redacted_reason or f"planner stage '{stage_id}' recorded ({status})"
             ckpt, ev = _emit_checkpoint_and_event(
                 conn,
                 rdir,
-                stage_id=f"planner.{safe_stage}",
+                stage_id=planner_stage,
                 event_kind="qa.planner.stage.recorded.v1",
                 summary=reason,
                 execution_state=exec_state,
@@ -4609,6 +4731,7 @@ def record_planner_stage_checkpoint(
                 next_safe_action=next_action,
                 output_refs=[mf_ref],
                 redacted_reason=reason,
+                recoverable_planner_projection=True,
             )
             return {
                 "stage_id": stage_id,
