@@ -40,6 +40,65 @@ def _cli():
 
 
 class ExplicitRouteTests(unittest.TestCase):
+    def test_installed_planner_reader_rejects_a_second_file_link(self):
+        from qasensei_v2.planner.record_io import read_planner_record
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            record = root / "history.json"
+            record.write_bytes(b"{}")
+            self.assertEqual(read_planner_record(record, root=root), b"{}")
+            os.link(record, root / "second-name")
+            with record.open("rb") as stream:
+                self.assertEqual(os.fstat(stream.fileno()).st_nlink, 2)
+            with self.assertRaises(QAError) as held:
+                read_planner_record(record, root=root)
+            self.assertEqual(held.exception.code, "unsafe_path")
+
+    def test_empty_writer_lock_excludes_a_second_process_until_release(self):
+        from qasensei_v2.planner import attempts
+
+        probe = """
+import sys
+from pathlib import Path
+from qasensei_v2.common import QAError
+from qasensei_v2.planner import attempts
+root = Path(sys.argv[1])
+try:
+    with attempts._writer(root, attempts._owner_digest(root)):
+        print("acquired")
+except QAError as exc:
+    print(exc.code)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            lock = root / ".qa-planner-writer.lock"
+            lock.touch()
+
+            def probe_writer():
+                return subprocess.run([sys.executable, "-c", probe, str(root)], check=True,
+                                      capture_output=True, text=True, timeout=15).stdout.strip()
+
+            with attempts._writer(root, attempts._owner_digest(root)):
+                self.assertEqual(lock.stat().st_size, 0)
+                self.assertEqual(probe_writer(), "concurrent_writer_conflict")
+            self.assertEqual(probe_writer(), "acquired")
+
+    def test_installed_planner_writer_is_exclusive_and_released_on_failure(self):
+        from qasensei_v2.planner import attempts
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = attempts._owner_digest(root)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with attempts._writer(root, owner):
+                    with self.assertRaises(QAError) as conflict, attempts._writer(root, owner):
+                        self.fail("second writer admitted")
+                    self.assertEqual(conflict.exception.code, "concurrent_writer_conflict")
+                    raise RuntimeError("interrupted")
+            with attempts._writer(root, owner):
+                self.assertEqual(attempts._admission.get().owner, owner)
+
     def test_precedence_stack_and_unset_restoration(self):
         env = {
             "SENSEI_MODEL": "global-env",

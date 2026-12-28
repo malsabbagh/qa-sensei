@@ -1032,7 +1032,7 @@ def _cmd_plan_workflow(rest):
     parser.add_argument("--require-landed", action="store_true", default=False)
     parser.add_argument("--prior-manifest", default=None, help="Prior workflow-manifest.json for selective reuse/replay")
     parser.add_argument("--stage-dir", default=None, help="Directory containing independent stages/<id>/stage-manifest.json checkpoints")
-    parser.add_argument("--resume", action="store_true", default=False, help="Resume from verified per-stage manifests with zero repeated model calls")
+    parser.add_argument("--resume", action="store_true", default=False, help="Recover committed stages in the original run; hold unresolved dispatches without retrying")
     parser.add_argument("--sensei-dir", default=None, help="Optional Sensei workspace root for binding stage manifests into checkpoints")
     parser.add_argument("--workspace-run-namespace", default=None, help="Optional workspace run namespace for binding stage manifests into checkpoints")
     parser.add_argument("--request-id", default="req-workflow-1")

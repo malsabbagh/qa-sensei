@@ -27,22 +27,21 @@ from ..common import (
     QAError,
     S64,
     canon,
-    check_path_no_symlink,
-    ensure_dir_0700,
-    fsync_dir,
     loads_strict,
     normalized_sha,
     now_iso,
-    read_regular,
     safe_rel,
     sha256_bytes,
-    write_atomic,
-    write_exclusive,
 )
+from .record_io import read_planner_record, write_atomic, write_exclusive
 from .acceptance import (
     ACCEPTANCE_PROMPT_VERSION,
     SYSTEM_PROMPT as ACCEPTANCE_SYSTEM_PROMPT,
     run_acceptance_stage,
+)
+from .attempts import (
+    RUN_FILE, StageAttempt, is_native_run, latest_attempt, outcome_matches_attempt, planner_writer,
+    reconciliation_required,
 )
 from .envelope import (
     GENERIC_STAGE_INPUT_SCHEMA,
@@ -66,7 +65,7 @@ from .routing import (
     resolve_stage_route,
     validate_planner_config,
 )
-from .transport import call_stage_model
+from .transport import _default_transport_call, call_stage_model
 from .verification import (
     VERIFICATION_PROMPT_VERSION,
     SYSTEM_PROMPT as VERIFICATION_SYSTEM_PROMPT,
@@ -359,7 +358,7 @@ _ROUTE_ADMISSION_FILE = "planner-route-admission.json"
 
 def _read_route_admission(directory: Path) -> dict | None:
     try:
-        record = loads_strict(read_regular(directory / _ROUTE_ADMISSION_FILE, limit=CAP))
+        record = loads_strict(read_planner_record(directory / _ROUTE_ADMISSION_FILE, root=directory))
     except FileNotFoundError:
         return None
     if not isinstance(record, dict) or record.get("schema") != "sensei.qa.route-admission/1.0":
@@ -1112,22 +1111,6 @@ def _stage_manifest_status(stage_spec: dict, envelope_status: str) -> str:
     return "held"
 
 
-def _mkdir_p_0700(path: Path) -> None:
-    if path.is_symlink():
-        raise QAError(f"symlink directory refused: {path}", code="symlink_rejected")
-    if path.exists():
-        if not path.is_dir():
-            raise QAError(f"expected directory path: {path}", code="unsafe_path")
-        return
-    path.mkdir(parents=True, mode=0o700)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
-    if path.parent.is_dir():
-        fsync_dir(str(path.parent))
-
-
 def build_stage_manifest(
     *,
     stage_spec: dict,
@@ -1296,9 +1279,9 @@ def verify_stage_manifest(
     if verify_output_bytes:
         if base_dir is None:
             raise QAError("base_dir is required to verify stage output bytes", code="invalid_stage_manifest")
-        art_path = check_path_no_symlink(str(base_dir), out_rel)
+        art_path = Path(base_dir) / out_rel
         try:
-            raw_bytes = read_regular(art_path, limit=CAP)
+            raw_bytes = read_planner_record(art_path, root=base_dir)
         except FileNotFoundError as exc:
             raise QAError(
                 f"stage '{safe_id}' output artifact missing: {out_rel}",
@@ -1330,7 +1313,7 @@ def verify_stage_manifest(
     return manifest, art_obj
 
 
-def load_stage_manifests(stage_dir: str | Path) -> dict[str, dict]:
+def load_stage_manifests(stage_dir: str | Path, *, _omit: set[str] | None = None) -> dict[str, dict]:
     """Load and fail-closed verify all independent per-stage manifests under `stage_dir/stages/`.
 
     Refuses immediately on tampered/corrupted manifests, symlinks, path escapes,
@@ -1352,11 +1335,13 @@ def load_stage_manifests(stage_dir: str | Path) -> dict[str, dict]:
         if not entry.is_dir():
             continue
         safe_id = _safe_stage_dir_id(entry.name)
+        if _omit and safe_id in _omit:
+            continue
         mf_rel = f"stages/{safe_id}/stage-manifest.json"
-        mf_path = check_path_no_symlink(str(base), mf_rel)
+        mf_path = base / mf_rel
         if not os.path.lexists(mf_path):
             continue
-        raw_mf = read_regular(mf_path, limit=CAP)
+        raw_mf = read_planner_record(mf_path, root=base)
         mf_obj = loads_strict(raw_mf)
         verified_mf, art_obj = verify_stage_manifest(
             mf_obj,
@@ -1382,18 +1367,17 @@ def _persist_stage_manifest_and_artifact(
     parent_artifact_digests: list[str],
     recorded_at: str | None = None,
     preserved_manifest: dict | None = None,
+    attempt: StageAttempt | None = None,
     workspace_root: str | Path | None = None,
     workspace_run_namespace: str | None = None,
 ) -> tuple[dict, Path, str]:
     """Durably persist stage output bytes + independent `stage-manifest.json` immediately."""
     sid = stage_spec["id"]
     mf_path, art_path, art_rel = stage_manifest_paths(out_path, sid)
-    _mkdir_p_0700(mf_path.parent)
-    art_bytes = canon(art)
-    # Write output artifact atomically, then its digest-bound stage manifest atomically.
-    write_atomic(str(art_path), art_bytes, mode=0o600)
-    # Keep legacy flat sibling stage-<sid>.json in sync for existing consumers/replay tools.
-    write_atomic(str(out_path / f"stage-{sid}.json"), art_bytes, mode=0o600)
+    art_bytes = canon(verify_stage_output(art, expected_stage=sid))
+    if len(art_bytes) > CAP:
+        raise reconciliation_required(sid, "stage_output_too_large",
+                                      attempt_id=attempt.attempt_id if attempt else None)
     if preserved_manifest is not None:
         if preserved_manifest.get("stage_id") != sid:
             raise QAError("preserved stage manifest stage_id mismatch", code="stage_mismatch")
@@ -1420,8 +1404,28 @@ def _persist_stage_manifest_and_artifact(
             status=_stage_manifest_status(stage_spec, art["status"]),
             recorded_at=recorded_at,
         )
-    write_atomic(str(mf_path), canon(mf_obj), mode=0o600)
-    fsync_dir(str(mf_path.parent))
+    if attempt is not None:
+        if (
+            not outcome_matches_attempt(attempt.intent, art)
+            or _attempt_binding(stage_spec, attempt.intent["binding"]["operation_id"], art["subject"],
+                                effective_recipe_sha256,
+                                input_sha256, [u["artifact_digest"] for u in art["upstream"]])
+            != attempt.intent["binding"]
+        ):
+            raise reconciliation_required(sid, "returned_outcome_binding_mismatch",
+                                          attempt_id=attempt.attempt_id)
+        attempt.complete(art, mf_obj)
+    try:
+        existing = _read_stage_projection_bytes(out_path, sid)
+        for name, path in _stage_projections(out_path, sid).items():
+            content = canon(mf_obj) if name == "manifest" else art_bytes
+            if existing.get(name) != content:
+                write_atomic(str(path), content, root=out_path)
+    except (OSError, QAError) as exc:
+        # Publication trouble cannot revoke the already committed provider
+        # outcome. Keep the native record and expose deliberate reconciliation.
+        raise reconciliation_required(sid, "projection_publication_incomplete",
+                                      attempt_id=art["attempt_id"]) from exc
     if workspace_root is not None and workspace_run_namespace is not None:
         from .. import workspace as _ws
 
@@ -1433,6 +1437,197 @@ def _persist_stage_manifest_and_artifact(
             status=mf_obj["status"],
         )
     return mf_obj, mf_path, art_rel
+
+
+def _stage_projections(root, stage_id):
+    manifest_path, artifact_path, _ = stage_manifest_paths(root, stage_id)
+    return {
+        "artifact": artifact_path,
+        "flat": root / f"stage-{stage_id}.json",
+        "manifest": manifest_path,
+    }
+
+
+def _read_stage_projection_bytes(root, stage_id):
+    return {
+        key: read_planner_record(path, root=root)
+        for key, path in _stage_projections(root, stage_id).items()
+        if os.path.lexists(path)
+    }
+
+
+def _verified_attempt_outcome(root, stage_id, record, operation_id):
+    binding = record["binding"]
+    artifact = verify_stage_output(record["artifact"], expected_stage=stage_id)
+    manifest, _ = verify_stage_manifest(
+        record["manifest"],
+        verify_output_bytes=False,
+        expected_stage_id=stage_id,
+        expected_stage_profile_digest=binding.get("stage_profile_digest"),
+        expected_effective_recipe_sha256=binding.get("effective_recipe_sha256"),
+        expected_input_sha256=binding.get("input_sha256"),
+        expected_parent_artifact_digests=binding.get("parent_artifact_digests"),
+    )
+    _, _, art_rel = stage_manifest_paths(root, stage_id)
+    expected_binding = {
+        "stage_id": stage_id,
+        "kind": manifest["kind"],
+        "role": manifest["role"],
+        "optional": manifest["optional"],
+        "operation_id": operation_id,
+        "subject_sha256": normalized_sha(artifact["subject"]),
+        "stage_profile_digest": manifest["stage_profile_digest"],
+        "effective_recipe_sha256": manifest["effective_recipe_sha256"],
+        "input_sha256": manifest["input_sha256"],
+        "parent_artifact_digests": manifest["parent_artifact_digests"],
+    }
+    if (
+        binding != expected_binding
+        or not outcome_matches_attempt(record, artifact)
+        or manifest["output_artifact_path"] != art_rel
+        or manifest["output_sha256"] != sha256_bytes(canon(artifact))
+        or manifest["parent_artifact_digests"] != sorted({u["artifact_digest"] for u in artifact["upstream"]})
+        or manifest["status"] != _stage_manifest_status(
+            {"builtin": stage_id in BUILTIN_RECIPE_STAGES, "optional": manifest["optional"]},
+            artifact["status"],
+        )
+    ):
+        raise reconciliation_required(stage_id, "native_outcome_binding_mismatch",
+                                      attempt_id=record["attempt_id"])
+    return artifact, manifest
+
+
+def _load_resumable_stages(root, operation_id):
+    try:
+        if not root.is_dir():
+            raise FileNotFoundError(root)
+        return _inspect_resumable_stages(root, operation_id)
+    except FileNotFoundError as exc:
+        raise reconciliation_required(None, "resume_directory_disappeared") from exc
+
+
+def _inspect_resumable_stages(root, operation_id):
+    """Validate all existing authority before any stage can dispatch.
+
+    A formerly committed projection can survive publication of a newer
+    native result. Only its pinned predecessor or exact new bytes are
+    accepted during recovery; unrelated bytes are never overwritten.
+    """
+    native = is_native_run(root, operation_id)
+    manifests = {}
+    stages = root / "stages"
+    ids = set()
+    if os.path.lexists(stages):
+        if stages.is_symlink() or not stages.is_dir():
+            raise QAError("Invalid planner stages directory.", code="unsafe_path")
+        for path in sorted(stages.iterdir()):
+            if path.is_symlink():
+                raise QAError("Stage directory link refused.", code="symlink_rejected")
+            if not path.is_dir():
+                continue
+            sid = _safe_stage_dir_id(path.name)
+            ids.add(sid)
+            latest_path, record = latest_attempt(root, sid)
+            if record is None:
+                continue
+            if not native or record["status"] != "completed":
+                raise reconciliation_required(sid, "dispatch_outcome_unknown",
+                                              attempt_id=record["attempt_id"])
+            art, mf = _verified_attempt_outcome(root, sid, record, operation_id)
+            actual = _read_stage_projection_bytes(root, sid)
+            expected = {"manifest": canon(mf), "artifact": canon(art), "flat": canon(art)}
+            for key, raw in actual.items():
+                if raw != expected[key] and sha256_bytes(raw) != record["prior_projection"].get(key):
+                    raise QAError(f"Planner stage '{sid}' {key} disagrees with native outcome.",
+                                  code="digest_mismatch", details={"stage_id": sid})
+            manifests[sid] = {"artifact": art, "manifest": mf, "attempt_path": latest_path,
+                              "projections": {k: sha256_bytes(v) for k, v in actual.items()}}
+
+    for sid, entry in load_stage_manifests(root, _omit=set(manifests)).items():
+        if entry["artifact"]["operation_id"] != operation_id:
+            raise reconciliation_required(sid, "legacy_operation_mismatch")
+        raw = _read_stage_projection_bytes(root, sid)
+        if "flat" in raw and raw["flat"] != raw["artifact"]:
+            raise QAError(f"Planner stage '{sid}' legacy flat artifact disagrees with checkpoint.",
+                          code="digest_mismatch", details={"stage_id": sid})
+        manifests[sid] = {**entry, "projections": {k: sha256_bytes(v) for k, v in raw.items()}}
+
+    for flat in root.glob("stage-*.json"):
+        sid = _safe_stage_dir_id(flat.name[6:-5])
+        info = flat.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise QAError("Expected a regular stage projection with one link.", code="unsafe_path")
+        ids.add(sid)
+    for sid in sorted(ids - set(manifests)):
+        _safe_stage_dir_id(sid)
+        if _read_stage_projection_bytes(root, sid):
+            raise reconciliation_required(sid, "legacy_orphan_projection")
+    return manifests, native
+
+
+def _stage_dispatch(
+    root, spec, binding, checkpoints, *, source_is_writer, allow_dispatch, transport_fn,
+    workspace_root, workspace_run_namespace,
+):
+    sid = spec["id"]
+    if not allow_dispatch:
+        raise reconciliation_required(sid, "resume_original_native_run")
+    if root is None:
+        return None, f"att-{sid}", transport_fn
+    prior = checkpoints.get(sid, {}) if source_is_writer else {}
+    attempt = StageAttempt(root, binding, latest_path=prior.get("attempt_path"),
+                           prior_projection=prior.get("projections"))
+    sender = transport_fn or _default_transport_call
+
+    def guarded_sender(route, messages):
+        if not attempt.started and workspace_root is not None:
+            from .. import workspace as _ws
+
+            _ws.preflight_planner_stage_writer(workspace_root, workspace_run_namespace, sid)
+        attempt.before_send()
+        return sender(route, messages)
+
+    return attempt, attempt.attempt_id, guarded_sender
+
+
+def _project_stage(
+    out_path, stage_spec, artifact, *, recipe, input_sha256, parents, attempt, checkpoint,
+    workspace_root, workspace_run_namespace, checkpoint_entry, operation_id, native_output,
+):
+    if out_path is None:
+        return None
+    if native_output and attempt is None and checkpoint is None:
+        # Explicit prior-manifest reuse is a validated local outcome, not a
+        # dispatch. Bind the original envelope separately, preserving its
+        # operation and attempt IDs even when the new run uses a distinct ID.
+        attempt = StageAttempt(
+            out_path,
+            _attempt_binding(stage_spec, operation_id, artifact["subject"], recipe, input_sha256, parents),
+            latest_path=checkpoint_entry.get("attempt_path"),
+            prior_projection=checkpoint_entry.get("projections"),
+            replay_source=artifact,
+        )
+    return _persist_stage_manifest_and_artifact(
+        out_path,
+        stage_spec=stage_spec,
+        art=artifact,
+        effective_recipe_sha256=recipe,
+        input_sha256=input_sha256,
+        parent_artifact_digests=parents,
+        preserved_manifest=checkpoint,
+        attempt=attempt,
+        workspace_root=workspace_root,
+        workspace_run_namespace=workspace_run_namespace,
+    )[0]
+
+
+def _attempt_binding(spec, operation_id, subject, recipe_sha, input_sha, parents):
+    return {
+        "stage_id": spec["id"], "kind": spec["kind"], "role": spec["role"], "optional": spec["optional"],
+        "operation_id": operation_id, "subject_sha256": normalized_sha(subject),
+        "stage_profile_digest": spec["stage_profile_digest"], "effective_recipe_sha256": recipe_sha,
+        "input_sha256": input_sha, "parent_artifact_digests": sorted(set(parents)),
+    }
 
 
 def _try_reuse_stage_checkpoint(
@@ -1447,7 +1642,7 @@ def _try_reuse_stage_checkpoint(
 
     Returns `(reused_artifact, invalidation_reason)`:
     - `(art, None)` when safe to reuse with zero model calls.
-    - `(None, None)` when no checkpoint exists or prior stage was `held`.
+    - `(None, None)` when no checkpoint exists.
     - `(None, reason)` when valid checkpoint drifted (profile/parent/input/subject mismatch).
     """
     sid = stage_spec["id"]
@@ -1458,8 +1653,6 @@ def _try_reuse_stage_checkpoint(
     art = entry["artifact"]
     if art is None:
         return None, "missing_artifact"
-    if mf["status"] == "held":
-        return None, "prior_held"
     if mf["stage_profile_digest"] != stage_spec["stage_profile_digest"]:
         return None, "stage_profile_drift"
     if mf["parent_artifact_digests"] != sorted(set(expected_parent_artifact_digests)):
@@ -1478,18 +1671,21 @@ def _try_reuse_stage_checkpoint(
                 or payload.get("target_stage") != stage_spec["feed_target"]
             ):
                 return None, "invalid_advice_payload"
+        elif mf["status"] == "held":
+            pass  # Replay the original known refusal; this was not an unknown dispatch.
         elif mf["status"] == "skipped_optional":
             if not stage_spec["optional"]:
                 return None, "optional_flag_drift"
         else:
             return None, "invalid_status"
     else:
-        allowed_statuses = ("completed", "skipped_optional") if sid == "integration" else ("completed",)
+        allowed_statuses = ("completed", "held", "skipped_optional") if sid == "integration" else ("completed", "held")
         if mf["status"] not in allowed_statuses:
             return None, "invalid_status"
     return art, None
 
 
+@planner_writer
 def run_planning_workflow(
     *,
     request_id: str,
@@ -1548,11 +1744,27 @@ def run_planning_workflow(
     out_path = Path(out_dir) if out_dir is not None else None
     eff_stage_dir = Path(stage_dir) if stage_dir is not None else out_path
     stage_checkpoints: dict[str, dict] = {}
+    native_source = False
+    source_is_writer = (
+        out_path is not None and eff_stage_dir is not None and out_path.resolve() == eff_stage_dir.resolve()
+    )
     if resume:
         if eff_stage_dir is None:
             raise QAError("resume=True requires out_dir or stage_dir", code="invalid_arguments")
-        # Fail closed immediately on any tampered/corrupted/swapped per-stage manifest.
-        stage_checkpoints = load_stage_manifests(eff_stage_dir)
+        stage_checkpoints, native_source = _load_resumable_stages(eff_stage_dir, operation_id)
+        if out_path is not None and not source_is_writer:
+            destination, native_destination = _load_resumable_stages(out_path, operation_id)
+            if native_destination:
+                raise reconciliation_required(None, "projection_destination_is_native_run")
+            # A separate destination is a projection, not another writer for
+            # an admitted attempt. Refuse to overwrite an independent history.
+            for sid, entry in destination.items():
+                source = stage_checkpoints.get(sid, {})
+                if (entry.get("attempt_path") or entry["artifact"] != source.get("artifact")
+                        or entry["manifest"] != source.get("manifest")):
+                    raise reconciliation_required(sid, "resume_destination_conflict")
+    allow_dispatch = not resume or (native_source and source_is_writer)
+    native_output = out_path is not None and source_is_writer and allow_dispatch
 
     admission = _route_admission(resolved, norm_subject, operation_id) if mode == "live" else None
     if admission is not None and resume:
@@ -1571,20 +1783,15 @@ def run_planning_workflow(
                     code="llm_route_changed",
                 )
 
-    if out_path is not None:
-        if resume:
-            _mkdir_p_0700(out_path)
-        else:
-            ensure_dir_0700(str(out_path))
-        if admission is not None:
-            existing_admission = _read_route_admission(out_path)
-            if existing_admission is None:
-                write_exclusive(out_path / _ROUTE_ADMISSION_FILE, canon(admission))
-            elif existing_admission != admission:
-                raise QAError(
-                    "output directory already binds a different live operation or route",
-                    code="llm_route_changed",
-                )
+    if out_path is not None and admission is not None:
+        existing_admission = _read_route_admission(out_path)
+        if existing_admission is None:
+            write_exclusive(out_path / _ROUTE_ADMISSION_FILE, canon(admission), root=out_path)
+        elif existing_admission != admission:
+            raise QAError(
+                "output directory already binds a different live operation or route",
+                code="llm_route_changed",
+            )
 
     builtin_outputs: dict[str, dict] = {}
     stage_outputs: dict[str, dict] = {}
@@ -1617,7 +1824,9 @@ def run_planning_workflow(
             }
             forced_invalidate = bool(upstream_stages_read & invalidated_set)
             art = None
+            attempt = None
             was_reused = False
+            reused_from_checkpoint = False
             inv_reason: str | None = "upstream_invalidated" if forced_invalidate else None
 
             if not forced_invalidate and resume:
@@ -1630,6 +1839,7 @@ def run_planning_workflow(
                 )
                 if art is not None:
                     was_reused = True
+                    reused_from_checkpoint = True
                     reused_stages.append(sid)
 
             if art is None and not forced_invalidate and not was_reused:
@@ -1648,25 +1858,33 @@ def run_planning_workflow(
                         reused_stages.append(sid)
 
             if art is None:
-                if inv_reason is not None and inv_reason not in ("prior_held",):
+                if inv_reason is not None:
                     invalidated_stages.append(sid)
                     invalidated_set.add(sid)
                 if mode == "live":
                     _ensure_route_credentials(spec["route"], sid)
+                attempt, attempt_id, stage_sender = _stage_dispatch(
+                    out_path, spec, _attempt_binding(spec, operation_id, norm_subject,
+                        resolved["effective_recipe_sha256"], inp_key, parent_digests),
+                    stage_checkpoints, source_is_writer=source_is_writer,
+                    allow_dispatch=allow_dispatch, transport_fn=transport_fn,
+                    workspace_root=workspace_root, workspace_run_namespace=workspace_run_namespace,
+                )
                 art = run_advice_stage(
                     stage_spec=spec,
                     request_id=f"{request_id}-{sid}",
                     operation_id=operation_id,
-                    attempt_id=f"att-{sid}",
+                    attempt_id=attempt_id,
                     subject=norm_subject,
                     story_input=story_input,
                     builtin_outputs=builtin_outputs,
-                    transport_fn=transport_fn,
+                    transport_fn=stage_sender,
                     sanitizer=sanitizer,
                     require_sanitizer=require_sanitizer,
                     mode=mode,
                 )
                 was_reused = False
+                reused_from_checkpoint = False
                 executed_stages.append(sid)
                 total_calls += int(art["route"]["calls"])
 
@@ -1694,37 +1912,16 @@ def run_planning_workflow(
 
             art_rel = f"stage-{sid}.json"
             actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
-            if out_path is not None:
-                if was_reused and sid in stage_checkpoints:
-                    orig_mf = stage_checkpoints[sid]["manifest"]
-                    # Only materialize into out_path if writing to a different directory than stage_dir.
-                    if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
-                        mf_obj, _, _ = _persist_stage_manifest_and_artifact(
-                            out_path,
-                            stage_spec=spec,
-                            art=art,
-                            effective_recipe_sha256=orig_mf["effective_recipe_sha256"],
-                            input_sha256=orig_mf["input_sha256"],
-                            parent_artifact_digests=list(orig_mf["parent_artifact_digests"]),
-                            preserved_manifest=orig_mf,
-                            workspace_root=workspace_root,
-                            workspace_run_namespace=workspace_run_namespace,
-                        )
-                        stage_manifests[sid] = mf_obj
-                    else:
-                        stage_manifests[sid] = orig_mf
-                else:
-                    mf_obj, _, _ = _persist_stage_manifest_and_artifact(
-                        out_path,
-                        stage_spec=spec,
-                        art=art,
-                        effective_recipe_sha256=resolved["effective_recipe_sha256"],
-                        input_sha256=inp_key,
-                        parent_artifact_digests=actual_parents,
-                        workspace_root=workspace_root,
-                        workspace_run_namespace=workspace_run_namespace,
-                    )
-                    stage_manifests[sid] = mf_obj
+            entry = stage_checkpoints.get(sid, {})
+            orig_mf = entry.get("manifest") if reused_from_checkpoint else None
+            mf_obj = _project_stage(
+                out_path, spec, art, recipe=resolved["effective_recipe_sha256"],
+                input_sha256=inp_key, parents=actual_parents, attempt=attempt, checkpoint=orig_mf,
+                workspace_root=workspace_root, workspace_run_namespace=workspace_run_namespace,
+                checkpoint_entry=entry, operation_id=operation_id, native_output=native_output,
+            )
+            if mf_obj is not None:
+                stage_manifests[sid] = mf_obj
             manifest_stages.append({
                 "id": sid,
                 "kind": spec["kind"],
@@ -1771,7 +1968,9 @@ def run_planning_workflow(
         )
         forced_invalidate = invalidated_builtin
         art = None
+        attempt = None
         was_reused = False
+        reused_from_checkpoint = False
         inv_reason = "upstream_invalidated" if forced_invalidate else None
 
         if not forced_invalidate and resume:
@@ -1784,6 +1983,7 @@ def run_planning_workflow(
             )
             if art is not None:
                 was_reused = True
+                reused_from_checkpoint = True
                 reused_stages.append(sid)
 
         if art is None and not forced_invalidate and not was_reused:
@@ -1802,7 +2002,7 @@ def run_planning_workflow(
                     reused_stages.append(sid)
 
         if art is None:
-            if inv_reason is not None and inv_reason not in ("prior_held",):
+            if inv_reason is not None:
                 invalidated_stages.append(sid)
                 invalidated_set.add(sid)
                 invalidated_builtin = True
@@ -1813,11 +2013,18 @@ def run_planning_workflow(
                     needs_cred = bool(ver_obs)
                 if needs_cred:
                     _ensure_route_credentials(spec["route"], sid)
+            attempt, attempt_id, stage_sender = _stage_dispatch(
+                out_path, spec, _attempt_binding(spec, operation_id, norm_subject,
+                    resolved["effective_recipe_sha256"], inp_key, expected_parents),
+                stage_checkpoints, source_is_writer=source_is_writer,
+                allow_dispatch=allow_dispatch, transport_fn=transport_fn,
+                workspace_root=workspace_root, workspace_run_namespace=workspace_run_namespace,
+            )
             if sid == "acceptance":
                 art = run_acceptance_stage(
                     request_id=f"{request_id}-acceptance",
                     operation_id=operation_id,
-                    attempt_id="att-acceptance",
+                    attempt_id=attempt_id,
                     subject=norm_subject,
                     story_input=story_input,
                     route=spec["route"],
@@ -1825,7 +2032,7 @@ def run_planning_workflow(
                     prompt_version_override=spec["prompt_version"],
                     advisory_inputs=adv_inputs or None,
                     extra_upstream=extra_up or None,
-                    transport_fn=transport_fn,
+                    transport_fn=stage_sender,
                     sanitizer=sanitizer,
                     require_sanitizer=require_sanitizer,
                     mode=mode,
@@ -1834,7 +2041,7 @@ def run_planning_workflow(
                 art = run_verification_stage(
                     request_id=f"{request_id}-verification",
                     operation_id=operation_id,
-                    attempt_id="att-verification",
+                    attempt_id=attempt_id,
                     subject=norm_subject,
                     acceptance_output=builtin_outputs["acceptance"],
                     qualified_profiles=profiles,
@@ -1846,7 +2053,7 @@ def run_planning_workflow(
                     prompt_version_override=spec["prompt_version"],
                     advisory_inputs=adv_inputs or None,
                     extra_upstream=extra_up or None,
-                    transport_fn=transport_fn,
+                    transport_fn=stage_sender,
                     sanitizer=sanitizer,
                     require_sanitizer=require_sanitizer,
                     mode=mode,
@@ -1855,7 +2062,7 @@ def run_planning_workflow(
                 art = run_integration_stage(
                     request_id=f"{request_id}-integration",
                     operation_id=operation_id,
-                    attempt_id="att-integration",
+                    attempt_id=attempt_id,
                     subject=norm_subject,
                     verification_output=builtin_outputs["verification"],
                     interface_contracts=interface_contracts,
@@ -1866,12 +2073,13 @@ def run_planning_workflow(
                     prompt_version_override=spec["prompt_version"],
                     advisory_inputs=adv_inputs or None,
                     extra_upstream=extra_up or None,
-                    transport_fn=transport_fn,
+                    transport_fn=stage_sender,
                     sanitizer=sanitizer,
                     require_sanitizer=require_sanitizer,
                     mode=mode,
                 )
             was_reused = False
+            reused_from_checkpoint = False
             executed_stages.append(sid)
             total_calls += int(art["route"]["calls"])
 
@@ -1879,36 +2087,16 @@ def run_planning_workflow(
         stage_outputs[sid] = art
         art_rel = f"stage-{sid}.json"
         actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
-        if out_path is not None:
-            if was_reused and sid in stage_checkpoints:
-                orig_mf = stage_checkpoints[sid]["manifest"]
-                if eff_stage_dir is None or out_path.resolve() != eff_stage_dir.resolve():
-                    mf_obj, _, _ = _persist_stage_manifest_and_artifact(
-                        out_path,
-                        stage_spec=spec,
-                        art=art,
-                        effective_recipe_sha256=orig_mf["effective_recipe_sha256"],
-                        input_sha256=orig_mf["input_sha256"],
-                        parent_artifact_digests=list(orig_mf["parent_artifact_digests"]),
-                        preserved_manifest=orig_mf,
-                        workspace_root=workspace_root,
-                        workspace_run_namespace=workspace_run_namespace,
-                    )
-                    stage_manifests[sid] = mf_obj
-                else:
-                    stage_manifests[sid] = orig_mf
-            else:
-                mf_obj, _, _ = _persist_stage_manifest_and_artifact(
-                    out_path,
-                    stage_spec=spec,
-                    art=art,
-                    effective_recipe_sha256=resolved["effective_recipe_sha256"],
-                    input_sha256=inp_key,
-                    parent_artifact_digests=actual_parents,
-                    workspace_root=workspace_root,
-                    workspace_run_namespace=workspace_run_namespace,
-                )
-                stage_manifests[sid] = mf_obj
+        entry = stage_checkpoints.get(sid, {})
+        orig_mf = entry.get("manifest") if reused_from_checkpoint else None
+        mf_obj = _project_stage(
+            out_path, spec, art, recipe=resolved["effective_recipe_sha256"],
+            input_sha256=inp_key, parents=actual_parents, attempt=attempt, checkpoint=orig_mf,
+            workspace_root=workspace_root, workspace_run_namespace=workspace_run_namespace,
+            checkpoint_entry=entry, operation_id=operation_id, native_output=native_output,
+        )
+        if mf_obj is not None:
+            stage_manifests[sid] = mf_obj
         manifest_stages.append({
             "id": sid,
             "kind": spec["kind"],
@@ -1949,8 +2137,9 @@ def run_planning_workflow(
     }
     manifest["manifest_sha256"] = normalized_sha(manifest)
     if out_path is not None:
-        write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), mode=0o600)
-        fsync_dir(str(out_path))
+        # The rooted writer already flushes the pinned parent on POSIX and
+        # uses write-through publication on Windows.
+        write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), root=out_path)
     return {
         "manifest": manifest,
         "stage_outputs": stage_outputs,
@@ -1961,10 +2150,19 @@ def run_planning_workflow(
 
 def load_prior_workflow_artifacts(manifest_path: str | Path) -> tuple[dict, dict[str, dict]]:
     """Load a prior `workflow-manifest.json` and its sibling stage artifacts for selective replay."""
-    from ..common import read_regular
-
     mp = Path(manifest_path)
-    manifest = loads_strict(read_regular(str(mp), limit=CAP))
+    root = mp.parent
+    admitted = root.lstat()
+    manifest = loads_strict(read_planner_record(mp, root=root))
+    run_path = root / RUN_FILE
+    if os.path.lexists(run_path):
+        try:
+            run = loads_strict(read_planner_record(run_path, root=root))
+        except FileNotFoundError as exc:
+            raise reconciliation_required(None, "prior_run_identity_missing") from exc
+        if not isinstance(run, dict) or not isinstance(run.get("operation_id"), str):
+            raise reconciliation_required(None, "invalid_prior_run_identity")
+        _load_resumable_stages(mp.parent, run["operation_id"])
     verify_workflow_manifest(manifest)
     artifacts: dict[str, dict] = {}
     for entry in manifest.get("stages") or []:
@@ -1972,7 +2170,9 @@ def load_prior_workflow_artifacts(manifest_path: str | Path) -> tuple[dict, dict
         if isinstance(rel, str) and rel and "/" not in rel and "\\" not in rel and ".." not in rel:
             art_path = mp.parent / rel
             if art_path.is_file() and not art_path.is_symlink():
-                artifacts[entry["id"]] = loads_strict(read_regular(str(art_path), limit=CAP))
+                artifacts[entry["id"]] = loads_strict(read_planner_record(art_path, root=root))
+    if not os.path.samestat(admitted, root.lstat()):
+        raise reconciliation_required(None, "prior_run_identity_changed")
     return manifest, artifacts
 
 

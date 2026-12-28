@@ -253,6 +253,34 @@ class LocalSanitizationTests(unittest.TestCase):
         self.assertEqual(san["projected_input"], {"masked": True})
         self.assertEqual(summary["sanitizer_id"], "daybreak-local-test/1")
 
+    def test_hex_digests_preserved_while_credit_cards_redacted(self):
+        from qasensei_v2.planner.sanitizer import BuiltinLocalSanitizer
+
+        sanitizer = BuiltinLocalSanitizer()
+        digests = {
+            "mid": "a" + "4111111111111111" + "b" + "0" * 46,
+            "start": "4111111111111111" + "a" + "0" * 47,
+            "end": "0" * 47 + "a" + "4111111111111111",
+        }
+        san, summary = sanitizer.sanitize_packet({"projected_input": digests})
+        self.assertEqual(san["projected_input"], digests)
+        self.assertEqual(summary["status"], "clean")
+        self.assertEqual(summary["replacements_count"], 0)
+
+        cards = {
+            "bare": "4111111111111111",
+            "spaced": "4111 1111 1111 1111",
+            "hyphenated": "4111-1111-1111-1111",
+            "colon": "card:4111111111111111",
+            "equals": "cc=4111-1111-1111-1111",
+        }
+        san_cards, card_summary = sanitizer.sanitize_packet({"projected_input": cards})
+        self.assertEqual(card_summary["status"], "applied")
+        self.assertEqual(card_summary["replacements_count"], len(cards))
+        for key, raw in cards.items():
+            self.assertNotIn("4111", san_cards["projected_input"][key], f"failed to redact {key}: {raw}")
+            self.assertIn("[CREDIT_CARD_", san_cards["projected_input"][key])
+
 
 if __name__ == "__main__":
     unittest.main()
