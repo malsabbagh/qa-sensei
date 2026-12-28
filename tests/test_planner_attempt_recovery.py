@@ -1138,6 +1138,114 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertEqual(resumed["manifest"]["executed_stages"], ["integration"])
             self.assertTrue((path / "workflow-manifest.json").is_file())
 
+    def test_directory_sync_rejects_replacement_before_any_fsync(self):
+        if os.name == "nt":
+            self.skipTest("POSIX dir_fd sync check")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "run"
+            path = root / "stages/acceptance/attempts"
+            path.mkdir(parents=True)
+            orig_fstat = os.fstat
+            synced = []
+            swapped = False
+
+            def swap_before_fsync(fd):
+                nonlocal swapped
+                info = orig_fstat(fd)
+                if not swapped and info.st_ino == path.stat().st_ino:
+                    swapped = True
+                    root.rename(root.with_name("moved"))
+                    path.mkdir(parents=True)
+                return info
+
+            with patch.object(os, "fstat", swap_before_fsync), \
+                    patch.object(os, "fsync", lambda fd: synced.append(fd)), \
+                    self.assertRaises(QAError) as held:
+                attempts._sync_run_ancestry(path, root)
+            self.assertEqual(held.exception.code, "unsafe_path")
+            self.assertTrue(swapped)
+            self.assertEqual(synced, [])
+
+    def test_writer_rejects_mismatched_admitted_stat_even_with_matching_owner_digest(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "run"
+            other = root.with_name("other")
+            root.mkdir()
+            other.mkdir()
+            admitted = other.lstat()
+            owner = attempts._owner_digest(root, root.lstat())
+            token = attempts._pending_admitted.set(admitted)
+            try:
+                with self.assertRaises(QAError) as held:
+                    with attempts._writer(root, owner):
+                        pass
+            finally:
+                attempts._pending_admitted.reset(token)
+            self.assertEqual(held.exception.code, "planner_reconciliation_required")
+            self.assertEqual(held.exception.details["reason"], "original_run_directory_unavailable")
+            self.assertFalse((root / ".qa-planner-writer.lock").exists())
+
+    def test_hardlinked_event_log_and_skipped_replay_sequence_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, output = Path(td) / "sensei", Path(td) / "out"
+            ns = workspace.init_workspace_run(
+                root, repository_id="malsabbagh/demo", native_run_id="wf-hardlink", story_id="hl",
+            )["run_namespace"]
+            _run(output, _fake_transport([]), root=root, namespace=ns)
+            rdir = workspace.run_directory(root, ns)
+            journal = rdir / workspace.EVENTS_JSONL_REL
+            alias = rdir / "events-alias.jsonl"
+            os.link(journal, alias)
+            with self.assertRaises(QAError) as read_exc:
+                list(workspace._planner_event_lines(rdir))
+            self.assertEqual(read_exc.exception.code, "integrity_failure")
+            with self.assertRaises(QAError) as append_exc:
+                workspace._append_event_line(rdir, {"dummy": True})
+            self.assertEqual(append_exc.exception.code, "integrity_failure")
+            alias.unlink()
+
+            db_path = rdir / workspace.INDEX_DB_REL
+            def _skipped_lines(_rdir):
+                yield (1, b'{"dummy":true}\n')
+
+            with closing(sqlite3.connect(db_path)) as db:
+                db.row_factory = sqlite3.Row
+                with patch.object(
+                    workspace, "_planner_event_lines", _skipped_lines,
+                ), self.assertRaises(QAError) as skip_exc:
+                    workspace._check_planner_event_prefix(db, rdir, 0, replay_line=b'{"target":true}\n')
+            self.assertEqual(skip_exc.exception.code, "integrity_failure")
+
+    def test_reused_checkpoint_uses_flag_even_if_returned_artifact_differs_from_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "reused-flag"
+            _run(path, _fake_transport([]))
+            orig_reuse = workflow._try_reuse_stage_checkpoint
+            seen = []
+
+            def mutated_reuse(*args, **kwargs):
+                art, reason = orig_reuse(*args, **kwargs)
+                if art is not None and art["stage"] == "acceptance":
+                    # Simulate the checkpoint entry's artifact differing from the
+                    # returned object after reuse; orig_mf must still come from
+                    # the explicit reused_from_checkpoint flag, not dict equality.
+                    kwargs["stage_checkpoints"]["acceptance"]["artifact"] = None
+                return art, reason
+
+            orig_project = workflow._project_stage
+
+            def spy_project(out_path, spec, artifact, **kwargs):
+                if spec["id"] == "acceptance":
+                    seen.append(kwargs["checkpoint"])
+                return orig_project(out_path, spec, artifact, **kwargs)
+
+            with patch.object(workflow, "_try_reuse_stage_checkpoint", mutated_reuse), \
+                    patch.object(workflow, "_project_stage", spy_project):
+                resumed = _run(path, _fake_transport([]), resume=True)
+            self.assertEqual(resumed["manifest"]["reused_stages"], ["acceptance", "verification", "integration"])
+            self.assertEqual(len(seen), 1)
+            self.assertIsNotNone(seen[0])
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[3] in ("resume", "initial"):

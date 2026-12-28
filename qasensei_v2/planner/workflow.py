@@ -1826,6 +1826,7 @@ def run_planning_workflow(
             art = None
             attempt = None
             was_reused = False
+            reused_from_checkpoint = False
             inv_reason: str | None = "upstream_invalidated" if forced_invalidate else None
 
             if not forced_invalidate and resume:
@@ -1838,6 +1839,7 @@ def run_planning_workflow(
                 )
                 if art is not None:
                     was_reused = True
+                    reused_from_checkpoint = True
                     reused_stages.append(sid)
 
             if art is None and not forced_invalidate and not was_reused:
@@ -1882,6 +1884,7 @@ def run_planning_workflow(
                     mode=mode,
                 )
                 was_reused = False
+                reused_from_checkpoint = False
                 executed_stages.append(sid)
                 total_calls += int(art["route"]["calls"])
 
@@ -1910,7 +1913,7 @@ def run_planning_workflow(
             art_rel = f"stage-{sid}.json"
             actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
             entry = stage_checkpoints.get(sid, {})
-            orig_mf = entry.get("manifest") if was_reused and art == entry.get("artifact") else None
+            orig_mf = entry.get("manifest") if reused_from_checkpoint else None
             mf_obj = _project_stage(
                 out_path, spec, art, recipe=resolved["effective_recipe_sha256"],
                 input_sha256=inp_key, parents=actual_parents, attempt=attempt, checkpoint=orig_mf,
@@ -1967,6 +1970,7 @@ def run_planning_workflow(
         art = None
         attempt = None
         was_reused = False
+        reused_from_checkpoint = False
         inv_reason = "upstream_invalidated" if forced_invalidate else None
 
         if not forced_invalidate and resume:
@@ -1979,6 +1983,7 @@ def run_planning_workflow(
             )
             if art is not None:
                 was_reused = True
+                reused_from_checkpoint = True
                 reused_stages.append(sid)
 
         if art is None and not forced_invalidate and not was_reused:
@@ -2074,6 +2079,7 @@ def run_planning_workflow(
                     mode=mode,
                 )
             was_reused = False
+            reused_from_checkpoint = False
             executed_stages.append(sid)
             total_calls += int(art["route"]["calls"])
 
@@ -2082,7 +2088,7 @@ def run_planning_workflow(
         art_rel = f"stage-{sid}.json"
         actual_parents = sorted({u["artifact_digest"] for u in art["upstream"]})
         entry = stage_checkpoints.get(sid, {})
-        orig_mf = entry.get("manifest") if was_reused and art == entry.get("artifact") else None
+        orig_mf = entry.get("manifest") if reused_from_checkpoint else None
         mf_obj = _project_stage(
             out_path, spec, art, recipe=resolved["effective_recipe_sha256"],
             input_sha256=inp_key, parents=actual_parents, attempt=attempt, checkpoint=orig_mf,

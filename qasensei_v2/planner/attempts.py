@@ -61,7 +61,14 @@ def _sync_run_ancestry(path, root):
             if current == root and writer is not None and _owner_digest(root, identity) != writer.owner:
                 raise reconciliation_required(None, "original_run_directory_unavailable")
             chain.append((current, directory, identity))
-        for _, fd, _ in reversed(chain):
+        for current, _, identity in chain:
+            if not os.path.samestat(checked_directory(current), identity):
+                raise QAError("Planner directory changed during sync.", code="unsafe_path")
+        for current, fd, identity in reversed(chain):
+            if not os.path.samestat(checked_directory(current), identity):
+                raise QAError("Planner directory changed during sync.", code="unsafe_path")
+            if current == root and writer is not None and _owner_digest(root, os.fstat(fd)) != writer.owner:
+                raise reconciliation_required(None, "original_run_directory_unavailable")
             os.fsync(fd)
         for current, _, identity in chain:
             if not os.path.samestat(checked_directory(current), identity):
@@ -78,13 +85,18 @@ class _Admission:
 # Pin the writer for this invocation, including nested planner calls. A marker
 # found later at the same pathname cannot grant a different writer permission.
 _admission = ContextVar("planner_writer_admission", default=None)
+_pending_admitted = ContextVar("planner_pending_admitted", default=None)
 
 
 @contextmanager
 def _writer(root, owner):
+    expected_admitted = _pending_admitted.get()
+
     def admit(locked):
-        # Verify the opened directory before even creating its lock file.
-        if _owner_digest(root, locked) != owner:
+        # Verify the opened directory against the exact pre-resolve stat
+        # before even creating its lock file.
+        if ((expected_admitted is not None and not os.path.samestat(expected_admitted, locked))
+                or _owner_digest(root, locked) != owner):
             raise reconciliation_required(None, "original_run_directory_unavailable")
 
     with writer_lock(root, admit=admit):
@@ -167,18 +179,25 @@ def planner_writer(fn):
             owner = _owner_digest(root, admitted)
         except (FileNotFoundError, NotADirectoryError) as exc:
             raise reconciliation_required(None, "original_run_directory_unavailable") from exc
-        with _writer(root, owner):
-            record = read_run(root, operation_id)
-            if record and (record["owner_sha256"] != owner
-                           or (record["mode"] == "projection" and not separate_source)):
-                raise reconciliation_required(None, "planner_copy_is_not_original_writer")
-            if new_root:
-                run = {"schema": RUN_SCHEMA, "operation_id": operation_id, "owner_sha256": owner,
-                       "mode": "projection" if separate_source else "native_writer"}
-                write_exclusive(str(root / RUN_FILE), canon(run), root=root)
-                _sync_run_ancestry(root, root)
-            kwargs["out_dir"] = root
-            return fn(**kwargs)
+        admitted_token = _pending_admitted.set(admitted)
+        try:
+            with _writer(root, owner):
+                _pending_admitted.reset(admitted_token)
+                admitted_token = None
+                record = read_run(root, operation_id)
+                if record and (record["owner_sha256"] != owner
+                               or (record["mode"] == "projection" and not separate_source)):
+                    raise reconciliation_required(None, "planner_copy_is_not_original_writer")
+                if new_root:
+                    run = {"schema": RUN_SCHEMA, "operation_id": operation_id, "owner_sha256": owner,
+                           "mode": "projection" if separate_source else "native_writer"}
+                    write_exclusive(str(root / RUN_FILE), canon(run), root=root)
+                    _sync_run_ancestry(root, root)
+                kwargs["out_dir"] = root
+                return fn(**kwargs)
+        finally:
+            if admitted_token is not None:
+                _pending_admitted.reset(admitted_token)
     return wrapped
 
 

@@ -1514,6 +1514,9 @@ def _append_event_line(rdir: Path, event_doc: dict[str, Any]) -> None:
     line = canon(event_doc)
     fd = os.open(str(ev_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
+        info = os.fstat(fd)
+        _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "integrity_failure",
+                 "Planner event log is not a regular single-link file.")
         write_all(fd, line)
         os.fsync(fd)
     finally:
@@ -1530,8 +1533,9 @@ def _planner_event_lines(rdir: Path) -> Iterator[tuple[int, bytes]]:
     except FileNotFoundError:
         return
     with os.fdopen(fd, "rb") as stream:
-        _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "integrity_failure",
-                 "Planner event log is not a regular file.")
+        info = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "integrity_failure",
+                 "Planner event log is not a regular single-link file.")
         seq = 0
         while line := stream.readline(CAP + 1):
             _require(len(line) <= CAP and line.endswith(b"\n"), "integrity_failure",
@@ -1559,6 +1563,9 @@ def _check_planner_event_prefix(
                     _require(line == replay_line, "integrity_failure",
                              "Conflicting planner event at the original sequence.")
                     found = True
+                else:
+                    _require(found, "integrity_failure",
+                             "Planner event log skipped the target sequence.")
                 continue
             row = rows.fetchone()
             _require(row is not None and row["native_sequence"] == seq
