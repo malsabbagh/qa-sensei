@@ -555,7 +555,17 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             cfg = deepcopy(_planner_config())
             cfg["stage_overrides"]["verification"] = {**cfg["default_route"], "model": "different:latest"}
             calls = []
-            second = _run(path, _fake_transport(calls), planner_config=cfg, resume=True)
+            with self.assertRaises(QAError) as changed:
+                _run(path, _fake_transport(calls), planner_config=cfg, resume=True)
+            self.assertEqual(changed.exception.code, "llm_route_changed")
+            self.assertEqual(calls, [])
+            self.assertEqual(retained.read_bytes(), frozen)
+            # A new prompt on the *same* admitted route can advance the
+            # stage generation without rewriting the first attempt.
+            prompt, version = workflow._BUILTIN_PROMPTS["verification"]
+            with patch.dict(workflow._BUILTIN_PROMPTS, {"verification": (prompt, version + "-v2")}):
+                second = _run(path, _fake_transport(calls), resume=True)
+            self.assertEqual(second["invalidated_stages"], ["verification", "integration"])
             self.assertEqual(second["manifest"]["reused_stages"], ["acceptance"])
             self.assertEqual([c["schema"] for c in calls], [VERIFICATION, INTEGRATION])
             self.assertEqual(retained.read_bytes(), frozen)
