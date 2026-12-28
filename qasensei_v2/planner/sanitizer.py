@@ -88,7 +88,7 @@ _SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b")
 _PHONE_RE = re.compile(
     r"(?<!\w)(?:\+1[\s\-.]?)?\(?[2-9]\d{2}\)?[\s\-.][2-9]\d{2}[\s\-.]\d{4}(?!\w)"
 )
-_CC_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ \-]?){13,19}(?!\d)")
+_CC_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9])\d(?:[ \-]?\d){12,18}(?![A-Za-z0-9])")
 
 
 def _luhn_valid(digits: str) -> bool:

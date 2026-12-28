@@ -15,8 +15,8 @@ from ..common import CAP, QAError, safe_rel, write_all
 _locked_roots = ContextVar("planner_locked_roots", default=())
 
 
-def _checked(path, *, directory=False):
-    info = path.lstat()
+def _checked(path, *, directory=False, dir_fd=None):
+    info = os.lstat(path.name, dir_fd=dir_fd) if dir_fd is not None else path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise QAError("Planner record links are not accepted.", code="symlink_rejected")
     if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
@@ -113,6 +113,76 @@ def _open_record(path, root, *, admit_lock=None):
             yield fd, origin
         finally:
             os.close(fd)
+
+
+@contextmanager
+def pinned_directory(root, rel_dir):
+    """Pin an existing directory chain from root without following symlinks.
+
+    Yields (directory_path, dir_fd) on POSIX, (directory_path, None) on Windows,
+    or (None, None) when a component below root does not exist.
+    """
+    root = Path(root)
+    rel = Path(rel_dir)
+    if not safe_rel(rel.as_posix()) or not rel.parts:
+        raise QAError("Invalid planner record path.", code="unsafe_path")
+    with ExitStack() as stack:
+        directory = None
+        current = root
+        identities = []
+        for part in (None, *rel.parts):
+            if part is not None:
+                current = current / part
+            try:
+                expected = _checked(current, directory=True, dir_fd=directory)
+            except FileNotFoundError:
+                if part is None:
+                    raise
+                for pinned_path, pinned_id in identities:
+                    if not os.path.samestat(checked_directory(pinned_path), pinned_id):
+                        raise QAError("Planner parent changed.", code="unsafe_path")
+                yield None, None
+                return
+            if os.name == "nt":
+                _pin_windows_directory(current, stack)
+                actual = checked_directory(current)
+            else:
+                directory = os.open(current if part is None else part,
+                                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                stack.callback(os.close, directory)
+                actual = os.fstat(directory)
+            if not os.path.samestat(expected, actual):
+                raise QAError("Planner parent changed.", code="unsafe_path")
+            if part is None:
+                for locked_root, origin in _locked_roots.get():
+                    if root == locked_root and not os.path.samestat(origin, actual):
+                        raise QAError("Planner writer directory changed.", code="unsafe_path")
+            identities.append((current, actual))
+        yield current, directory
+        for pinned_path, pinned_id in identities:
+            if not os.path.samestat(checked_directory(pinned_path), pinned_id):
+                raise QAError("Planner parent changed.", code="unsafe_path")
+
+
+def read_record_in_dir(directory, dir_fd, name, *, limit=CAP):
+    """Read one regular, single-link record directly from a pinned directory."""
+    path = Path(directory) / name
+    before = _checked(path, dir_fd=dir_fd)
+    flags = os.O_RDONLY | (os.O_BINARY if os.name == "nt" else os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(path if dir_fd is None else name, flags, 0o600, dir_fd=dir_fd)
+    try:
+        actual = os.fstat(fd)
+        if (not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1
+                or not os.path.samestat(before, actual)
+                or not os.path.samestat(_checked(path, dir_fd=dir_fd), actual)):
+            raise QAError("Planner record changed.", code="unsafe_path")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise QAError("Planner record exceeds the byte limit.", code="byte_limit_exceeded")
+    return data
 
 
 def read_planner_record(path, *, root, limit=CAP):

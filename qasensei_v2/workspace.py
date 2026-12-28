@@ -4696,7 +4696,13 @@ def record_planner_stage_checkpoint(
                 ev = validate_event(loads_strict(rows[0]["event_json"]))
                 _require(ckpt["stage_id"] == planner_stage and ckpt["revision"] == revision
                          and ckpt["native_sequence"] == ev["native_sequence"]
-                         and ckpt["output_refs"] == [mf_ref] and ev["artifact_refs"] == [mf_ref["sha256"]],
+                         and ckpt["output_refs"] == [mf_ref] and ev["artifact_refs"] == [mf_ref["sha256"]]
+                         and ckpt["execution_state"] == exec_state
+                         and ckpt["effect_certainty"] == eff_cert
+                         and ckpt["acknowledgment_state"] == ack_state
+                         and ckpt["next_safe_action"] == next_action
+                         and ev["acknowledgment_state"] == ack_state
+                         and ev["next_safe_action"] == next_action,
                          "integrity_failure", "Original planner checkpoint disagrees with its pinned manifest.")
                 _ensure_planner_event_line(conn, rdir, ev)
                 _write_manifest(rdir, meta)

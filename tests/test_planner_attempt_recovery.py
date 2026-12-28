@@ -1017,6 +1017,127 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertNotEqual(first["stage_outputs"]["verification"]["attempt_id"],
                                 second["stage_outputs"]["verification"]["attempt_id"])
 
+    def test_latest_attempt_pins_directory_against_swap_and_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "original"
+            other = Path(td) / "other"
+            _run(path, _fake_transport([]))
+            _run(other, _fake_transport([]))
+            att_dir = path / "stages/acceptance/attempts"
+            saved = path / "stages/acceptance/attempts-saved"
+
+            # Regular file at attempts path -> invalid_attempt_history hold.
+            att_dir.rename(saved)
+            att_dir.write_text("not a dir", encoding="utf-8")
+            with self.assertRaises(QAError) as exc:
+                attempts.latest_attempt(path, "acceptance")
+            self.assertEqual(exc.exception.code, "planner_reconciliation_required")
+            self.assertEqual(exc.exception.details["reason"], "invalid_attempt_history")
+            att_dir.unlink()
+
+            # Symlink at attempts path -> symlink_rejected.
+            att_dir.symlink_to(other / "stages/acceptance/attempts", target_is_directory=True)
+            with self.assertRaises(QAError) as exc:
+                attempts.latest_attempt(path, "acceptance")
+            self.assertEqual(exc.exception.code, "symlink_rejected")
+            att_dir.unlink()
+            saved.rename(att_dir)
+
+            # Swapping attempts directory mid-read must fail the pinned identity check.
+            seen_targets = []
+            orig_scandir = os.scandir
+            orig_read = attempts.read_record_in_dir
+
+            def tracking_scandir(target):
+                seen_targets.append(target)
+                return orig_scandir(target)
+
+            def swap_during_read(directory, dir_fd, name, *, limit=attempts.ATTEMPT_CAP):
+                data = orig_read(directory, dir_fd, name, limit=limit)
+                att_dir.rename(saved)
+                (other / "stages/acceptance/attempts").rename(att_dir)
+                return data
+
+            with patch.object(os, "scandir", tracking_scandir), \
+                    patch.object(attempts, "read_record_in_dir", swap_during_read), \
+                    self.assertRaises(QAError) as exc:
+                attempts.latest_attempt(path, "acceptance")
+            self.assertEqual(exc.exception.code, "unsafe_path")
+            if os.name != "nt":
+                self.assertTrue(any(isinstance(t, int) for t in seen_targets))
+
+    def test_replay_source_complete_guards_intent_mismatch_and_vanished_record(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td) / "source"
+            dest = (Path(td) / "dest").resolve()
+            out = _run(source, _fake_transport([]))
+            acc_art = out["stage_outputs"]["acceptance"]
+            ver_art = out["stage_outputs"]["verification"]
+            dest.mkdir(mode=0o700)
+            owner = attempts._owner_digest(dest)
+            run_doc = {"schema": attempts.RUN_SCHEMA, "operation_id": "replay-op",
+                       "owner_sha256": owner, "mode": "native_writer"}
+            attempts.write_exclusive(str(dest / attempts.RUN_FILE), attempts.canon(run_doc), root=dest)
+            spec = next(s for s in workflow.resolve_workflow_recipe()["stages"] if s["id"] == "acceptance")
+            binding = workflow._attempt_binding(spec, "replay-op", acc_art["subject"], "1" * 64, "2" * 64, [])
+            _, _, art_rel = workflow.stage_manifest_paths(dest, "acceptance")
+            mf = workflow.build_stage_manifest(
+                stage_spec=spec,
+                effective_recipe_sha256="1" * 64,
+                parent_artifact_digests=[],
+                input_sha256="2" * 64,
+                output_bytes=attempts.canon(acc_art),
+                output_artifact_path=art_rel,
+                status="completed",
+            )
+            with attempts._writer(dest, owner):
+                att = attempts.StageAttempt(dest, binding, replay_source=acc_art)
+                with self.assertRaises(QAError) as mismatch:
+                    att.complete(ver_art, mf)
+                self.assertEqual(mismatch.exception.details["reason"], "returned_outcome_binding_mismatch")
+
+                # A dispatch_intent file must not be accepted on a replay_source attempt.
+                att._write(att.intent, replace=False)
+                with self.assertRaises(QAError) as conflict:
+                    att.complete(acc_art, mf)
+                self.assertEqual(conflict.exception.details["reason"], "attempt_completion_conflict")
+                att.path.unlink()
+
+                # First commit succeeds, second is byte-idempotent, vanished record fails closed.
+                att.complete(acc_art, mf)
+                frozen = att.path.read_bytes()
+                att.complete(acc_art, mf)
+                self.assertEqual(att.path.read_bytes(), frozen)
+                att.path.unlink()
+                with self.assertRaises(QAError) as missing:
+                    att.complete(acc_art, mf)
+                self.assertEqual(missing.exception.details["reason"], "dispatch_intent_missing")
+
+    def test_attempt_complete_before_aggregate_for_later_stage_recovers_without_duplicate_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "crash-after-ver-complete"
+            calls1 = []
+            original_complete = attempts.StageAttempt.complete
+
+            def crash_after_verification(attempt, artifact, manifest):
+                original_complete(attempt, artifact, manifest)
+                if artifact["stage"] == "verification":
+                    raise RuntimeError("exit after verification attempt complete")
+
+            with patch.object(attempts.StageAttempt, "complete", crash_after_verification):
+                with self.assertRaisesRegex(RuntimeError, "verification attempt complete"):
+                    _run(path, _fake_transport(calls1))
+            self.assertEqual([c["schema"] for c in calls1], [ACCEPTANCE, VERIFICATION])
+            self.assertFalse((path / "workflow-manifest.json").exists())
+            self.assertTrue((path / "stages/verification/attempts/00000001.json").is_file())
+
+            calls2 = []
+            resumed = _run(path, _fake_transport(calls2), resume=True)
+            self.assertEqual([c["schema"] for c in calls2], [INTEGRATION])
+            self.assertEqual(resumed["manifest"]["reused_stages"], ["acceptance", "verification"])
+            self.assertEqual(resumed["manifest"]["executed_stages"], ["integration"])
+            self.assertTrue((path / "workflow-manifest.json").is_file())
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[3] in ("resume", "initial"):

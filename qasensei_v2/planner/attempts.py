@@ -13,7 +13,15 @@ from uuid import uuid4
 from ..common import (
     CAP, QAError, S64, canon, check_path_no_symlink, loads_strict, normalized_sha,
 )
-from .record_io import checked_directory, read_planner_record, write_atomic, write_exclusive, writer_lock
+from .record_io import (
+    checked_directory,
+    pinned_directory,
+    read_planner_record,
+    read_record_in_dir,
+    write_atomic,
+    write_exclusive,
+    writer_lock,
+)
 
 ATTEMPT_SCHEMA = "sensei.qa.planner-attempt/1.0"
 RUN_SCHEMA = "sensei.qa.planner-run/1.0"
@@ -180,26 +188,39 @@ def _attempt_dir(root, stage_id):
 
 
 def latest_attempt(root, stage_id):
-    directory = _attempt_dir(root, stage_id)
-    if not os.path.lexists(directory):
-        return None, None
-    if not directory.is_dir():
-        raise reconciliation_required(stage_id, "invalid_attempt_history")
-    paths = sorted(
-        (p for p in directory.iterdir() if not p.name.startswith(".tmp-")),
-        key=lambda p: p.name,
-    )
-    for number, path in enumerate(paths, 1):
-        info = path.lstat()
-        # A publication interrupted between link and unlink can leave a
-        # second name. Never trust or remove it on behalf of another writer.
-        if path.name != f"{number:08}.json" or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise reconciliation_required(stage_id, "invalid_attempt_history")
-    if not paths:
-        return None, None  # No exclusive intent was published, so no send could occur.
-    path = paths[-1]
+    rel_dir = Path("stages") / stage_id / "attempts"
+    # Validate lexical path components first; pinned_directory then holds every
+    # directory in the chain open/pinned across enumeration, lstat, and read.
+    _attempt_dir(root, stage_id)
     try:
-        record = loads_strict(read_planner_record(path, root=root, limit=ATTEMPT_CAP))
+        ctx = pinned_directory(root, rel_dir)
+        with ctx as (directory, dir_fd):
+            if directory is None:
+                return None, None
+            with os.scandir(dir_fd if dir_fd is not None else directory) as entries:
+                names = sorted(
+                    entry.name for entry in entries if not entry.name.startswith(".tmp-")
+                )
+            for number, name in enumerate(names, 1):
+                info = os.lstat(name, dir_fd=dir_fd) if dir_fd is not None else (directory / name).lstat()
+                # A publication interrupted between link and unlink can leave a
+                # second name. Never trust or remove it on behalf of another writer.
+                if name != f"{number:08}.json" or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise reconciliation_required(stage_id, "invalid_attempt_history")
+            if not names:
+                return None, None  # No exclusive intent was published, so no send could occur.
+            name = names[-1]
+            path = directory / name
+            try:
+                raw = read_record_in_dir(directory, dir_fd, name, limit=ATTEMPT_CAP)
+            except (OSError, QAError) as exc:
+                raise reconciliation_required(stage_id, "invalid_attempt_record") from exc
+    except QAError as exc:
+        if exc.code == "unsafe_path" and exc.args and exc.args[0] == "Invalid planner record path.":
+            raise reconciliation_required(stage_id, "invalid_attempt_history") from exc
+        raise
+    try:
+        record = loads_strict(raw)
         if not isinstance(record, dict):
             raise ValueError
         fields = {"schema", "binding", "attempt_id", "prior_projection", "status",
@@ -251,6 +272,7 @@ class StageAttempt:
             "manifest": None,
         }
         self.started = False
+        self.completed = False
         self._require_original_run()
         directory = _attempt_dir(self.root, binding["stage_id"])
         number = int(latest_path.stem) + 1 if latest_path else 1
@@ -314,24 +336,32 @@ class StageAttempt:
 
     def complete(self, artifact, manifest):
         self._require_original_run()
+        if not outcome_matches_attempt(self.intent, artifact):
+            raise reconciliation_required(self.intent["binding"]["stage_id"],
+                                          "returned_outcome_binding_mismatch",
+                                          attempt_id=self.attempt_id)
         completed = {**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest}
         try:
             existing = read_planner_record(self.path, root=self.root, limit=ATTEMPT_CAP)
         except FileNotFoundError:
             # Local no-send outcomes (including explicit prior reuse) can be
             # committed without ever manufacturing a dispatch intent.
-            if self.started or (self.intent["replay_source"] is None and artifact["route"]["calls"]):
+            if (self.started or self.completed
+                    or (self.intent["replay_source"] is None and artifact["route"]["calls"])):
                 raise reconciliation_required(self.intent["binding"]["stage_id"], "dispatch_intent_missing",
                                               attempt_id=self.attempt_id) from None
             self._write(completed, replace=False)
+            self.completed = True
             return
         except (OSError, QAError) as exc:
             raise reconciliation_required(self.intent["binding"]["stage_id"], "invalid_attempt_record",
                                           attempt_id=self.attempt_id) from exc
         if existing == self._serialized(completed):
             _sync_run_ancestry(self.path.parent, self.root)
-        elif existing == self._serialized(self.intent):
+            self.completed = True
+        elif existing == self._serialized(self.intent) and self.intent["replay_source"] is None:
             self._write(completed, replace=True)
+            self.completed = True
         else:
             raise reconciliation_required(self.intent["binding"]["stage_id"], "attempt_completion_conflict",
                                           attempt_id=self.attempt_id)
