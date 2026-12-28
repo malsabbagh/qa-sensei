@@ -445,6 +445,41 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertEqual(exc.exception.details["reason"], "legacy_orphan_projection")
             self.assertEqual(replay_calls, [])
 
+    def test_inconsistent_workspace_history_holds_before_dispatch(self):
+        for fault in ("missing_tail", "partial_line", "changed_event", "extra_event", "wrong_next"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
+                root, output = Path(td) / "sensei", Path(td) / "out"
+                ns = workspace.init_workspace_run(
+                    root, repository_id="malsabbagh/demo", native_run_id="wf-prefix", story_id="prefix",
+                )["run_namespace"]
+                run_dir = workspace.run_directory(root, ns)
+                log = run_dir / workspace.EVENTS_JSONL_REL
+                original = log.read_bytes()
+                lines = original.splitlines(keepends=True)
+                self.assertTrue(lines)
+                if fault == "missing_tail":
+                    log.write_bytes(b"".join(lines[:-1]))
+                elif fault == "partial_line":
+                    log.write_bytes(original[:-1])
+                elif fault == "changed_event":
+                    event = json.loads(lines[-1])
+                    event["summary"] = "Different entry at the same sequence"
+                    log.write_bytes(b"".join(lines[:-1]) + workspace.canon(event))
+                elif fault == "extra_event":
+                    log.write_bytes(original + lines[-1])
+                else:
+                    with sqlite3.connect(run_dir / workspace.INDEX_DB_REL) as db:
+                        db.execute("UPDATE run_meta SET next_sequence=next_sequence+1")
+                before = log.read_bytes()
+                calls = []
+                with self.assertRaises(QAError) as held:
+                    _run(output, _fake_transport(calls), root=root, namespace=ns)
+                self.assertEqual(held.exception.code, "integrity_failure")
+                self.assertEqual(calls, [])
+                self.assertEqual(log.read_bytes(), before)
+                self.assertFalse(list(output.glob("stages/*/attempts/*.json")))
+                self.assertFalse(list(output.glob("stages/*/*manifest*")))
+
     def test_workspace_pin_event_and_aggregate_recovery_do_not_duplicate(self):
         for fault in ("before_event", "after_event", "after_commit"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
@@ -511,6 +546,41 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             resumed = _run(fresh, _fake_transport(calls), resume=True, operation_id="later-op")
             self.assertEqual(resumed["stage_outputs"], initial["stage_outputs"])
             self.assertEqual([row["schema"] for row in calls], [ACCEPTANCE, VERIFICATION, INTEGRATION])
+
+    def test_prior_run_marker_disappearing_is_a_typed_hold(self):
+        with tempfile.TemporaryDirectory() as td:
+            previous = Path(td) / "previous"
+            _run(previous, _fake_transport([]))
+            manifest = previous / "workflow-manifest.json"
+            marker = previous / attempts.RUN_FILE
+            original_exists = os.path.lexists
+
+            def lose_after_lookup(path):
+                exists = original_exists(path)
+                if exists and Path(path) == marker:
+                    marker.unlink()
+                return exists
+
+            with patch.object(os.path, "lexists", lose_after_lookup):
+                with self.assertRaises(QAError) as lost:
+                    workflow.load_prior_workflow_artifacts(manifest)
+            self.assertEqual(lost.exception.code, "planner_reconciliation_required")
+            self.assertEqual(lost.exception.details["reason"], "prior_run_identity_missing")
+
+    def test_shared_projection_cannot_be_republished(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "shared-projection"
+            _run(path, _fake_transport([]))
+            acceptance = path / "stage-acceptance.json"
+            frozen = acceptance.read_bytes()
+            retained = path.with_name("retained-copy")
+            os.link(acceptance, retained)
+            calls = []
+            with self.assertRaises(QAError) as held:
+                _run(path, _fake_transport(calls), resume=True)
+            self.assertEqual(held.exception.code, "unsafe_path")
+            self.assertEqual(calls, [])
+            self.assertEqual(retained.read_bytes(), frozen)
 
     def test_prior_stage_identity_mismatch_is_refused_without_dispatch(self):
         with tempfile.TemporaryDirectory() as td:

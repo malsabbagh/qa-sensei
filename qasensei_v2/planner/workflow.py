@@ -44,7 +44,8 @@ from .acceptance import (
     run_acceptance_stage,
 )
 from .attempts import (
-    StageAttempt, is_native_run, latest_attempt, outcome_matches_attempt, planner_writer, reconciliation_required,
+    RUN_FILE, StageAttempt, is_native_run, latest_attempt, outcome_matches_attempt, planner_writer,
+    read_planner_record, reconciliation_required,
 )
 from .envelope import (
     GENERIC_STAGE_INPUT_SCHEMA,
@@ -1435,11 +1436,12 @@ def _persist_stage_manifest_and_artifact(
                                           attempt_id=attempt.attempt_id)
         attempt.complete(art, mf_obj)
     try:
-        _mkdir_p_0700(mf_path.parent)
+        directory = check_path_no_symlink(str(out_path), mf_path.parent.relative_to(out_path).as_posix())
+        _mkdir_p_0700(Path(directory))
         for name, path in _stage_projections(out_path, sid).items():
             content = canon(mf_obj) if name == "manifest" else art_bytes
             safe_path = check_path_no_symlink(str(out_path), path.relative_to(out_path).as_posix())
-            if not os.path.lexists(safe_path) or read_regular(safe_path, limit=CAP) != content:
+            if not os.path.lexists(safe_path) or read_planner_record(Path(safe_path)) != content:
                 write_atomic(safe_path, content, mode=0o600)
         fsync_dir(str(mf_path.parent))
     except (OSError, QAError) as exc:
@@ -1471,7 +1473,7 @@ def _stage_projections(root, stage_id):
 
 def _read_stage_projection_bytes(root, stage_id):
     return {
-        key: read_regular(check_path_no_symlink(str(root), path.relative_to(root).as_posix()), limit=CAP)
+        key: read_planner_record(Path(check_path_no_symlink(str(root), path.relative_to(root).as_posix())))
         for key, path in _stage_projections(root, stage_id).items()
         if os.path.lexists(path)
     }
@@ -2163,9 +2165,12 @@ def load_prior_workflow_artifacts(manifest_path: str | Path) -> tuple[dict, dict
 
     mp = Path(manifest_path)
     manifest = loads_strict(read_regular(str(mp), limit=CAP))
-    run_path = mp.parent / "planner-run.json"
+    run_path = Path(check_path_no_symlink(str(mp.parent), RUN_FILE))
     if os.path.lexists(run_path):
-        run = loads_strict(read_regular(str(run_path), limit=CAP))
+        try:
+            run = loads_strict(read_planner_record(run_path))
+        except FileNotFoundError as exc:
+            raise reconciliation_required(None, "prior_run_identity_missing") from exc
         if not isinstance(run, dict) or not isinstance(run.get("operation_id"), str):
             raise reconciliation_required(None, "invalid_prior_run_identity")
         _load_resumable_stages(mp.parent, run["operation_id"])

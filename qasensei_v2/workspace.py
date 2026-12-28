@@ -22,7 +22,7 @@ import tempfile
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from . import __version__
 from . import evidence
@@ -1521,27 +1521,54 @@ def _append_event_line(rdir: Path, event_doc: dict[str, Any]) -> None:
     fsync_dir(str(ev_path.parent))
 
 
+def _planner_event_lines(rdir: Path) -> Iterator[tuple[int, bytes]]:
+    """Read the bounded, contiguous workspace export without repairing it."""
+    ev_path = rdir / EVENTS_JSONL_REL
+    _require_regular_non_symlink(ev_path.parent, expect_dir=True)
+    try:
+        fd = os.open(ev_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as stream:
+        _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "integrity_failure",
+                 "Planner event log is not a regular file.")
+        seq = 0
+        while line := stream.readline(CAP + 1):
+            _require(len(line) <= CAP and line.endswith(b"\n"), "integrity_failure",
+                     "Planner event log has an incomplete line; manually reconcile it.")
+            event = validate_event(loads_strict(line))
+            _require(event["native_sequence"] == seq, "integrity_failure",
+                     "Planner event log order disagrees with the journal.")
+            yield seq, line
+            seq += 1
+
+
+def _check_planner_event_prefix(conn: sqlite3.Connection, rdir: Path, next_sequence: int) -> None:
+    """A new dispatch requires every committed event and no uncommitted tail."""
+    rows = conn.execute("SELECT native_sequence, event_json FROM events ORDER BY native_sequence")
+    count = 0
+    with contextlib.closing(_planner_event_lines(rdir)) as lines:
+        for seq, line in lines:
+            row = rows.fetchone()
+            _require(row is not None and row["native_sequence"] == seq
+                     and row["event_json"].encode("utf-8") == line, "integrity_failure",
+                     "Planner event projection disagrees with the workspace journal.")
+            count += 1
+    _require(count == next_sequence and rows.fetchone() is None, "integrity_failure",
+             "Planner event history is incomplete; reconcile the workspace before dispatch.")
+
+
 def _ensure_planner_event_line(rdir: Path, event_doc: dict[str, Any]) -> None:
     """Finish publication of one exact planner event without appending it twice."""
-    ev_path = rdir / EVENTS_JSONL_REL
     expected = canon(event_doc)
     seq = event_doc["native_sequence"]
     last = -1
     found = False
-    if os.path.lexists(ev_path):
-        with os.fdopen(os.open(ev_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "integrity_failure",
-                     "Planner event log is not a regular file.")
-            while line := stream.readline(CAP + 1):
-                _require(len(line) <= CAP and line.endswith(b"\n"), "integrity_failure",
-                         "Planner event log has an incomplete line; manually reconcile it.")
-                present = validate_event(loads_strict(line))
-                current = present["native_sequence"]
-                _require(current > last, "integrity_failure", "Planner event log order disagrees with the journal.")
-                last = current
-                if current == seq:
-                    _require(line == expected, "integrity_failure", "Conflicting planner event at the original sequence.")
-                    found = True
+    with contextlib.closing(_planner_event_lines(rdir)) as lines:
+        for last, line in lines:
+            if last == seq:
+                _require(line == expected, "integrity_failure", "Conflicting planner event at the original sequence.")
+                found = True
     if not found:
         _require(last + 1 == seq, "integrity_failure", "Missing earlier planner event; manually reconcile the journal.")
         _append_event_line(rdir, event_doc)
@@ -4575,10 +4602,11 @@ def preflight_planner_stage_writer(sensei_root: str | Path, run_namespace: str, 
     rdir = run_directory(Path(sensei_root), validate_run_namespace(run_namespace))
     db_path = rdir / INDEX_DB_REL
     _require_regular_non_symlink(rdir, allow_missing=False, expect_dir=True)
-    conn = _open_db(db_path, readonly=True)
-    try:
+    with _acquire_writer_lock(rdir), contextlib.closing(_open_db(db_path, readonly=True)) as conn:
+        conn.execute("BEGIN")
         meta = _get_meta(conn)
         _assert_writer_eligible(rdir, meta, db_path)
+        _check_planner_event_prefix(conn, rdir, int(meta["next_sequence"]))
         safe_stage = SAFE_STAGE_FILE_RE.sub("-", stage_id).strip("-") or "stage"
         existing = conn.execute(
             "SELECT 1 FROM pins WHERE revision=? AND kind=? AND attempt_id IS NULL",
@@ -4587,8 +4615,6 @@ def preflight_planner_stage_writer(sensei_root: str | Path, run_namespace: str, 
         _require(existing is None, "planner_workspace_stage_already_pinned",
                  "This workspace revision already pins the stage. Verify its existing result "
                  "or admit a separate revision before dispatching.")
-    finally:
-        conn.close()
 
 
 def record_planner_stage_checkpoint(

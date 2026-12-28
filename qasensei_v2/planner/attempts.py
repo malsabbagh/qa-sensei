@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from ..common import (
     CAP, QAError, S64, canon, check_path_no_symlink, loads_strict, normalized_sha,
-    read_regular, write_atomic, write_exclusive,
+    write_atomic, write_exclusive,
 )
 
 ATTEMPT_SCHEMA = "sensei.qa.planner-attempt/1.0"
@@ -110,7 +110,7 @@ def read_run(root, operation_id):
     path = Path(check_path_no_symlink(str(root), RUN_FILE))
     if not os.path.lexists(path):
         return None
-    record = loads_strict(read_regular(str(path), limit=CAP))
+    record = loads_strict(read_planner_record(path))
     if (not isinstance(record, dict) or set(record) != {"schema", "operation_id", "owner_sha256", "mode"}
             or record["schema"] != RUN_SCHEMA or record["operation_id"] != operation_id
             or record["mode"] not in ("native_writer", "projection")
@@ -178,17 +178,17 @@ def _attempt_dir(root, stage_id):
     return Path(check_path_no_symlink(str(root), f"stages/{stage_id}/attempts"))
 
 
-def _read_attempt(path):
+def read_planner_record(path, *, limit=CAP):
     # Validate the opened file itself, not just its directory entry. A hard
     # link can otherwise share a mutable journal record with another pathname.
     check_path_no_symlink(str(path.parent), path.name)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise QAError("Invalid planner attempt file.", code="unsafe_path")
-        data = stream.read(ATTEMPT_CAP + 1)
-    if len(data) > ATTEMPT_CAP:
-        raise QAError("Planner attempt exceeds the byte limit.", code="byte_limit_exceeded")
+            raise QAError("Invalid planner record file.", code="unsafe_path")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise QAError("Planner record exceeds the byte limit.", code="byte_limit_exceeded")
     return data
 
 
@@ -210,7 +210,7 @@ def latest_attempt(root, stage_id):
         return None, None  # No exclusive intent was published, so no send could occur.
     path = paths[-1]
     try:
-        record = loads_strict(_read_attempt(path))
+        record = loads_strict(read_planner_record(path, limit=ATTEMPT_CAP))
         if not isinstance(record, dict):
             raise ValueError
         fields = {"schema", "binding", "attempt_id", "prior_projection", "status",
@@ -319,7 +319,7 @@ class StageAttempt:
         self._require_original_run()
         completed = {**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest}
         try:
-            existing = _read_attempt(self.path)
+            existing = read_planner_record(self.path, limit=ATTEMPT_CAP)
         except FileNotFoundError:
             # Local no-send outcomes (including explicit prior reuse) can be
             # committed without ever manufacturing a dispatch intent.
