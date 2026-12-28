@@ -153,6 +153,15 @@ def _build_stage_chain(*, rev=1, total_expected=875, prior_acc=None):
 
 
 class OracleCompilerTests(unittest.TestCase):
+    def test_long_native_ids_with_a_common_prefix_stay_distinct(self):
+        from qasensei_v2.planner.compiler import _sanitize_id
+
+        prefix = "check-" + "a" * 150
+        first, second = (_sanitize_id(prefix + suffix, "CHK") for suffix in ("1", "2"))
+        self.assertNotEqual(first, second)
+        self.assertLessEqual(max(len(first), len(second)), 128)
+        self.assertEqual(first, _sanitize_id(prefix + "1", "CHK"))
+
     def test_compile_freeze_bind_run_verify_export_and_revision_invalidation(self):
         policy = _load(NOTES_V2 / "policy.json")
         catalog = _load(NOTES_V2 / "catalog.json")

@@ -46,7 +46,7 @@ def _route(stage="verification"):
     )
 
 
-def _invoice_acceptance():
+def _invoice_acceptance(*, large=False):
     story = {
         "story_id": "invoice-qty-1",
         "title": "Multiply unit cents by quantity when invoicing",
@@ -80,6 +80,11 @@ def _invoice_acceptance():
         "scope_exclusions": ["Tax calculation excluded."],
         "unresolved_questions": [],
     }
+    if large:
+        plan["criteria"] = [
+            {**plan["criteria"][0], "criterion_id": f"C-{i}", "summary": "quantity in cents " * 250}
+            for i in range(3)
+        ]
     return run_acceptance_stage(
         request_id="req-acc",
         operation_id="op-acc",
@@ -126,6 +131,46 @@ def _invoice_verification_payload(parent_digest):
 
 
 class VerificationStageTests(unittest.TestCase):
+    def test_verification_partitions_whole_criteria_and_rechecks_combined_coverage(self):
+        parent = _invoice_acceptance(large=True)
+        sent = []
+
+        def model(route, messages):
+            part = json.loads(messages[1]["content"])["input"]
+            self.assertEqual(len(part["criteria"]), 1)
+            criterion_id = part["criteria"][0]["criterion_id"]
+            sent.append(criterion_id)
+            plan = _invoice_verification_payload(parent["artifact_digest"])
+            plan["checks"][0].update(check_id=f"check-{criterion_id}", criterion_ids=[criterion_id])
+            plan["boundary_obligations"] = [f"boundary-{criterion_id}"]
+            return json.dumps(plan), "fixture", {"known": False}
+
+        route = resolve_stage_route(None, "verification", env={}, invocation={
+            "provider": "local-ollama", "model": "fixture", "max_input_bytes": 8400, "max_calls": 3})
+        result = run_verification_stage(request_id="req", operation_id="op", attempt_id="att",
+                                        subject=_subject(), acceptance_output=parent,
+                                        qualified_profiles=["python-json-check/1"], route=route,
+                                        transport_fn=model, mode="mock")
+        self.assertEqual(result["status"], "completed", result["hold_reasons"])
+        self.assertEqual(sent, ["C-0", "C-1", "C-2"])
+        self.assertEqual(len(result["payload"]["checks"]), 3)
+        self.assertEqual(result["payload"]["boundary_obligations"], [f"boundary-{cid}" for cid in sent])
+        self.assertIsNone(result["route"]["execution"]["next_batch"])
+        validate_v2("stage-output", result)
+        validate_v2("verification-plan", result["payload"])
+
+    def test_check_capacity_matches_executable_plan(self):
+        parent = _invoice_acceptance()
+        plan = _invoice_verification_payload(parent["artifact_digest"])
+        plan["checks"] = [{**plan["checks"][0], "check_id": f"check-{i}"} for i in range(32)]
+        options = dict(qualified_profiles={"python-json-check/1"}, expected_parent_digest=parent["artifact_digest"])
+        validate_verification_plan(plan, parent["payload"], **options)
+        validate_v2("verification-plan", plan)
+        plan["checks"].append({**plan["checks"][0], "check_id": "overflow"})
+        with self.assertRaises(QAError) as raised:
+            validate_verification_plan(plan, parent["payload"], **options)
+        self.assertEqual(raised.exception.code, "plan_capacity_exceeded")
+
     def test_invoice_control_fails_faulty_325_exit_zero_and_passes_725(self):
         acc = _invoice_acceptance()
         vp_payload = _invoice_verification_payload(acc["artifact_digest"])

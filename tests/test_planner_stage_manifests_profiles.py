@@ -770,42 +770,76 @@ class PlannerStageManifestTests(unittest.TestCase):
                     "--out-dir", str(out_dir),
                 ]
 
-                # 1. Verification fails HTTP 500 -> acceptance already persisted, verification not persisted.
-                p1 = subprocess.run(base_cmd, capture_output=True, text=True, timeout=30)
+                # 1. HTTP 500 leaves a completed acceptance and a held verification receipt.
+                p1 = subprocess.run(base_cmd, cwd=root, capture_output=True, text=True, timeout=30)
                 self.assertEqual(p1.returncode, 2, p1.stdout + p1.stderr)
                 self.assertEqual(state["calls"], ["sensei.qa.acceptance-plan/1.0", "sensei.qa.verification-plan/1.0"])
                 acc_mf = out_dir / "stages" / "acceptance" / "stage-manifest.json"
                 ver_mf = out_dir / "stages" / "verification" / "stage-manifest.json"
                 self.assertTrue(acc_mf.is_file())
-                self.assertFalse(ver_mf.exists())
+                self.assertEqual(json.loads(ver_mf.read_bytes())["status"], "held")
                 self.assertEqual(json.loads(acc_mf.read_bytes())["status"], "completed")
-
-                # 2. HTTP failure after the provider accepted the request
-                # is not proof of no send. Resume must hold with zero calls.
+                self.assertIn("HTTP 500", json.loads(p1.stdout)["hold_reasons"][0])
                 state["calls"].clear()
                 state["fail_schema"] = None
-                p2 = subprocess.run([*base_cmd, "--resume"], capture_output=True, text=True, timeout=30)
-                self.assertEqual(p2.returncode, 2, p2.stdout + p2.stderr)
-                self.assertEqual(json.loads(p2.stdout)["code"], "planner_reconciliation_required")
+                for retry in (
+                    [*base_cmd, "--resume"],
+                    [*base_cmd[:-1], str(root / "same-operation"), "--prior-manifest",
+                     str(out_dir / "workflow-manifest.json")],
+                ):
+                    with self.subTest(retry=retry):
+                        blocked = subprocess.run(retry, cwd=root, capture_output=True, text=True, timeout=30)
+                        self.assertEqual(blocked.returncode, 2, blocked.stdout + blocked.stderr)
+                        self.assertEqual(json.loads(blocked.stdout)["code"], "incomplete_stage_requires_review")
+                        self.assertEqual(state["calls"], [])
+
+                # 2. A distinct operation cannot resume the original writer's journal (#107).
+                wrong_op = subprocess.run(
+                    [*base_cmd[:-1], str(root / "wrong-op"), "--operation-id", "reviewed-recovery",
+                     "--stage-dir", str(out_dir), "--resume"],
+                    cwd=root, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(wrong_op.returncode, 2, wrong_op.stdout + wrong_op.stderr)
+                self.assertEqual(json.loads(wrong_op.stdout)["code"], "planner_reconciliation_required")
                 self.assertEqual(state["calls"], [])
 
-                # 3. A separately authorized operation uses a distinct identity and
-                # directory. Its successful, committed checkpoints replay offline.
+                # 3. An explicit new operation in a fresh directory with --prior-manifest
+                #    reuses acceptance without repeating it, and replays offline on --resume.
+                previous_dir = out_dir
                 out_dir = root / "wf-new"
                 new_cmd = [*base_cmd[:-1], str(out_dir), "--operation-id", "op-separate-2"]
-                successful = subprocess.run(new_cmd, capture_output=True, text=True, timeout=30)
+                successful = subprocess.run(
+                    [*new_cmd, "--prior-manifest", str(previous_dir / "workflow-manifest.json")],
+                    cwd=root, capture_output=True, text=True, timeout=30,
+                )
                 self.assertEqual(successful.returncode, 0, successful.stdout + successful.stderr)
-                self.assertEqual(len(state["calls"]), 3)
+                m2 = json.loads(successful.stdout)
+                self.assertEqual(m2["reused_stages"], ["acceptance"])
+                self.assertEqual(m2["executed_stages"], ["verification", "integration"])
+                self.assertEqual(state["calls"], ["sensei.qa.verification-plan/1.0", "sensei.qa.integration-plan/1.0"])
                 state["calls"].clear()
-                p3 = subprocess.run([*new_cmd, "--resume"], capture_output=True, text=True, timeout=30)
+                p3 = subprocess.run([*new_cmd, "--resume"], cwd=root, capture_output=True, text=True, timeout=30)
                 self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
                 self.assertEqual(state["calls"], [])
                 acc_mf = out_dir / "stages" / "acceptance" / "stage-manifest.json"
 
+                # The new budget invalidates all saved profiles. Do not spend
+                # the sole call on acceptance when verification cannot run.
+                limited_dir = root / "limited"
+                limited = subprocess.run(
+                    [*base_cmd[:-1], str(limited_dir), "--operation-id", "limited",
+                     "--max-total-calls", "1", "--prior-manifest", str(out_dir / "workflow-manifest.json")],
+                    cwd=root, capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(limited.returncode, 2, limited.stdout + limited.stderr)
+                self.assertEqual(json.loads(limited.stdout)["code"], "insufficient_call_budget")
+                self.assertEqual(state["calls"], [])
+                self.assertFalse(limited_dir.exists())
+
                 # 4. planner-replay verifies standalone stage-manifest.json.
                 p4 = subprocess.run(
                     [str(cli), "planner-replay", "--artifact", str(acc_mf), "--stage", "acceptance"],
-                    capture_output=True, text=True, timeout=20,
+                    cwd=root, capture_output=True, text=True, timeout=20,
                 )
                 self.assertEqual(p4.returncode, 0, p4.stdout + p4.stderr)
                 self.assertTrue(json.loads(p4.stdout)["verified"])
@@ -813,12 +847,12 @@ class PlannerStageManifestTests(unittest.TestCase):
                 # 5. Tampered output bytes refused by both plan-workflow --resume and planner-replay.
                 acc_art = out_dir / "stages" / "acceptance" / "stage-acceptance.json"
                 acc_art.write_text('{"tampered": true}\n', encoding="utf-8")
-                p5 = subprocess.run([*new_cmd, "--resume"], capture_output=True, text=True, timeout=20)
+                p5 = subprocess.run([*new_cmd, "--resume"], cwd=root, capture_output=True, text=True, timeout=20)
                 self.assertEqual(p5.returncode, 2)
                 self.assertEqual(json.loads(p5.stdout)["code"], "digest_mismatch")
                 p6 = subprocess.run(
                     [str(cli), "planner-replay", "--artifact", str(acc_mf), "--stage", "acceptance"],
-                    capture_output=True, text=True, timeout=20,
+                    cwd=root, capture_output=True, text=True, timeout=20,
                 )
                 self.assertEqual(p6.returncode, 2)
                 self.assertEqual(json.loads(p6.stdout)["code"], "digest_mismatch")
@@ -828,13 +862,15 @@ class PlannerStageManifestTests(unittest.TestCase):
                 loose_mf.write_bytes(acc_mf.read_bytes())
                 p7 = subprocess.run(
                     [str(cli), "planner-replay", "--artifact", str(loose_mf)],
-                    capture_output=True, text=True, timeout=20,
+                    cwd=root, capture_output=True, text=True, timeout=20,
                 )
                 self.assertEqual(p7.returncode, 2)
                 self.assertEqual(json.loads(p7.stdout)["code"], "invalid_arguments")
         finally:
             server.shutdown()
             server.server_close()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
 
 
 class RuntimeProfileObservationValidationTests(unittest.TestCase):

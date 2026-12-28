@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 from typing import Any, Callable, Mapping
 
 from ..common import (
@@ -62,6 +63,7 @@ from .repository_routing import check_stage_ids
 from .routing import (
     _MODEL_RE,
     _normalize_route,
+    route_identity,
     resolve_stage_route,
     validate_planner_config,
 )
@@ -341,18 +343,6 @@ def _available_ports_before(builtin_stage: str) -> frozenset[str]:
     return frozenset(ports)
 
 
-def _route_identity(route: dict) -> dict:
-    identity = {
-        key: route.get(key)
-        for key in ("stage", "provider", "model", "base_url", "credential_env",
-                    "timeout_seconds", "max_tokens", "max_repair_attempts")
-    }
-    if route.get("request_options"):
-        identity["request_options"] = route["request_options"]
-        identity["reasoning_capability"] = route["reasoning_capability"]
-    return identity
-
-
 _ROUTE_ADMISSION_FILE = "planner-route-admission.json"
 
 
@@ -375,7 +365,7 @@ def _route_admission(resolved: dict, subject: dict, operation_id: str) -> dict:
         "operation_id": operation_id,
         "subject_sha256": normalized_sha(subject),
         "route_digests": {
-            spec["id"]: normalized_sha(_route_identity(spec["route"]))
+            spec["id"]: normalized_sha(route_identity(spec["route"]))
             for spec in resolved["stages"]
         },
     }
@@ -390,7 +380,7 @@ def _compute_stage_profile_digest(stage_spec: dict) -> str:
         "role": stage_spec["role"],
         "prompt_version": stage_spec["prompt_version"],
         "prompt_sha256": stage_spec["prompt_sha256"],
-        "route_identity": _route_identity(stage_spec["route"]),
+        "route_identity": route_identity(stage_spec["route"]),
         "reads": list(stage_spec["reads"]),
         "feeds": list(stage_spec["feeds"]),
         "optional": bool(stage_spec["optional"]),
@@ -770,7 +760,7 @@ def explain_workflow_recipe(
                     "base_url_host": s["route"]["base_url_host"],
                     "override_applied": s["route"]["override_applied"],
                     "sources": s["route"]["route_sources"],
-                    **{key: s["route"][key] for key in ("reasoning", "request_options", "reasoning_capability", "reasoning_dropped")
+                    **{key: s["route"][key] for key in ("reasoning", "request_options", "reasoning_capability", "reasoning_dropped", "budget")
                        if key in s["route"]},
                 },
             }
@@ -1685,8 +1675,172 @@ def _try_reuse_stage_checkpoint(
     return art, None
 
 
+def _check_incomplete_result(artifact: dict, operation_id: str) -> None:
+    """A new output directory does not make an uncertain attempt safe to repeat."""
+    if artifact["operation_id"] != operation_id or artifact["status"] != "hold":
+        return
+    execution = artifact["route"].get("execution", {})
+    reasons = execution.get("finish_reasons", [])
+    if (any(reason not in ("stop", "unspecified") for reason in reasons)
+            or (reasons and len(execution.get("batch_digests", [])) > 1)
+            or any(r.startswith(("deadline_exceeded:", "artifact_too_large:", "response_too_large:"))
+                   for r in artifact["hold_reasons"])):
+        sid = artifact["stage"]
+        raise QAError(f"{sid} has an incomplete provider result, inspect it before a new operation",
+                      code="incomplete_stage_requires_review", details={"stage": sid})
+
+
+def _check_incomplete_records(
+    *,
+    mode: str,
+    stage_checkpoints: dict[str, dict],
+    prior_manifest: dict | None,
+    prior_map: dict[str, dict],
+    operation_id: str,
+) -> None:
+    if mode != "live":
+        return
+    for saved in stage_checkpoints.values():
+        if saved["manifest"]["status"] == "held":
+            _check_incomplete_result(saved["artifact"], operation_id)
+    for entry in (prior_manifest or {}).get("stages", []):
+        if not isinstance(entry, dict) or entry.get("status") != "hold":
+            continue
+        sid = entry.get("id")
+        if sid not in prior_map:
+            raise QAError("missing prior hold receipt", code="incomplete_stage_requires_review")
+        previous = verify_stage_output(prior_map[sid], expected_stage=sid)
+        if previous["artifact_digest"] != entry.get("artifact_digest"):
+            raise QAError("prior hold receipt differs from the manifest", code="digest_mismatch")
+        _check_incomplete_result(previous, operation_id)
+
+
+def _stage_inputs_for(
+    spec: dict,
+    outputs: dict[str, dict],
+    *,
+    advisors: dict[str, list[str]],
+    parent: dict[str, str],
+    story_input: dict,
+    profiles: list[str],
+    policies: list[str],
+    requested_methods: list[dict] | None,
+    require_boundary_obligations: bool,
+    interface_contracts: list[dict] | None,
+    envs: list[str],
+    require_landed_scenario: bool,
+) -> tuple[str, list[str], list[dict], list[dict]]:
+    """Use the same projected inputs and parent identities for admission and execution."""
+    sid = spec["id"]
+    if not spec["builtin"]:
+        projected, _, parents, _ = _extract_port_values(
+            spec["reads"], story_input=story_input, builtin_outputs=outputs
+        )
+        key = normalized_sha({"stage_id": sid, "target_stage": spec["feed_target"],
+                              "projected_ports": projected})
+        return key, parents, [], []
+    advice, upstream = [], []
+    for aid in advisors[sid]:
+        art = outputs[aid]
+        if art["status"] == "completed" and isinstance(art.get("payload"), dict):
+            items = art["payload"]["advice_items"]
+            advice.append({"stage_id": aid, "advice_items": items})
+            upstream.append({"artifact_id": f"advice:{aid}", "artifact_digest": art["artifact_digest"],
+                             "projection_digest": normalized_sha(items)})
+        else:
+            advice.append({"stage_id": aid, "absent": True,
+                           "reason": ",".join(art.get("hold_reasons") or [art["status"]])})
+    parents = {u["artifact_digest"] for u in upstream}
+    if sid in parent:
+        parents.add(outputs[parent[sid]]["artifact_digest"])
+    key = _expected_builtin_projection_digest(
+        sid, story_input=story_input, builtin_outputs=outputs, qualified_profiles=profiles,
+        policy_constraints=policies, requested_methods=requested_methods,
+        require_boundary_obligations=require_boundary_obligations, interface_contracts=interface_contracts,
+        qualified_environments=envs, require_landed_scenario=require_landed_scenario,
+        advisory_inputs=advice,
+    )
+    return key, sorted(parents), advice, upstream
+
+
+def _lookup_stage_output(
+    spec: dict,
+    key: str,
+    parents: list[str],
+    *,
+    resume: bool,
+    norm_subject: dict,
+    stage_checkpoints: dict[str, dict],
+    prior_manifest: dict | None,
+    prior_map: dict[str, dict],
+) -> tuple[dict | None, str | None, bool]:
+    reason = None
+    if resume:
+        checkpoint, reason = _try_reuse_stage_checkpoint(
+            spec, subject=norm_subject, expected_input_sha256=key,
+            expected_parent_artifact_digests=parents, stage_checkpoints=stage_checkpoints,
+        )
+        if checkpoint is not None:
+            return checkpoint, None, True
+    previous = _try_reuse_prior(
+        spec, subject=norm_subject, expected_projected_input_digest=key,
+        prior_manifest=prior_manifest, prior_artifacts=prior_map,
+    )
+    if previous is not None and sorted({u["artifact_digest"] for u in previous["upstream"]}) == parents:
+        return previous, None, False
+    return None, reason, False
+
+
+def _plan_stage_capacity(
+    stages: list[dict],
+    *,
+    total_limit: int | None,
+    require_boundary_obligations: bool,
+    require_landed_scenario: bool,
+    stage_checkpoints: dict[str, dict],
+    prior_map: dict[str, dict],
+    advisors: dict[str, list[str]],
+    parent: dict[str, str],
+    inputs_fn: Callable[[dict, dict[str, dict]], tuple[str, list[str], list[dict], list[dict]]],
+    lookup_fn: Callable[[dict, str, list[str]], tuple[dict | None, str | None, bool]],
+) -> tuple[dict[str, dict], set[str]]:
+    # A completed status alone is not a credit. Verify the cached dependency chain
+    # before charging any call against an aggregate or blocked stage allowance.
+    mandatory = {s["id"] for s in stages if not s["optional"]}
+    if require_boundary_obligations or require_landed_scenario:
+        mandatory.add("integration")
+    reusable: dict[str, dict] = {}
+    if (stage_checkpoints or prior_map) and (total_limit is not None or any(
+        s["route"].get("budget", {}).get("effective", {}).get("max_calls") == 0 for s in stages
+    )):
+        for spec in stages:
+            sid = spec["id"]
+            if spec["builtin"]:
+                dependencies = set(advisors[sid])
+                if sid in parent:
+                    dependencies.add(parent[sid])
+            else:
+                dependencies = {p.split(".", 1)[0] for p in spec["reads"] if not p.startswith("story.")}
+            if not dependencies.issubset(reusable):
+                continue
+            key, parents, _, _ = inputs_fn(spec, reusable)
+            saved, _, _ = lookup_fn(spec, key, parents)
+            if saved is not None:
+                reusable[sid] = saved
+        if (reusable.get("verification", {}).get("payload") or {}).get("boundary_obligations"):
+            mandatory.add("integration")
+    pending = mandatory - reusable.keys()
+    blocked = [s["id"] for s in stages if s["id"] in pending
+               and s["route"].get("budget", {}).get("effective", {}).get("max_calls") == 0]
+    if blocked or (total_limit is not None and total_limit < len(pending)):
+        raise QAError("insufficient capacity for mandatory planning stages", code="insufficient_call_budget",
+                      details={"minimum_calls": len(pending), "max_total_calls": total_limit,
+                               "blocked_stages": blocked})
+    return reusable, pending
+
+
 @planner_writer
-def run_planning_workflow(
+def _run_planning_workflow_locked(
     *,
     request_id: str,
     operation_id: str,
@@ -1720,6 +1874,7 @@ def run_planning_workflow(
     """Execute `qa-default/1` + optional overlay with provenance, per-stage manifests & resume."""
     import os
 
+    started = time.monotonic()
     norm_subject = normalize_subject(subject)
     resolved = resolve_workflow_recipe(
         overlay=overlay,
@@ -1783,6 +1938,64 @@ def run_planning_workflow(
                     code="llm_route_changed",
                 )
 
+    _check_incomplete_records(
+        mode=mode,
+        stage_checkpoints=stage_checkpoints,
+        prior_manifest=prior_manifest,
+        prior_map=prior_map,
+        operation_id=operation_id,
+    )
+
+    stages = resolved["stages"]
+    controls = next((s["route"]["budget"]["effective"] for s in stages if "budget" in s["route"]), {})
+    total_limit = controls.get("max_total_calls")
+    timeout = controls.get("total_timeout_seconds")
+    workflow_deadline = started + timeout if timeout is not None else None
+    parent = {"verification": "acceptance", "integration": "verification"}
+    advisors = {sid: [s["id"] for s in stages if s.get("feed_target") == sid]
+                for sid in BUILTIN_RECIPE_STAGES}
+
+    def inputs_for(spec, outputs):
+        return _stage_inputs_for(
+            spec,
+            outputs,
+            advisors=advisors,
+            parent=parent,
+            story_input=story_input,
+            profiles=profiles,
+            policies=policies,
+            requested_methods=requested_methods,
+            require_boundary_obligations=require_boundary_obligations,
+            interface_contracts=interface_contracts,
+            envs=envs,
+            require_landed_scenario=require_landed_scenario,
+        )
+
+    def lookup(spec, key, parents):
+        return _lookup_stage_output(
+            spec,
+            key,
+            parents,
+            resume=resume,
+            norm_subject=norm_subject,
+            stage_checkpoints=stage_checkpoints,
+            prior_manifest=prior_manifest,
+            prior_map=prior_map,
+        )
+
+    reusable, pending = _plan_stage_capacity(
+        stages,
+        total_limit=total_limit,
+        require_boundary_obligations=require_boundary_obligations,
+        require_landed_scenario=require_landed_scenario,
+        stage_checkpoints=stage_checkpoints,
+        prior_map=prior_map,
+        advisors=advisors,
+        parent=parent,
+        inputs_fn=inputs_for,
+        lookup_fn=lookup,
+    )
+
     if out_path is not None and admission is not None:
         existing_admission = _read_route_admission(out_path)
         if existing_admission is None:
@@ -1796,8 +2009,6 @@ def run_planning_workflow(
     builtin_outputs: dict[str, dict] = {}
     stage_outputs: dict[str, dict] = {}
     stage_manifests: dict[str, dict] = {}
-    pending_advice: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
-    pending_upstream: dict[str, list[dict]] = {s: [] for s in BUILTIN_RECIPE_STAGES}
     manifest_stages: list[dict] = []
     total_calls = 0
     reused_stages: list[str] = []
@@ -1808,55 +2019,35 @@ def run_planning_workflow(
     overall_status = "completed"
     hold_reasons: list[str] = []
 
-    for spec in resolved["stages"]:
+    for spec in stages:
         sid = spec["id"]
+        if (builtin_outputs.get("verification", {}).get("payload") or {}).get("boundary_obligations"):
+            if "integration" not in reusable:
+                pending.add("integration")
+        pending.discard(sid)
+        route = dict(spec["route"])
+        if total_limit is not None:
+            route["_available_calls"] = max(0, total_limit - total_calls - len(pending))
+        if workflow_deadline is not None:
+            route["_workflow_deadline"] = workflow_deadline
+        spec = {**spec, "route": route}
+        inp_key, expected_parents, adv_inputs, extra_up = inputs_for(spec, stage_outputs)
+        if spec["builtin"]:
+            forced_invalidate = invalidated_builtin
+        else:
+            sources = {p.split(".", 1)[0] for p in spec["reads"] if not p.startswith("story.")}
+            forced_invalidate = bool(sources & invalidated_set)
+        if forced_invalidate:
+            art, inv_reason, from_checkpoint = None, "upstream_invalidated", False
+        else:
+            art, inv_reason, from_checkpoint = lookup(spec, inp_key, expected_parents)
+        was_reused = art is not None
+        if was_reused:
+            reused_stages.append(sid)
+        attempt = None
         if not spec["builtin"]:
-            projected_adv, upstream_refs, parent_digests, _ = _extract_port_values(
-                spec["reads"], story_input=story_input, builtin_outputs=builtin_outputs
-            )
-            inp_key = normalized_sha({
-                "stage_id": sid,
-                "target_stage": spec["feed_target"],
-                "projected_ports": projected_adv,
-            })
-            upstream_stages_read = {
-                p.split(".", 1)[0] for p in spec["reads"] if not p.startswith("story.")
-            }
-            forced_invalidate = bool(upstream_stages_read & invalidated_set)
-            art = None
-            attempt = None
-            was_reused = False
-            reused_from_checkpoint = False
-            inv_reason: str | None = "upstream_invalidated" if forced_invalidate else None
-
-            if not forced_invalidate and resume:
-                art, inv_reason = _try_reuse_stage_checkpoint(
-                    spec,
-                    subject=norm_subject,
-                    expected_input_sha256=inp_key,
-                    expected_parent_artifact_digests=parent_digests,
-                    stage_checkpoints=stage_checkpoints,
-                )
-                if art is not None:
-                    was_reused = True
-                    reused_from_checkpoint = True
-                    reused_stages.append(sid)
-
-            if art is None and not forced_invalidate and not was_reused:
-                reused_prior = _try_reuse_prior(
-                    spec,
-                    subject=norm_subject,
-                    expected_projected_input_digest=inp_key,
-                    prior_manifest=prior_manifest,
-                    prior_artifacts=prior_map,
-                )
-                if reused_prior is not None:
-                    prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
-                    if prior_parents == sorted(set(parent_digests)):
-                        art = reused_prior
-                        was_reused = True
-                        reused_stages.append(sid)
-
+            parent_digests = expected_parents
+            reused_from_checkpoint = from_checkpoint
             if art is None:
                 if inv_reason is not None:
                     invalidated_stages.append(sid)
@@ -1889,24 +2080,7 @@ def run_planning_workflow(
                 total_calls += int(art["route"]["calls"])
 
             stage_outputs[sid] = art
-            target = spec["feed_target"]
-            if art["status"] == "completed" and isinstance(art.get("payload"), dict):
-                pending_advice[target].append({
-                    "stage_id": sid,
-                    "advice_items": art["payload"]["advice_items"],
-                })
-                pending_upstream[target].append({
-                    "artifact_id": f"advice:{sid}",
-                    "artifact_digest": art["artifact_digest"],
-                    "projection_digest": normalized_sha(art["payload"]["advice_items"]),
-                })
-            elif spec["optional"]:
-                pending_advice[target].append({
-                    "stage_id": sid,
-                    "absent": True,
-                    "reason": ",".join(art.get("hold_reasons") or [art["status"]]),
-                })
-            else:
+            if not spec["optional"] and (art["status"] != "completed" or not isinstance(art.get("payload"), dict)):
                 overall_status = "hold"
                 hold_reasons.append(f"required_specialist_failed:{sid}")
 
@@ -1944,63 +2118,7 @@ def run_planning_workflow(
                 break
             continue
 
-        adv_inputs = pending_advice[sid]
-        extra_up = pending_upstream[sid]
-        expected_parents_set = {u["artifact_digest"] for u in extra_up}
-        if sid == "verification":
-            expected_parents_set.add(builtin_outputs["acceptance"]["artifact_digest"])
-        elif sid == "integration":
-            expected_parents_set.add(builtin_outputs["verification"]["artifact_digest"])
-        expected_parents = sorted(expected_parents_set)
-
-        inp_key = _expected_builtin_projection_digest(
-            sid,
-            story_input=story_input,
-            builtin_outputs=builtin_outputs,
-            qualified_profiles=profiles,
-            policy_constraints=policies,
-            requested_methods=requested_methods,
-            require_boundary_obligations=require_boundary_obligations,
-            interface_contracts=interface_contracts,
-            qualified_environments=envs,
-            require_landed_scenario=require_landed_scenario,
-            advisory_inputs=adv_inputs,
-        )
-        forced_invalidate = invalidated_builtin
-        art = None
-        attempt = None
-        was_reused = False
-        reused_from_checkpoint = False
-        inv_reason = "upstream_invalidated" if forced_invalidate else None
-
-        if not forced_invalidate and resume:
-            art, inv_reason = _try_reuse_stage_checkpoint(
-                spec,
-                subject=norm_subject,
-                expected_input_sha256=inp_key,
-                expected_parent_artifact_digests=expected_parents,
-                stage_checkpoints=stage_checkpoints,
-            )
-            if art is not None:
-                was_reused = True
-                reused_from_checkpoint = True
-                reused_stages.append(sid)
-
-        if art is None and not forced_invalidate and not was_reused:
-            reused_prior = _try_reuse_prior(
-                spec,
-                subject=norm_subject,
-                expected_projected_input_digest=inp_key,
-                prior_manifest=prior_manifest,
-                prior_artifacts=prior_map,
-            )
-            if reused_prior is not None:
-                prior_parents = sorted({u["artifact_digest"] for u in reused_prior["upstream"]})
-                if prior_parents == sorted(set(expected_parents)):
-                    art = reused_prior
-                    was_reused = True
-                    reused_stages.append(sid)
-
+        reused_from_checkpoint = from_checkpoint
         if art is None:
             if inv_reason is not None:
                 invalidated_stages.append(sid)
@@ -2137,15 +2255,152 @@ def run_planning_workflow(
     }
     manifest["manifest_sha256"] = normalized_sha(manifest)
     if out_path is not None:
+        manifest_bytes = canon(manifest)
+        if len(manifest_bytes) > CAP:
+            raise QAError("workflow manifest exceeds replay capacity", code="artifact_too_large")
         # The rooted writer already flushes the pinned parent on POSIX and
         # uses write-through publication on Windows.
-        write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), root=out_path)
+        write_atomic(str(out_path / "workflow-manifest.json"), manifest_bytes, root=out_path)
     return {
         "manifest": manifest,
         "stage_outputs": stage_outputs,
         "stage_manifests": stage_manifests,
         "invalidated_stages": invalidated_stages,
     }
+
+
+def run_planning_workflow(
+    *,
+    request_id: str,
+    operation_id: str,
+    subject: dict,
+    story_input: dict,
+    qualified_profiles: list[str] | set[str],
+    planner_config: dict | None = None,
+    shared_config: dict | None = None,
+    invocation: dict | None = None,
+    overlay: dict | None = None,
+    overlay_dir: Path | None = None,
+    overlay_sha256: str | None = None,
+    interface_contracts: list[dict] | None = None,
+    qualified_environments: list[str] | set[str] | None = None,
+    requested_methods: list[dict] | None = None,
+    policy_constraints: list[str] | None = None,
+    require_boundary_obligations: bool = False,
+    require_landed_scenario: bool = False,
+    prior_manifest: dict | None = None,
+    prior_artifacts: dict[str, dict] | None = None,
+    out_dir: str | Path | None = None,
+    stage_dir: str | Path | None = None,
+    resume: bool = False,
+    workspace_root: str | Path | None = None,
+    workspace_run_namespace: str | None = None,
+    transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
+    sanitizer: Callable[[dict], tuple[dict, dict]] | None = None,
+    require_sanitizer: bool = True,
+    mode: str = "live",
+) -> dict:
+    """Execute `qa-default/1` + optional overlay with provenance, per-stage manifests & resume."""
+    if (
+        out_dir is not None
+        and not resume
+        and stage_dir is None
+        and isinstance(operation_id, str)
+        and operation_id.strip()
+        and not os.path.lexists(out_dir)
+    ):
+        norm_subject = normalize_subject(subject)
+        resolved = resolve_workflow_recipe(
+            overlay=overlay,
+            overlay_dir=overlay_dir,
+            overlay_sha256=overlay_sha256,
+            planner_config=planner_config,
+            require_credentials=False,
+            allow_unconfigured=mode != "live",
+            shared_config=shared_config,
+            invocation=invocation,
+        )
+        prior_map = prior_artifacts or {}
+        _check_incomplete_records(
+            mode=mode,
+            stage_checkpoints={},
+            prior_manifest=prior_manifest,
+            prior_map=prior_map,
+            operation_id=operation_id,
+        )
+        stages = resolved["stages"]
+        controls = next((s["route"]["budget"]["effective"] for s in stages if "budget" in s["route"]), {})
+        total_limit = controls.get("max_total_calls")
+        profiles = sorted(set(qualified_profiles))
+        envs = sorted(set(qualified_environments or profiles))
+        policies = list(policy_constraints or [])
+        parent = {"verification": "acceptance", "integration": "verification"}
+        advisors = {sid: [s["id"] for s in stages if s.get("feed_target") == sid]
+                    for sid in BUILTIN_RECIPE_STAGES}
+        _plan_stage_capacity(
+            stages,
+            total_limit=total_limit,
+            require_boundary_obligations=require_boundary_obligations,
+            require_landed_scenario=require_landed_scenario,
+            stage_checkpoints={},
+            prior_map=prior_map,
+            advisors=advisors,
+            parent=parent,
+            inputs_fn=lambda spec, outputs: _stage_inputs_for(
+                spec,
+                outputs,
+                advisors=advisors,
+                parent=parent,
+                story_input=story_input,
+                profiles=profiles,
+                policies=policies,
+                requested_methods=requested_methods,
+                require_boundary_obligations=require_boundary_obligations,
+                interface_contracts=interface_contracts,
+                envs=envs,
+                require_landed_scenario=require_landed_scenario,
+            ),
+            lookup_fn=lambda spec, key, parents: _lookup_stage_output(
+                spec,
+                key,
+                parents,
+                resume=False,
+                norm_subject=norm_subject,
+                stage_checkpoints={},
+                prior_manifest=prior_manifest,
+                prior_map=prior_map,
+            ),
+        )
+    return _run_planning_workflow_locked(
+        request_id=request_id,
+        operation_id=operation_id,
+        subject=subject,
+        story_input=story_input,
+        qualified_profiles=qualified_profiles,
+        planner_config=planner_config,
+        shared_config=shared_config,
+        invocation=invocation,
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        overlay_sha256=overlay_sha256,
+        interface_contracts=interface_contracts,
+        qualified_environments=qualified_environments,
+        requested_methods=requested_methods,
+        policy_constraints=policy_constraints,
+        require_boundary_obligations=require_boundary_obligations,
+        require_landed_scenario=require_landed_scenario,
+        prior_manifest=prior_manifest,
+        prior_artifacts=prior_artifacts,
+        out_dir=out_dir,
+        stage_dir=stage_dir,
+        resume=resume,
+        workspace_root=workspace_root,
+        workspace_run_namespace=workspace_run_namespace,
+        transport_fn=transport_fn,
+        sanitizer=sanitizer,
+        require_sanitizer=require_sanitizer,
+        mode=mode,
+    )
 
 
 def load_prior_workflow_artifacts(manifest_path: str | Path) -> tuple[dict, dict[str, dict]]:

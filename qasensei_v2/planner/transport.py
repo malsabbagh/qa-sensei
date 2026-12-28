@@ -13,17 +13,21 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 import os
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.request
 
 from ..common import CAP, QAError, canon_no_lf, loads_strict, normalized_sha, read_regular
+from .batches import BatchPolicy, partition_input
+from .budgets import resolve_budget
 from .envelope import (
     build_stage_output,
     default_sanitization_summary,
     verify_stage_output,
 )
 from .reasoning import FIRST_PARTY_OPENAI_BASE, qualified_request_options
+from .routing import route_identity
 from .sanitizer import LocalPseudonymVault, evaluate_outbound_request, resolve_sanitizer
 
 MAX_RESPONSE_BYTES = CAP
@@ -37,9 +41,21 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+def _finish_reason(body: dict, key: str) -> str:
+    # Some existing compatible servers omit the field altogether. Explicit
+    # null, incomplete and unknown stop signals cannot attest completion.
+    if key not in body:
+        return "unspecified"
+    reason = body[key]
+    if reason in ("stop", "length", "max_tokens", "content_filter", "tool_calls",
+                  "function_call", "refusal", "incomplete", "error"):
+        return reason
+    return "incomplete"
+
+
 def _extract_ollama_response(body: dict, requested_model: str) -> tuple[str, str, dict]:
-    msg = body.get("message")
-    if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
+    msg = body.get("message") if isinstance(body, dict) else None
+    if not isinstance(msg, dict) or (msg.get("content") is not None and not isinstance(msg["content"], str)):
         raise QAError("invalid Ollama /api/chat response shape", code="invalid_provider_response")
     observed = body.get("model")
     if not isinstance(observed, str) or not observed:
@@ -54,15 +70,17 @@ def _extract_ollama_response(body: dict, requested_model: str) -> tuple[str, str
         "cost_usd": None,
         "known": known,
     }
-    return msg["content"], observed, usage
+    usage["finish_reason"] = (_finish_reason(body, "done_reason")
+                              if body.get("done", True) is True else "incomplete")
+    return msg.get("content") or "", observed, usage
 
 
 def _extract_openai_response(body: dict, requested_model: str) -> tuple[str, str, dict]:
-    choices = body.get("choices")
+    choices = body.get("choices") if isinstance(body, dict) else None
     if not isinstance(choices, list) or not choices:
         raise QAError("invalid OpenAI-compatible response shape", code="invalid_provider_response")
     msg = choices[0].get("message") if isinstance(choices[0], dict) else None
-    if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
+    if not isinstance(msg, dict) or (msg.get("content") is not None and not isinstance(msg["content"], str)):
         raise QAError("invalid OpenAI-compatible message shape", code="invalid_provider_response")
     observed = body.get("model")
     if not isinstance(observed, str) or not observed:
@@ -89,7 +107,10 @@ def _extract_openai_response(body: dict, requested_model: str) -> tuple[str, str
         "cost_usd": None,
         "known": known,
     }
-    return msg["content"], observed, usage
+    usage["finish_reason"] = _finish_reason(choices[0], "finish_reason")
+    if msg.get("refusal") or msg.get("tool_calls") or body.get("status") in ("failed", "incomplete"):
+        usage["finish_reason"] = "incomplete"
+    return msg.get("content") or "", observed, usage
 
 
 def _http_post_json(
@@ -97,8 +118,10 @@ def _http_post_json(
     payload: dict,
     *,
     headers: dict[str, str],
-    timeout_seconds: int,
+    timeout_seconds: float,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
 ) -> dict:
+    request_deadline = time.monotonic() + timeout_seconds
     raw_body = canon_no_lf(payload)
     req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
     opener = urllib.request.build_opener(_NoRedirectHandler)
@@ -111,10 +134,17 @@ def _http_post_json(
                     code="unavailable_route",
                     details={"http_status": status},
                 )
-            data = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(data) > MAX_RESPONSE_BYTES:
+            data = bytearray()
+            while len(data) <= max_response_bytes:
+                chunk = resp.read1(min(65536, max_response_bytes + 1 - len(data)))
+                if time.monotonic() >= request_deadline:
+                    raise QAError("response exceeded the request deadline", code="deadline_exceeded")
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if len(data) > max_response_bytes:
                 raise QAError(
-                    f"model response exceeded {MAX_RESPONSE_BYTES} bytes",
+                    f"model response exceeded {max_response_bytes} bytes",
                     code="response_too_large",
                 )
     except QAError:
@@ -130,7 +160,7 @@ def _http_post_json(
             f"model endpoint unreachable: {exc}",
             code="unavailable_route",
         ) from exc
-    return loads_strict(data)
+    return loads_strict(bytes(data))
 
 
 def _default_transport_call(
@@ -166,7 +196,8 @@ def _default_transport_call(
         }
         body.update(request_options)
         resp = _http_post_json(
-            url, body, headers=headers, timeout_seconds=route["timeout_seconds"]
+            url, body, headers=headers, timeout_seconds=route["timeout_seconds"],
+            max_response_bytes=route.get("budget", {}).get("effective", {}).get("max_response_bytes", MAX_RESPONSE_BYTES),
         )
         return _extract_ollama_response(resp, route["model"])
 
@@ -188,7 +219,8 @@ def _default_transport_call(
             cap_key = "max_completion_tokens" if first_party else "max_tokens"
             body[cap_key] = route["max_tokens"]
         resp = _http_post_json(
-            url, body, headers=headers, timeout_seconds=route["timeout_seconds"]
+            url, body, headers=headers, timeout_seconds=route["timeout_seconds"],
+            max_response_bytes=route.get("budget", {}).get("effective", {}).get("max_response_bytes", MAX_RESPONSE_BYTES),
         )
         return _extract_openai_response(resp, route["model"])
 
@@ -282,6 +314,18 @@ def _apply_sanitizer(
     return sanitized, summary
 
 
+def _messages(packet: dict, payload_schema: str) -> list[dict[str, str]]:
+    user = {"payload_schema": payload_schema, "input": packet["projected_input"]}
+    if packet.get("qualified_skills"):
+        user["qualified_skills"] = packet["qualified_skills"]
+    if "repair_diagnostic" in packet:
+        user["repair_diagnostic"] = packet["repair_diagnostic"]
+    return [
+        {"role": "system", "content": packet["system_prompt"]},
+        {"role": "user", "content": json.dumps(user, sort_keys=True, ensure_ascii=False)},
+    ]
+
+
 def call_stage_model(
     *,
     stage: str,
@@ -304,6 +348,7 @@ def call_stage_model(
     transport_fn: Callable[[dict, list[dict[str, str]]], tuple[str, str, dict]] | None = None,
     mode: str = "live",
     limitations: list[str] | None = None,
+    batching: BatchPolicy | None = None,
 ) -> dict:
     """Execute a stateless stage model call with bounded stage-local repair.
 
@@ -331,9 +376,31 @@ def call_stage_model(
     # or an injected transport mutating the dictionary it receives.
     route = deepcopy(route)
     sender = transport_fn or _default_transport_call
-    max_repairs = route.get("max_repair_attempts", 1)
-    if type(max_repairs) is not int or max_repairs < 0:
-        max_repairs = 0
+    budget = route.get("budget") or resolve_budget([("invocation", route)])
+    effective = budget["effective"]
+    available = min(effective["max_calls"], route.pop("_available_calls", effective["max_calls"]))
+    start = time.monotonic()
+    deadlines = [start + effective[key] for key in ("deadline_seconds", "total_timeout_seconds")
+                 if effective[key] is not None]
+    if "_workflow_deadline" in route:
+        deadlines.append(route.pop("_workflow_deadline"))
+    deadline = min(deadlines, default=float("inf"))
+    # Legacy library callers can still pass a complete raw route. Synchronize
+    # its wire fields once, before digesting it or handing it to a sender.
+    for key, field in (("max_tokens", "max_output_tokens"), ("timeout_seconds", "timeout_seconds"),
+                       ("max_repair_attempts", "max_retries")):
+        if "budget" in route and key in route and route[key] != effective[field]:
+            raise QAError(f"admitted budget disagrees with route.{key}", code="invalid_routing_config")
+        route[key] = effective[field]
+    route.setdefault("stage", stage)
+    route["budget"] = budget
+    execution = {
+        "profile_sha256": normalized_sha(route_identity(route)),
+        "budget": budget, "available_calls": available,
+        "finish_reasons": [], "packet_digests": [],
+        "batch_digests": [normalized_sha(projected_input)], "result_digests": [],
+    }
+    evidence["execution"] = execution
 
     calls = 0
     repairs = 0
@@ -354,150 +421,199 @@ def call_stage_model(
     if active_sanitizer is None and require_sanitizer:
         active_sanitizer = resolve_sanitizer(vault=task_vault)
 
-    for attempt in range(max_repairs + 1):
-        packet = {
-            "system_prompt": system_prompt,
-            "qualified_skills": skill_list,
-            "projected_input": projected_input,
-        }
-        if attempt > 0 and last_error is not None:
-            packet["repair_diagnostic"] = {
-                "attempt": attempt,
-                "validation_error": last_error,
-                "instruction": (
-                    "Return a single valid JSON object matching the required schema. "
-                    "Fix only the reported validation error."
-                ),
-            }
-
-        sanitized_packet, san_summary = _apply_sanitizer(
-            active_sanitizer, packet, required=require_sanitizer
-        )
-        san_acc = _merge_sanitization(san_acc, san_summary)
-        packet_digest = normalized_sha(sanitized_packet)
-        last_input_digest = packet_digest
-
-        user_obj: dict[str, Any] = {
-            "payload_schema": payload_schema,
-            "input": sanitized_packet["projected_input"],
-        }
-        if sanitized_packet.get("qualified_skills"):
-            user_obj["qualified_skills"] = sanitized_packet["qualified_skills"]
-        if "repair_diagnostic" in sanitized_packet:
-            user_obj["repair_diagnostic"] = sanitized_packet["repair_diagnostic"]
-
-        messages = [
-            {"role": "system", "content": str(sanitized_packet["system_prompt"])},
-            {"role": "user", "content": json.dumps(user_obj, sort_keys=True, ensure_ascii=False)},
-        ]
-
-        # Route the exact serialized outbound request through any registered
-        # authorized evaluator (e.g. Daybreak) on BOTH initial and repair calls.
-        evaluate_outbound_request(
-            {
-                "context_kind": "repair" if attempt > 0 else "initial",
-                "attempt": attempt,
-                "stage": stage,
-                "request_id": request_id,
-                "route": {
-                    "provider": route.get("provider"),
-                    "model": route.get("model"),
-                    "base_url_host": route.get("base_url_host", ""),
-                },
-                "messages": messages,
-                "sanitization": san_summary,
-                "packet_digest": packet_digest,
+    def receipt(*, payload=None, reason=None):
+        if not reason and time.monotonic() >= deadline:
+            reason = "deadline_exceeded: validation finished after the admitted deadline"
+            payload = None
+        completed = len(execution["result_digests"])
+        execution["next_batch"] = completed + 1 if completed < len(execution["batch_digests"]) else None
+        return build_stage_output(
+            stage=stage, request_id=request_id, operation_id=operation_id, attempt_id=attempt_id,
+            subject=subject, projected_input=projected_input,
+            sanitized_input_digest=last_input_digest or normalized_sha(projected_input),
+            prompt_version=prompt_version,
+            route={
+                "provider": route["provider"], "requested_model": route["model"],
+                "observed_model": observed_model, **evidence,
+                "base_url_host": route.get("base_url_host", ""),
+                "calls": calls, "repair_attempts": repairs,
+                "usage": usage_acc, "mode": mode,
             },
-            evaluator_id=route.get("outbound_evaluator_id"),
-            required=bool(route.get("require_outbound_evaluator", False)),
+            status="hold" if reason else "completed",
+            payload_schema=payload_schema, payload=payload, upstream=upstream,
+            parent_artifact_digest=parent_artifact_digest,
+            approved_methods=approved_methods, sanitization=san_acc,
+            hold_reasons=[reason] if reason else [], limitations=limitations,
         )
 
-        if attempt > 0:
-            repairs += 1
-        calls += 1
-        raw_content, obs_model, call_usage = sender(deepcopy(route), messages)
-        observed_model = obs_model if (isinstance(obs_model, str) and obs_model) else "unknown"
-        usage_acc = _merge_usage(usage_acc, call_usage)
+    # Even an empty JSON object must fit inside the selected wire envelope.
+    minimal = {"message": {"content": "{}"}}
+    if route["provider"] == "openai-compatible":
+        minimal = {"choices": [minimal]}
+    if effective["max_response_bytes"] < len(canon_no_lf(minimal)):
+        return receipt(reason="response_capacity_exceeded: max_response_bytes cannot fit a JSON response")
 
-        try:
-            parsed = loads_strict(_strip_json_fences(raw_content))
-            if not isinstance(parsed, dict):
-                raise QAError("model output must be a JSON object", code="invalid_model_output")
-            validated_payload = validator(parsed)
-            return build_stage_output(
-                stage=stage,
-                request_id=request_id,
-                operation_id=operation_id,
-                attempt_id=attempt_id,
-                subject=subject,
-                projected_input=projected_input,
-                sanitized_input_digest=last_input_digest,
-                prompt_version=prompt_version,
-                route={
-                    "provider": route["provider"],
-                    "requested_model": route["model"],
-                    "observed_model": observed_model,
-                    **evidence,
-                    "base_url_host": route.get("base_url_host", ""),
-                    "calls": calls,
-                    "repair_attempts": repairs,
-                    "usage": usage_acc if usage_acc["known"] else {
-                        "input_tokens": None,
-                        "output_tokens": None,
-                        "total_tokens": None,
-                        "cost_usd": None,
-                        "known": False,
+    def packet_for(part, extra=""):
+        return {"system_prompt": system_prompt + extra, "qualified_skills": skill_list,
+                "projected_input": part}
+
+    def fits(part, extra):
+        limit = effective["max_input_bytes"]
+        return (limit is None or
+                len(canon_no_lf(_messages(packet_for(part, extra), payload_schema)))
+                <= limit - effective["planning_headroom_bytes"])
+
+    try:
+        parts = partition_input(projected_input, batching, fits)
+    except QAError as exc:
+        return receipt(reason=f"{exc.code}: {exc}")
+    execution["batch_digests"] = [normalized_sha(part) for part in parts]
+    # A legacy repair allowance is never consent to extra initial requests.
+    initial_limit = available if "max_calls" in budget["requested"] else min(1, available)
+    if len(parts) > initial_limit:
+        return receipt(reason=f"insufficient_call_budget: {len(parts)} initial batches require explicit "
+                              f"max_calls, available {initial_limit}")
+
+    def part_prompt(index):
+        if len(parts) == 1:
+            return ""
+        if not batching.output_field:
+            return batching.prompt()
+        # Keep at least one output slot for each remaining nonempty part.
+        allowance = batching.max_parts - (len(parts) - 1 - index)
+        return batching.prompt(allowance)
+
+    def prepare(packet, repair=False):
+        sanitized, summary = _apply_sanitizer(active_sanitizer, packet, required=require_sanitizer)
+        messages = _messages(sanitized, payload_schema)
+        limit = effective["max_input_bytes"]
+        reserve = 0 if repair else effective["planning_headroom_bytes"]
+        if limit is not None and len(canon_no_lf(messages)) > limit - reserve:
+            return None
+        return messages, summary, normalized_sha(sanitized)
+
+    # Check *every* sanitized initial request before the first paid effect.
+    prepared = [prepare(packet_for(part, part_prompt(i))) for i, part in enumerate(parts)]
+    if any(item is None for item in prepared):
+        return receipt(reason="input_capacity_exceeded: sanitized message exceeds max_input_bytes")
+    # An oversized subject, methods list or coverage manifest cannot be fixed
+    # by retrying a model. Verify that receipt metadata alone can be persisted.
+    receipt(reason="capacity_preflight")
+    results = []
+    for index, part in enumerate(parts):
+        attempt = 0
+        extra = part_prompt(index)
+        if len(parts) > 1 and batching.output_field:
+            used = sum(len(p[batching.output_field]) for p in results)
+            allowance = batching.max_parts - used - (len(parts) - index - 1)
+            extra = batching.prompt(allowance)
+            if extra != part_prompt(index):
+                prepared[index] = prepare(packet_for(part, extra))
+                if prepared[index] is None:
+                    return receipt(reason="input_capacity_exceeded: sanitized batch exceeds max_input_bytes")
+        while True:
+            if attempt:
+                packet = packet_for(part, extra)
+                packet["repair_diagnostic"] = {
+                    "attempt": attempt, "validation_error": last_error,
+                    "instruction": ("Return a single valid JSON object matching the required schema. "
+                                    "Fix only the reported validation error."),
+                }
+                dispatch = prepare(packet, repair=True)
+                if dispatch is None:
+                    return receipt(reason="input_capacity_exceeded: validation repair exceeds max_input_bytes")
+            else:
+                dispatch = prepared[index]
+            messages, san_summary, packet_digest = dispatch
+            san_acc = _merge_sanitization(san_acc, san_summary)
+            last_input_digest = packet_digest
+            # Route the exact serialized outbound request through any registered
+            # authorized evaluator (e.g. Daybreak) on BOTH initial and repair calls.
+            evaluate_outbound_request(
+                {
+                    "context_kind": "repair" if attempt > 0 else "initial",
+                    "attempt": attempt,
+                    "stage": stage,
+                    "request_id": request_id,
+                    "route": {
+                        "provider": route.get("provider"),
+                        "model": route.get("model"),
+                        "base_url_host": route.get("base_url_host", ""),
                     },
-                    "mode": mode,
+                    "messages": messages,
+                    "sanitization": san_summary,
+                    "packet_digest": packet_digest,
                 },
-                status="completed",
-                payload_schema=payload_schema,
-                payload=validated_payload,
-                upstream=upstream,
-                parent_artifact_digest=parent_artifact_digest,
-                approved_methods=approved_methods,
-                sanitization=san_acc,
-                limitations=limitations,
+                evaluator_id=route.get("outbound_evaluator_id"),
+                required=bool(route.get("require_outbound_evaluator", False)),
             )
-        except QAError as exc:
-            last_error = f"{exc.code}: {exc}"
 
-    return build_stage_output(
-        stage=stage,
-        request_id=request_id,
-        operation_id=operation_id,
-        attempt_id=attempt_id,
-        subject=subject,
-        projected_input=projected_input,
-        sanitized_input_digest=last_input_digest or normalized_sha(projected_input),
-        prompt_version=prompt_version,
-        route={
-            "provider": route["provider"],
-            "requested_model": route["model"],
-            "observed_model": observed_model,
-            **evidence,
-            "base_url_host": route.get("base_url_host", ""),
-            "calls": calls,
-            "repair_attempts": repairs,
-            "usage": usage_acc if usage_acc["known"] else {
-                "input_tokens": None,
-                "output_tokens": None,
-                "total_tokens": None,
-                "cost_usd": None,
-                "known": False,
-            },
-            "mode": mode,
-        },
-        status="hold",
-        payload_schema=payload_schema,
-        payload=None,
-        upstream=upstream,
-        parent_artifact_digest=parent_artifact_digest,
-        approved_methods=approved_methods,
-        sanitization=san_acc,
-        hold_reasons=[last_error or "invalid_model_output"],
-        limitations=limitations,
-    )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return receipt(reason="deadline_exceeded: no time left for dispatch")
+            admitted = deepcopy(route)
+            admitted["timeout_seconds"] = min(remaining, effective["timeout_seconds"])
+            if attempt:
+                repairs += 1
+            calls += 1
+            execution["packet_digests"].append(packet_digest)
+            try:
+                raw_content, obs_model, call_usage = sender(admitted, messages)
+            except QAError as exc:
+                # Dispatch may have taken effect. Do not retry an outage, an
+                # invalid wire response or an unknown result as a JSON repair.
+                if exc.code not in {"unavailable_route", "invalid_provider_response", "invalid_json",
+                                    "response_too_large", "deadline_exceeded"}:
+                    raise
+                usage_acc = _merge_usage(usage_acc, {"known": False})
+                execution["finish_reasons"].append(exc.code)
+                status = exc.details.get("http_status")
+                suffix = f" (HTTP {status})" if type(status) is int else ""
+                return receipt(reason=f"{exc.code}{suffix}: provider response unavailable, no replay")
+            observed_model = obs_model if (isinstance(obs_model, str) and obs_model) else "unknown"
+            usage_acc = _merge_usage(usage_acc, call_usage)
+            reason = call_usage.get("finish_reason", "unspecified")
+            if reason in ("stop", "unspecified") and (not isinstance(raw_content, str) or not raw_content.strip()):
+                reason = "no_output"
+            execution["finish_reasons"].append(reason)
+            if time.monotonic() >= deadline:
+                return receipt(reason="deadline_exceeded: response arrived after the admitted deadline")
+            if reason not in ("stop", "unspecified"):
+                return receipt(reason=f"incomplete_provider_output: {reason}")
+            if len(raw_content.encode("utf-8")) > effective["max_response_bytes"]:
+                return receipt(reason="response_too_large: content exceeds max_response_bytes")
+
+            try:
+                parsed = loads_strict(_strip_json_fences(raw_content))
+                if not isinstance(parsed, dict):
+                    raise QAError("model output must be a JSON object", code="invalid_model_output")
+                if len(parts) > 1 and batching.validate_part:
+                    result = batching.validate_part(parsed, part)
+                    if batching.output_field and len(result[batching.output_field]) > allowance:
+                        raise QAError(f"batch exceeds remaining capacity of {allowance} {batching.output_field}",
+                                      code="plan_capacity_exceeded")
+                else:
+                    result = validator(parsed)
+            except QAError as exc:
+                last_error = f"{exc.code}: {exc}"
+                # Repairs share the stage allowance and cannot consume calls
+                # needed for subsequent complete batches.
+                if (repairs >= effective["max_retries"] or calls + len(parts) - index > available
+                        or exc.code == "plan_capacity_exceeded"):
+                    return receipt(reason=last_error)
+                attempt += 1
+                continue
+            results.append(result)
+            execution["result_digests"].append(normalized_sha(result))
+            break
+
+    if len(results) == 1:
+        return receipt(payload=results[0])
+    try:
+        merged = validator(batching.combine(results))
+    except QAError as exc:
+        return receipt(reason=f"{exc.code}: {exc}")
+    return receipt(payload=merged)
 
 
 def replay_stage_artifact(path: str, *, expected_stage: str | None = None) -> dict:

@@ -41,6 +41,20 @@ class OracleV2Tests(unittest.TestCase):
         self.app = _load("approval.json")
         self.digests = _load("digests.json")
 
+    def test_design_bytes_is_enforced_at_preview_and_freeze(self):
+        from qasensei_v2.common import canon_no_lf
+        size = max(len(canon_no_lf(obj)) for obj in (self.inv, self.draft))
+        self.pol["limits"]["design_bytes"] = size
+        self.assertTrue(oracle_preview(self.inv, self.draft, self.pol, self.cat)["valid_for_freeze"])
+        self.pol["limits"]["design_bytes"] -= 1
+        for draft in (self.draft, json.dumps(self.draft, indent=2).encode()):
+            preview = oracle_preview(self.inv, draft, self.pol, self.cat)
+            self.assertFalse(preview["valid_for_freeze"])
+            self.assertIn("design_byte_limit_exceeded", {item["code"] for item in preview["refusals"]})
+        with self.assertRaises(QAError) as raised:
+            oracle_freeze(self.inv, self.draft, self.app, self.pol, self.cat)
+        self.assertEqual(raised.exception.code, "design_byte_limit_exceeded")
+
     def test_fixture_file_digests_and_deterministic_double_freeze_without_checkout(self):
         for rel, expected in self.digests["files"].items():
             self.assertEqual(sha256_bytes((NOTES_V2 / rel).read_bytes()), expected, rel)

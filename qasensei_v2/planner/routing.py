@@ -15,7 +15,8 @@ import re
 from typing import Mapping
 from urllib.parse import urlsplit
 
-from ..common import CAP, QAError, is_int, loads_strict, read_regular
+from ..common import CAP, QAError, loads_strict, read_regular
+from .budgets import NATIVE_FIELDS, environment_controls, resolve_budget, validate_controls
 from .reasoning import (
     FIRST_PARTY_OPENAI_BASE as _FIRST_PARTY_OPENAI_BASE,
     known_first_party_model,
@@ -82,9 +83,7 @@ _ROUTE_KEYS = frozenset({
     "model",
     "base_url",
     "credential_env",
-    "timeout_seconds",
-    "max_tokens",
-    "max_repair_attempts",
+    *NATIVE_FIELDS,
     "reasoning",
     "provider_options",
     "reasoning_capabilities",
@@ -94,9 +93,6 @@ _CONFIG_KEYS = frozenset({
     "default_route",
     "stage_overrides",
 })
-_MAX_TIMEOUT_SECONDS = 300
-_MAX_REPAIR_ATTEMPTS = 3
-_MAX_TOKENS_CAP = 32768
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -179,6 +175,8 @@ def _normalize_route(route: object, path: str, *, stage: str | None = None) -> d
             code="invalid_routing_config",
             details={"unexpected_keys": extra},
         )
+    if route and set(route) <= NATIVE_FIELDS and path.startswith("stage_overrides."):
+        return validate_controls(route, path, stage=True)
     provider = route.get("provider")
     if provider not in SUPPORTED_PROVIDERS:
         raise QAError(
@@ -241,37 +239,12 @@ def _normalize_route(route: object, path: str, *, stage: str | None = None) -> d
             code="invalid_routing_config",
         )
 
-    timeout = route.get("timeout_seconds", 60)
-    if not is_int(timeout) or timeout < 1 or timeout > _MAX_TIMEOUT_SECONDS:
-        raise QAError(
-            f"{path}.timeout_seconds must be an integer in [1, {_MAX_TIMEOUT_SECONDS}]",
-            code="invalid_routing_config",
-        )
-
-    max_tokens = route.get("max_tokens", None)
-    if max_tokens is not None and (
-        not is_int(max_tokens) or max_tokens < 1 or max_tokens > _MAX_TOKENS_CAP
-    ):
-        raise QAError(
-            f"{path}.max_tokens must be an integer in [1, {_MAX_TOKENS_CAP}] or null",
-            code="invalid_routing_config",
-        )
-
-    max_repair = route.get("max_repair_attempts", 1)
-    if not is_int(max_repair) or max_repair < 0 or max_repair > _MAX_REPAIR_ATTEMPTS:
-        raise QAError(
-            f"{path}.max_repair_attempts must be an integer in [0, {_MAX_REPAIR_ATTEMPTS}]",
-            code="invalid_routing_config",
-        )
-
     normalized = {
         "provider": provider,
         "model": model,
         "base_url": base_url,
         "credential_env": cred_env,
-        "timeout_seconds": timeout,
-        "max_tokens": max_tokens,
-        "max_repair_attempts": max_repair,
+        **validate_controls(route, path, stage=path.startswith("stage_overrides.")),
     }
     if "reasoning" in route:
         normalized["reasoning"] = validate_intent(route["reasoning"], f"{path}.reasoning")
@@ -334,7 +307,7 @@ def load_planner_config(path: str) -> dict:
 
 
 def _env_pair(env: Mapping[str, str], prefix: str) -> dict:
-    pair = {}
+    pair = environment_controls(env, prefix)
     for key in ("provider", "model", "reasoning"):
         value = env.get(f"{prefix}_{key.upper()}")
         if value and value.strip():
@@ -349,6 +322,19 @@ def _route_missing(stage: str, reason: str) -> QAError:
         code="llm_route_unconfigured",
         details={"stage": stage, "reason": reason},
     )
+
+
+def route_identity(route: dict) -> dict:
+    """Stable identity shared by route admission, receipts and checkpoint reuse."""
+    identity = {
+        key: route.get(key)
+        for key in ("stage", "provider", "model", "base_url", "credential_env",
+                    "timeout_seconds", "max_tokens", "max_repair_attempts", "budget")
+    }
+    if route.get("request_options"):
+        identity["request_options"] = route["request_options"]
+        identity["reasoning_capability"] = route["reasoning_capability"]
+    return identity
 
 
 def resolve_stage_route(
@@ -425,20 +411,10 @@ def resolve_stage_route(
     if model_profile.get("provider", provider) != provider:
         raise _route_missing(stage, "missing_or_incompatible_model")
 
-    # Operational limits are native controls, not provider credentials or
-    # destinations. Keep explicit native limits when overlaying a route.
-    controls = {}
-    for source, layer in reversed(layers):
-        if source.startswith("native."):
-            controls.update({
-                key: layer[key] for key in ("timeout_seconds", "max_tokens", "max_repair_attempts")
-                if key in layer
-            })
-
+    budget = resolve_budget(layers)
+    controls = budget["effective"]
     raw = {
-        **controls,
-        **{key: value for key, value in profile.items()
-           if key not in {"reasoning", "provider_options", "reasoning_capabilities"}},
+        **{key: profile[key] for key in ("provider", "base_url", "credential_env") if key in profile},
         "model": model,
     }
     if not provider_source.startswith("native."):
@@ -479,6 +455,10 @@ def resolve_stage_route(
     parsed = urlsplit(route["base_url"])
     return {
         **route,
+        "budget": budget,
+        "timeout_seconds": controls["timeout_seconds"],
+        "max_tokens": controls["max_output_tokens"],
+        "max_repair_attempts": controls["max_retries"],
         "stage": stage,
         "override_applied": any(source != "native.tool" for source in route_sources.values()),
         "base_url_host": parsed.hostname or "",

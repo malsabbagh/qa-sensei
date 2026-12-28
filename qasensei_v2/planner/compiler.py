@@ -19,7 +19,7 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from ..common import QAError, S64, is_int, normalized_sha
+from ..common import MAX_CHECKS, MAX_CRITERIA, QAError, S64, is_int, normalized_sha
 from ..oracle import (
     ALLOWLISTED_ACTIONS,
     DRAFT_SCHEMA,
@@ -230,7 +230,9 @@ def _sanitize_id(raw: str, prefix: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._:/-]", "-", raw.strip())
     if not cleaned or not cleaned[0].isalnum():
         cleaned = f"{prefix}-{cleaned}"
-    cleaned = cleaned[:128]
+    if len(cleaned) > 128:
+        # Preserve distinct IDs with identical long prefixes.
+        cleaned = f"{cleaned[:95]}-{normalized_sha(raw)[:32]}"
     if not _SAFE_ID_RE.fullmatch(cleaned):
         return f"{prefix}-{normalized_sha({'raw': raw})[:12]}"
     return cleaned
@@ -336,6 +338,9 @@ def compile_plans_to_native(
 
     acc_payload = acc["payload"]
     ver_payload = ver["payload"]
+    if len(acc_payload.get("criteria", [])) > MAX_CRITERIA or len(ver_payload.get("checks", [])) > MAX_CHECKS:
+        raise QAError(f"planner input exceeds {MAX_CRITERIA} criteria or {MAX_CHECKS} checks",
+                      code="plan_capacity_exceeded")
     if acc_payload["story_id"] != ver_payload["story_id"]:
         raise QAError("cross-plan story_id mismatch between acceptance and verification", code="cross_plan_swap")
 
@@ -665,6 +670,8 @@ def compile_plans_to_native(
 
     obl_id = obligation_id or _sanitize_id(f"OBL-{story_id}-{stage}", "OBL")
     primary_check_ids = sorted(set(all_check_ids) - set(landed_check_ids)) if landed_check_ids else sorted(all_check_ids)
+    if max(len(primary_check_ids), len(landed_check_ids)) > MAX_CHECKS:
+        raise QAError(f"compiled obligation exceeds {MAX_CHECKS} checks", code="plan_capacity_exceeded")
     primary_required_ids = sorted(set(required_check_ids) - set(landed_check_ids)) if landed_check_ids else sorted(required_check_ids)
     obligations = [{
         "obligation_id": obl_id,

@@ -153,6 +153,20 @@ def _valid_int_plan(story_id, parent_digest, *, profile="container-service/1"):
 
 
 class IntegrationStageTests(unittest.TestCase):
+    def test_combined_primary_capacity_and_separate_landed_capacity(self):
+        _, ver = _upstream_ver("restart", ["durable_store_after_restart"])
+        plan = _valid_int_plan("restart", ver["artifact_digest"])
+        payload = deepcopy(ver["payload"])
+        payload["checks"] = [{**payload["checks"][0], "check_id": f"check-{i}"} for i in range(32)]
+        options = dict(expected_parent_digest=ver["artifact_digest"],
+                       qualified_environments={"container-service/1"})
+        with self.assertRaises(QAError) as error:
+            validate_integration_plan(plan, payload, **options)
+        self.assertEqual(error.exception.code, "plan_capacity_exceeded")
+        plan["stage_scope"] = "landed"
+        plan["scenarios"][0]["stage"] = "landed"
+        self.assertEqual(validate_integration_plan(plan, payload, **options), plan)
+
     def test_each_declared_phase_must_supply_its_own_observations(self):
         _, ver = _upstream_ver("restart", ["durable_store_after_restart"])
         plan = _valid_int_plan("restart", ver["artifact_digest"])

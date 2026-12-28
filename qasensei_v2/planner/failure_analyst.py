@@ -1,6 +1,6 @@
 """Read-only, advisory-only post-verification Failure Analyst (`FailureExplanation/v1`, #61).
 
-Consumes ONLY failed/incomplete criterion IDs, bounded sanitized expected/observed
+Consumes ONLY failed/incomplete criterion IDs, whole sanitized expected/observed
 fields (NO full log dumps), qualified environment state, and verified evidence refs.
 - Never reruns tests, patches product code, alters plans, suppresses findings,
   or upgrades a native verdict.
@@ -14,7 +14,8 @@ from copy import deepcopy
 from typing import Callable
 
 from ..common import QAError, normalized_sha
-from .envelope import STAGE_INPUT_SCHEMAS, build_stage_input
+from .batches import BatchPolicy
+from .envelope import STAGE_INPUT_SCHEMAS, bind_failure_context, build_stage_input
 from .transport import call_stage_model
 
 FAILURE_EXPLANATION_SCHEMA = "sensei.qa.failure-explanation/1.0"
@@ -30,14 +31,10 @@ FAILURE_CATEGORIES = (
     "indeterminate",
 )
 
-_MAX_EXCERPT_CHARS = 512
-_MAX_EXCERPT_DEPTH = 4
-_MAX_KEY_CHARS = 128
-
 SYSTEM_PROMPT = (
     "You are the read-only QA Failure Analyst. "
     "You explain verified QA failures strictly from the provided failed/incomplete criteria, "
-    "bounded expected/observed excerpts, environment state, and verified evidence references. "
+    "whole expected/observed values, environment state, and verified evidence references. "
     "You CANNOT rerun tests, patch code, waive criteria, or upgrade any verdict. "
     "Emit ONLY a single valid JSON object (no markdown prose) matching exact closed schema "
     "sensei.qa.failure-explanation/1.0 with these EXACT keys: "
@@ -54,26 +51,8 @@ SYSTEM_PROMPT = (
 )
 
 
-def _bound_excerpt(value: object, *, _depth: int = 0) -> object:
-    if _depth >= _MAX_EXCERPT_DEPTH:
-        return "...[depth-truncated]"
-    if value is None or isinstance(value, (bool, int, float)):
-        return value
-    if isinstance(value, str):
-        return value[:_MAX_EXCERPT_CHARS] + "...[truncated]" if len(value) > _MAX_EXCERPT_CHARS else value
-    if isinstance(value, dict):
-        return {
-            str(k)[:_MAX_KEY_CHARS]: _bound_excerpt(v, _depth=_depth + 1)
-            for k, v in list(value.items())[:16]
-        }
-    if isinstance(value, list):
-        return [_bound_excerpt(x, _depth=_depth + 1) for x in value[:16]]
-    s = str(value)
-    return s[:_MAX_EXCERPT_CHARS] + "...[truncated]" if len(s) > _MAX_EXCERPT_CHARS else s
-
-
 def extract_failure_projection(export_obj: dict, *, environment_state: dict | None = None) -> tuple[dict, set[str]]:
-    """Build bounded read-only projection containing ONLY failed/incomplete items & refs."""
+    """Build a read-only projection containing ONLY failed/incomplete items & refs."""
     if not isinstance(export_obj, dict):
         raise QAError("export object must be a JSON object", code="invalid_input")
     verdict = export_obj.get("verdict")
@@ -90,10 +69,10 @@ def extract_failure_projection(export_obj: dict, *, environment_state: dict | No
             failed_checks.append({
                 "check_id": cid,
                 "status": status,
-                "reason": _bound_excerpt(chk.get("reason")),
+                "reason": deepcopy(chk.get("reason")),
                 "criterion_ids": list(chk.get("criterion_ids") or []),
-                "expected": _bound_excerpt(chk.get("expected")),
-                "observed": _bound_excerpt(chk.get("observed")),
+                "expected": deepcopy(chk.get("expected")),
+                "observed": deepcopy(chk.get("observed")),
             })
     failed_criteria = []
     for crit in export_obj.get("criteria") or []:
@@ -117,7 +96,7 @@ def extract_failure_projection(export_obj: dict, *, environment_state: dict | No
         "cleanup_status": export_obj.get("cleanup_status", "unknown"),
         "failed_criteria": failed_criteria,
         "failed_checks": failed_checks,
-        "environment_state": _bound_excerpt(environment_state or {}),
+        "environment_state": deepcopy(environment_state or {}),
         "available_evidence_refs": sorted(valid_refs),
     }
     return projection, valid_refs
@@ -165,6 +144,18 @@ def validate_failure_explanation(
         if not isinstance(explanation.get(field), str) or not explanation[field].strip():
             raise QAError(f"{field} must be a nonempty string", code="invalid_failure_explanation")
     return deepcopy(explanation)
+
+
+def _combine_explanations(parts: list[dict]) -> dict:
+    categories = {part["category"] for part in parts}
+    return {
+        **parts[0],
+        "category": parts[0]["category"] if len(categories) == 1 else "indeterminate",
+        "evidence_refs": sorted({ref for part in parts for ref in part["evidence_refs"]}),
+        "hypotheses": [h for part in parts for h in part["hypotheses"]],
+        **{field: "\n".join(dict.fromkeys(p[field] for p in parts))
+           for field in ("observed_failure", "uncertainty", "next_action", "owner")},
+    }
 
 
 def run_failure_analyst(
@@ -217,6 +208,10 @@ def run_failure_analyst(
             payload_schema=FAILURE_EXPLANATION_SCHEMA,
             prompt_version=FAILURE_PROMPT_VERSION,
             validator=_validator,
+            batching=BatchPolicy(
+                ("failed_checks", "failed_criteria"), _combine_explanations,
+                instructions=" Analyze only the failure records in this batch. Retain the native verdict.",
+            ),
             sanitizer=sanitizer,
             require_sanitizer=require_sanitizer,
             transport_fn=transport_fn,
@@ -248,10 +243,4 @@ def run_failure_analyst(
             "export_digest": normalized_sha(native_snapshot),
         }
 
-    return {
-        **out,
-        "advisory_only": True,
-        "verdict_mutated": False,
-        "native_verdict": native_verdict,
-        "export_digest": normalized_sha(native_snapshot),
-    }
+    return bind_failure_context(out, native_verdict, normalized_sha(native_snapshot))

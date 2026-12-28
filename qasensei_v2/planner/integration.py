@@ -15,7 +15,7 @@ from copy import deepcopy
 import re
 from typing import Callable
 
-from ..common import QAError, normalized_sha
+from ..common import MAX_CHECKS, QAError, normalized_sha
 from .envelope import (
     STAGE_INPUT_SCHEMAS,
     build_stage_input,
@@ -89,6 +89,7 @@ _CTRL_KEYS = frozenset({
 
 SYSTEM_PROMPT = (
     "You are the independent QA Integration Designer. "
+    "Respect scenario_capacity for each phase. "
     "From selected boundary obligations, criteria, interface contracts, and qualified environments, "
     "emit ONLY a single valid JSON object (no markdown prose) matching exact closed schema "
     "sensei.qa.integration-plan/1.0 with these EXACT top-level keys: "
@@ -347,6 +348,12 @@ def validate_integration_plan(
             )
         remaining.setdefault(sc["stage"], set(selected)).difference_update(assigned)
 
+    primary = len(verification_payload.get("checks", [])) + sum(sc["stage"] == "pre_merge" for sc in scenarios)
+    landed = sum(sc["stage"] == "landed" for sc in scenarios)
+    if max(primary, landed) > MAX_CHECKS:
+        raise QAError(f"compiled checks exceed {MAX_CHECKS} per obligation (primary={primary}, landed={landed})",
+                      code="plan_capacity_exceeded")
+
     if require_landed_scenario:
         absent = {"pre_merge", "landed"}.difference(remaining)
         if absent:
@@ -392,6 +399,10 @@ def run_integration_stage(
     )
     ver_payload = parent["payload"]
     obligations = ver_payload.get("boundary_obligations") or []
+    primary_slots = MAX_CHECKS - len(ver_payload.get("checks", []))
+    if primary_slots < 0 or (obligations and require_landed_scenario and primary_slots < 1):
+        raise QAError(f"verification leaves {primary_slots} primary slots for required integration",
+                      code="plan_capacity_exceeded")
     env_set = set(qualified_environments)
     eff_prompt = system_prompt_override or SYSTEM_PROMPT
     eff_prompt_ver = prompt_version_override or INTEGRATION_PROMPT_VERSION
@@ -463,6 +474,7 @@ def run_integration_stage(
         "parent_artifact_digest": parent["artifact_digest"],
         "boundary_obligations": list(obligations),
         "checks": ver_payload["checks"],
+        "scenario_capacity": {"pre_merge": primary_slots, "landed": MAX_CHECKS},
         "interface_contracts": interface_contracts,
         "qualified_environments": sorted(env_set),
     }
@@ -470,6 +482,7 @@ def run_integration_stage(
         "story_id",
         "parent_artifact_digest",
         "boundary_obligations",
+        "scenario_capacity",
         "checks.*.check_id",
         "checks.*.criterion_ids",
         "checks.*.profile",
