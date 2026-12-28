@@ -90,8 +90,11 @@ def _parent(root, path, *, create=False):
 
 
 @contextmanager
-def _open_record(path, root, *, lock=False):
+def _open_record(path, root, *, admit_lock=None):
     with _parent(root, path) as (directory, origin):
+        lock = admit_lock is not None
+        if lock:
+            admit_lock(origin)
         try:
             before = _checked(path)
         except FileNotFoundError:
@@ -121,11 +124,14 @@ def read_planner_record(path, *, root, limit=CAP):
 
 
 @contextmanager
-def writer_lock(root):
-    with _open_record(root / ".qa-planner-writer.lock", root, lock=True) as (fd, origin):
+def writer_lock(root, *, admit):
+    with _open_record(root / ".qa-planner-writer.lock", root, admit_lock=admit) as (fd, origin):
         try:
             if os.name == "nt":
                 import msvcrt
+                # Windows permits a range past EOF. All writers select byte
+                # zero without modifying or extending a competing lock file.
+                os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
@@ -139,10 +145,11 @@ def writer_lock(root):
                           code="concurrent_writer_conflict") from exc
         token = _locked_roots.set((*_locked_roots.get(), (root, origin)))
         try:
-            yield origin
+            yield
         finally:
             _locked_roots.reset(token)
             if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             # POSIX flock follows the open file description until close.
 

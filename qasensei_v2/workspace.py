@@ -1559,7 +1559,7 @@ def _check_planner_event_prefix(conn: sqlite3.Connection, rdir: Path, next_seque
 
 
 def _ensure_planner_event_line(rdir: Path, event_doc: dict[str, Any]) -> None:
-    """Finish publication of one exact planner event without appending it twice."""
+    """Finish one event under the caller's workspace writer lock, held through append."""
     expected = canon(event_doc)
     seq = event_doc["native_sequence"]
     last = -1

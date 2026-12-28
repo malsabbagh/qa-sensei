@@ -40,6 +40,35 @@ def _cli():
 
 
 class ExplicitRouteTests(unittest.TestCase):
+    def test_empty_writer_lock_excludes_a_second_process_until_release(self):
+        from qasensei_v2.planner import attempts
+
+        probe = """
+import sys
+from pathlib import Path
+from qasensei_v2.common import QAError
+from qasensei_v2.planner import attempts
+root = Path(sys.argv[1])
+try:
+    with attempts._writer(root, attempts._owner_digest(root)):
+        print("acquired")
+except QAError as exc:
+    print(exc.code)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            lock = root / ".qa-planner-writer.lock"
+            lock.touch()
+
+            def probe_writer():
+                return subprocess.run([sys.executable, "-c", probe, str(root)], check=True,
+                                      capture_output=True, text=True, timeout=15).stdout.strip()
+
+            with attempts._writer(root, attempts._owner_digest(root)):
+                self.assertEqual(lock.stat().st_size, 0)
+                self.assertEqual(probe_writer(), "concurrent_writer_conflict")
+            self.assertEqual(probe_writer(), "acquired")
+
     def test_installed_planner_writer_is_exclusive_and_released_on_failure(self):
         from qasensei_v2.planner import attempts
 

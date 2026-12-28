@@ -149,7 +149,82 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertEqual(held.exception.details["reason"], "original_run_directory_unavailable")
             self.assertFalse((root / attempts.RUN_FILE).exists())
             self.assertFalse((root / "planner-route-admission.json").exists())
+            self.assertEqual(list(root.iterdir()), [])
             self.assertEqual(calls, [])
+
+    @unittest.skipIf(os.name == "nt", "Windows uses write-through publication")
+    def test_directory_sync_stops_at_the_run_parent(self):
+        root = Path("work/run")
+        path = root / "stages/acceptance/attempts"
+        synced = []
+        with patch.object(attempts, "_sync_directory", synced.append):
+            attempts._sync_run_ancestry(root, root)
+            self.assertEqual(synced, [root, root.parent])
+            synced.clear()
+            attempts._sync_run_ancestry(path, root)
+            self.assertEqual(synced, [path, path.parent, root / "stages", root, root.parent])
+            synced.clear()
+            with self.assertRaises(QAError):
+                attempts._sync_run_ancestry(root.with_name("unrelated"), root)
+            self.assertEqual(synced, [])
+
+    def test_retargeted_parent_cannot_receive_even_the_writer_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            source = Path(td).resolve() / "source"
+            other = source.with_name("other")
+            source.mkdir()
+            (other / "run").mkdir(parents=True)
+            resolve = Path.resolve
+
+            def retarget(path, *args, **kwargs):
+                return other if path == source else resolve(path, *args, **kwargs)
+
+            calls = []
+            with patch.object(Path, "resolve", retarget), self.assertRaises(QAError) as held:
+                _run(source / "run", _fake_transport(calls))
+            self.assertEqual(held.exception.details["reason"], "original_run_directory_unavailable")
+            self.assertEqual(list((other / "run").iterdir()), [])
+            self.assertEqual(calls, [])
+
+    def test_interrupted_intent_publication_requires_reconciliation_on_reentry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "run"
+            calls = []
+            before_send = attempts.StageAttempt.before_send
+
+            def interrupted(attempt):
+                # Simulate losing control after publication but before setting started.
+                attempt._write(attempt.intent, replace=False)
+                frozen = attempt.path.read_bytes()
+                try:
+                    before_send(attempt)
+                finally:
+                    self.assertEqual(attempt.path.read_bytes(), frozen)
+
+            with patch.object(attempts.StageAttempt, "before_send", interrupted), self.assertRaises(QAError) as held:
+                _run(root, _fake_transport(calls))
+            self.assertEqual(held.exception.code, "planner_reconciliation_required")
+            self.assertEqual(held.exception.details["reason"], "intent_write_conflict")
+            with self.assertRaises(QAError) as resumed:
+                _run(root, _fake_transport(calls), resume=True)
+            self.assertEqual(resumed.exception.details["reason"], "dispatch_outcome_unknown")
+            self.assertEqual(calls, [])
+
+    def test_incomplete_exclusive_publication_never_authorizes_a_replay(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "run"
+            _run(root, _fake_transport([]))
+            record, previous = attempts.latest_attempt(root, "acceptance")
+            temp = record.with_name(".tmp-" + "a" * 32)
+            os.link(record, temp)
+            calls = []
+            with self.assertRaises(QAError) as held:
+                _run(root, _fake_transport(calls), resume=True)
+            self.assertEqual(held.exception.code, "planner_reconciliation_required")
+            self.assertEqual(calls, [])
+            self.assertTrue(temp.samefile(record))
+            temp.unlink()  # Simulate the original writer completing its publication.
+            self.assertEqual(attempts.latest_attempt(root, "acceptance"), (record, previous))
 
     def test_recovery_inputs_require_private_files_before_decoding(self):
         for target in ("planner-route-admission.json", "stages/acceptance/stage-manifest.json",

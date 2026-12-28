@@ -33,7 +33,7 @@ def reconciliation_required(stage_id, reason, *, attempt_id=None):
 def _sync_directory(path):
     # Unlike the best-effort sync for projections, loss of the authoritative
     # directory entry must prevent sending a request.
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
@@ -44,11 +44,14 @@ def _sync_run_ancestry(path, root):
     if os.name == "nt":
         # record_io flushes the file and performs a write-through publication.
         return
-    while True:
+    # Bound the sync to this record's lexical ancestry, including the
+    # directory entry for the run itself. Never walk past its parent.
+    if not path.is_relative_to(root) or ".." in path.parts:
+        raise QAError("Invalid planner sync path.", code="unsafe_path")
+    for _ in range(len(path.parts) - len(root.parts) + 1):
         _sync_directory(path)
-        if path == root.parent:
-            return
         path = path.parent
+    _sync_directory(root.parent)
 
 
 @dataclass(frozen=True)
@@ -65,11 +68,12 @@ _admission = ContextVar("planner_writer_admission", default=None)
 
 @contextmanager
 def _writer(root, owner):
-    with writer_lock(root) as locked:
-        # Compare the pinned root of the lock with the original admission
-        # before trusting a marker or publishing one into this directory.
+    def admit(locked):
+        # Verify the opened directory before even creating its lock file.
         if _owner_digest(root, locked) != owner:
             raise reconciliation_required(None, "original_run_directory_unavailable")
+
+    with writer_lock(root, admit=admit):
         try:
             stages = (root / "stages").lstat()
         except FileNotFoundError:
@@ -184,6 +188,8 @@ def latest_attempt(root, stage_id):
     )
     for number, path in enumerate(paths, 1):
         info = path.lstat()
+        # A publication interrupted between link and unlink can leave a
+        # second name. Never trust or remove it on behalf of another writer.
         if path.name != f"{number:08}.json" or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise reconciliation_required(stage_id, "invalid_attempt_history")
     if not paths:
@@ -281,6 +287,12 @@ class StageAttempt:
             writer = write_atomic if replace else write_exclusive
             writer(str(self.path), data, root=self.root)
             _sync_run_ancestry(self.path.parent, self.root)
+        except QAError as exc:
+            if exc.code != "output_exists" or body["status"] != "dispatch_intent":
+                raise
+            # A matching intent still cannot prove that no request was sent.
+            raise reconciliation_required(body["binding"]["stage_id"], "intent_write_conflict",
+                                          attempt_id=self.attempt_id) from exc
         except FileNotFoundError as exc:
             raise reconciliation_required(body["binding"]["stage_id"], "original_run_directory_unavailable",
                                           attempt_id=self.attempt_id) from exc
