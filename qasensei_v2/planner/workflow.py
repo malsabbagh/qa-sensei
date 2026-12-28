@@ -27,7 +27,6 @@ from ..common import (
     QAError,
     S64,
     canon,
-    fsync_dir,
     loads_strict,
     normalized_sha,
     now_iso,
@@ -2132,8 +2131,9 @@ def run_planning_workflow(
     }
     manifest["manifest_sha256"] = normalized_sha(manifest)
     if out_path is not None:
+        # The rooted writer already flushes the pinned parent on POSIX and
+        # uses write-through publication on Windows.
         write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), root=out_path)
-        fsync_dir(str(out_path))
     return {
         "manifest": manifest,
         "stage_outputs": stage_outputs,

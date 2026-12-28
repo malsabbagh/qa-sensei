@@ -576,6 +576,14 @@ holds rather than inferring that no prior send occurred. Workspace pins and
 events are projections of the native outcome and are reconciled without
 reappending the same event. The local writer is not a cross-host lease.
 
+Start a new operation with an absent output path. An existing directory,
+even an empty one, returns `output_exists`. If recovery reports a linked
+or replaced projection, stop all writers and preserve the original directory
+and its attempt records. Check the run identity and the completed outcome
+before using a verified copy as `--stage-dir` with `--resume` and a fresh
+`--out-dir`. Never delete a link or an intent to force a retry. An uncertain
+send still requires reconciliation with the original provider record.
+
 
 ### Installed `#83` live qualification receipt (`ledger-cli-v2`, `installed-package/1`)
 

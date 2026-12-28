@@ -306,6 +306,55 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertTrue((detached / attempts.RUN_FILE).is_file())
             self.assertEqual(list(root.iterdir()), [])
 
+    @unittest.skipIf(os.name == "nt", "Windows pins the writer directory against rename")
+    def test_aggregate_does_not_reopen_a_different_directory_to_flush_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / "run"
+            publish, sync = workflow.write_atomic, os.fsync
+            replacement = None
+            redirected = []
+
+            def swap_after_publication(path, data, **kwargs):
+                nonlocal replacement
+                publish(path, data, **kwargs)
+                if Path(path).name == "workflow-manifest.json":
+                    root.rename(root.with_name("published"))
+                    root.mkdir()
+                    replacement = root.stat()
+
+            def record_sync(fd):
+                if replacement is not None and os.path.samestat(os.fstat(fd), replacement):
+                    redirected.append(fd)
+                sync(fd)
+
+            with patch.object(workflow, "write_atomic", swap_after_publication), patch.object(os, "fsync", record_sync):
+                with self.assertRaises(QAError):
+                    _run(root, _fake_transport([]))
+            self.assertIsNotNone(replacement)
+            self.assertEqual(redirected, [])
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_windows_move_leaves_a_reused_staging_name_untouched(self):
+        from contextlib import nullcontext
+
+        for replace in (False, True):
+            with self.subTest(replace=replace), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                path = root / "record.json"
+                reused = []
+
+                def move(temp, target, overwrite):
+                    self.assertEqual(overwrite, replace)
+                    os.replace(temp, target)
+                    temp.write_bytes(b"next writer")
+                    reused.append(temp)
+
+                with patch.object(record_io, "_parent", return_value=nullcontext((None, None))), \
+                        patch.object(record_io, "_publish_windows", move):
+                    record_io._publish(path, b"published", mode=0o600, root=root, replace=replace)
+                self.assertEqual(path.read_bytes(), b"published")
+                self.assertEqual(reused[0].read_bytes(), b"next writer")
+
     def test_first_windows_attempt_keeps_each_parent_pinned_while_creating_children(self):
         from types import SimpleNamespace
 
@@ -396,6 +445,27 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                         self.assertEqual(self._calls(path), [ACCEPTANCE, VERIFICATION, INTEGRATION])
                         if expected_before:
                             self.assertIn("acceptance", output["reused_stages"])
+
+    def test_fresh_operation_does_not_adopt_an_existing_output(self):
+        for kind in ("empty", "unrelated", "link"):
+            if kind == "link" and os.name == "nt":
+                continue  # Creating a directory symlink may require Windows privileges.
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve() / "run"
+                target = root.with_name("other") if kind == "link" else root
+                target.mkdir()
+                if kind == "link":
+                    root.symlink_to(target, target_is_directory=True)
+                if kind == "unrelated":
+                    (root / "keep").write_bytes(b"unrelated")
+                calls = []
+                with self.assertRaises(QAError) as refused:
+                    _run(root, _fake_transport(calls))
+                self.assertEqual(refused.exception.code, "output_exists")
+                self.assertEqual(calls, [])
+                self.assertEqual(root.is_symlink(), kind == "link")
+                self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()},
+                                 {"keep": b"unrelated"} if kind == "unrelated" else {})
 
     def test_run_directory_with_no_stages_is_a_safe_presend_resume(self):
         with tempfile.TemporaryDirectory() as td:

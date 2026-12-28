@@ -178,6 +178,7 @@ def _publish(path, data, *, mode, root, replace):
         temp = path.with_name(name) if directory is None else name
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
         fd = os.open(temp, flags, mode, dir_fd=directory)
+        moved = False
         try:
             try:
                 write_all(fd, data)
@@ -186,17 +187,23 @@ def _publish(path, data, *, mode, root, replace):
                 os.close(fd)
             if directory is None:
                 _publish_windows(temp, path, replace)
+                moved = True
             elif replace:
                 os.replace(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+                moved = True
             else:
                 os.link(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
         except FileExistsError as exc:
             raise QAError("Planner output already exists.", code="output_exists") from exc
         finally:
-            try:
-                os.unlink(temp, dir_fd=directory)
-            except FileNotFoundError:
-                pass
+            # A successful rename consumed our name. An entry which later
+            # appears there belongs to someone else. Only a link or a failed
+            # publication leaves the original staging name to clean up.
+            if not moved:
+                try:
+                    os.unlink(temp, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
         if directory is not None:
             os.fsync(directory)
 

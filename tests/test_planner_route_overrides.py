@@ -40,6 +40,21 @@ def _cli():
 
 
 class ExplicitRouteTests(unittest.TestCase):
+    def test_installed_planner_reader_rejects_a_second_file_link(self):
+        from qasensei_v2.planner.record_io import read_planner_record
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            record = root / "history.json"
+            record.write_bytes(b"{}")
+            self.assertEqual(read_planner_record(record, root=root), b"{}")
+            os.link(record, root / "second-name")
+            with record.open("rb") as stream:
+                self.assertEqual(os.fstat(stream.fileno()).st_nlink, 2)
+            with self.assertRaises(QAError) as held:
+                read_planner_record(record, root=root)
+            self.assertEqual(held.exception.code, "unsafe_path")
+
     def test_empty_writer_lock_excludes_a_second_process_until_release(self):
         from qasensei_v2.planner import attempts
 
