@@ -40,6 +40,21 @@ def _cli():
 
 
 class ExplicitRouteTests(unittest.TestCase):
+    def test_installed_planner_writer_is_exclusive_and_released_on_failure(self):
+        from qasensei_v2.planner import attempts
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            owner = attempts._owner_digest(root)
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                with attempts._writer(root, owner):
+                    with self.assertRaises(QAError) as conflict, attempts._writer(root, owner):
+                        self.fail("second writer admitted")
+                    self.assertEqual(conflict.exception.code, "concurrent_writer_conflict")
+                    raise RuntimeError("interrupted")
+            with attempts._writer(root, owner):
+                self.assertEqual(attempts._admission.get().owner, owner)
+
     def test_precedence_stack_and_unset_restoration(self):
         env = {
             "SENSEI_MODEL": "global-env",

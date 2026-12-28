@@ -35,9 +35,8 @@ from ..common import (
     read_regular,
     safe_rel,
     sha256_bytes,
-    write_atomic,
-    write_exclusive,
 )
+from .record_io import read_planner_record, write_atomic, write_exclusive
 from .acceptance import (
     ACCEPTANCE_PROMPT_VERSION,
     SYSTEM_PROMPT as ACCEPTANCE_SYSTEM_PROMPT,
@@ -45,7 +44,7 @@ from .acceptance import (
 )
 from .attempts import (
     RUN_FILE, StageAttempt, is_native_run, latest_attempt, outcome_matches_attempt, planner_writer,
-    read_planner_record, reconciliation_required,
+    reconciliation_required,
 )
 from .envelope import (
     GENERIC_STAGE_INPUT_SCHEMA,
@@ -1115,22 +1114,6 @@ def _stage_manifest_status(stage_spec: dict, envelope_status: str) -> str:
     return "held"
 
 
-def _mkdir_p_0700(path: Path) -> None:
-    if path.is_symlink():
-        raise QAError(f"symlink directory refused: {path}", code="symlink_rejected")
-    if path.exists():
-        if not path.is_dir():
-            raise QAError(f"expected directory path: {path}", code="unsafe_path")
-        return
-    path.mkdir(parents=True, mode=0o700)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
-    if path.parent.is_dir():
-        fsync_dir(str(path.parent))
-
-
 def build_stage_manifest(
     *,
     stage_spec: dict,
@@ -1436,14 +1419,11 @@ def _persist_stage_manifest_and_artifact(
                                           attempt_id=attempt.attempt_id)
         attempt.complete(art, mf_obj)
     try:
-        directory = check_path_no_symlink(str(out_path), mf_path.parent.relative_to(out_path).as_posix())
-        _mkdir_p_0700(Path(directory))
+        existing = _read_stage_projection_bytes(out_path, sid)
         for name, path in _stage_projections(out_path, sid).items():
             content = canon(mf_obj) if name == "manifest" else art_bytes
-            safe_path = check_path_no_symlink(str(out_path), path.relative_to(out_path).as_posix())
-            if not os.path.lexists(safe_path) or read_planner_record(Path(safe_path)) != content:
-                write_atomic(safe_path, content, mode=0o600)
-        fsync_dir(str(mf_path.parent))
+            if existing.get(name) != content:
+                write_atomic(str(path), content, root=out_path)
     except (OSError, QAError) as exc:
         # Publication trouble cannot revoke the already committed provider
         # outcome. Keep the native record and expose deliberate reconciliation.
@@ -1473,7 +1453,7 @@ def _stage_projections(root, stage_id):
 
 def _read_stage_projection_bytes(root, stage_id):
     return {
-        key: read_planner_record(Path(check_path_no_symlink(str(root), path.relative_to(root).as_posix())))
+        key: read_planner_record(path, root=root)
         for key, path in _stage_projections(root, stage_id).items()
         if os.path.lexists(path)
     }
@@ -1575,7 +1555,12 @@ def _inspect_resumable_stages(root, operation_id):
                           code="digest_mismatch", details={"stage_id": sid})
         manifests[sid] = {**entry, "projections": {k: sha256_bytes(v) for k, v in raw.items()}}
 
-    ids.update(p.name[6:-5] for p in root.glob("stage-*.json"))
+    for flat in root.glob("stage-*.json"):
+        sid = _safe_stage_dir_id(flat.name[6:-5])
+        info = flat.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise QAError("Expected a regular stage projection with one link.", code="unsafe_path")
+        ids.add(sid)
     for sid in sorted(ids - set(manifests)):
         _safe_stage_dir_id(sid)
         if _read_stage_projection_bytes(root, sid):
@@ -1804,7 +1789,7 @@ def run_planning_workflow(
     if out_path is not None and admission is not None:
         existing_admission = _read_route_admission(out_path)
         if existing_admission is None:
-            write_exclusive(out_path / _ROUTE_ADMISSION_FILE, canon(admission))
+            write_exclusive(out_path / _ROUTE_ADMISSION_FILE, canon(admission), root=out_path)
         elif existing_admission != admission:
             raise QAError(
                 "output directory already binds a different live operation or route",
@@ -2149,7 +2134,7 @@ def run_planning_workflow(
     }
     manifest["manifest_sha256"] = normalized_sha(manifest)
     if out_path is not None:
-        write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), mode=0o600)
+        write_atomic(str(out_path / "workflow-manifest.json"), canon(manifest), root=out_path)
         fsync_dir(str(out_path))
     return {
         "manifest": manifest,
@@ -2161,14 +2146,14 @@ def run_planning_workflow(
 
 def load_prior_workflow_artifacts(manifest_path: str | Path) -> tuple[dict, dict[str, dict]]:
     """Load a prior `workflow-manifest.json` and its sibling stage artifacts for selective replay."""
-    from ..common import read_regular
-
     mp = Path(manifest_path)
-    manifest = loads_strict(read_regular(str(mp), limit=CAP))
-    run_path = Path(check_path_no_symlink(str(mp.parent), RUN_FILE))
+    root = mp.parent
+    admitted = root.lstat()
+    manifest = loads_strict(read_planner_record(mp, root=root))
+    run_path = root / RUN_FILE
     if os.path.lexists(run_path):
         try:
-            run = loads_strict(read_planner_record(run_path))
+            run = loads_strict(read_planner_record(run_path, root=root))
         except FileNotFoundError as exc:
             raise reconciliation_required(None, "prior_run_identity_missing") from exc
         if not isinstance(run, dict) or not isinstance(run.get("operation_id"), str):
@@ -2181,7 +2166,9 @@ def load_prior_workflow_artifacts(manifest_path: str | Path) -> tuple[dict, dict
         if isinstance(rel, str) and rel and "/" not in rel and "\\" not in rel and ".." not in rel:
             art_path = mp.parent / rel
             if art_path.is_file() and not art_path.is_symlink():
-                artifacts[entry["id"]] = loads_strict(read_regular(str(art_path), limit=CAP))
+                artifacts[entry["id"]] = loads_strict(read_planner_record(art_path, root=root))
+    if not os.path.samestat(admitted, root.lstat()):
+        raise reconciliation_required(None, "prior_run_identity_changed")
     return manifest, artifacts
 
 

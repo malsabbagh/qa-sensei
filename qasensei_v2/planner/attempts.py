@@ -12,8 +12,8 @@ from uuid import uuid4
 
 from ..common import (
     CAP, QAError, S64, canon, check_path_no_symlink, loads_strict, normalized_sha,
-    write_atomic, write_exclusive,
 )
+from .record_io import read_planner_record, write_atomic, write_exclusive, writer_lock
 
 ATTEMPT_SCHEMA = "sensei.qa.planner-attempt/1.0"
 RUN_SCHEMA = "sensei.qa.planner-run/1.0"
@@ -41,6 +41,9 @@ def _sync_directory(path):
 
 
 def _sync_run_ancestry(path, root):
+    if os.name == "nt":
+        # record_io flushes the file and performs a write-through publication.
+        return
     while True:
         _sync_directory(path)
         if path == root.parent:
@@ -62,21 +65,7 @@ _admission = ContextVar("planner_writer_admission", default=None)
 
 @contextmanager
 def _writer(root, owner):
-    try:
-        import fcntl
-    except ImportError as exc:
-        raise QAError("Durable planner writing requires a local file lock.",
-                      code="planner_writer_unavailable") from exc
-    lock = root / ".qa-planner-writer.lock"
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise QAError("Planner writer lock is not a regular file.", code="unsafe_path")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise QAError("Another process owns the planner run writer lock.",
-                          code="concurrent_writer_conflict") from exc
+    with writer_lock(root):
         try:
             stages = (root / "stages").lstat()
         except FileNotFoundError:
@@ -86,8 +75,6 @@ def _writer(root, owner):
             yield
         finally:
             _admission.reset(token)
-    finally:
-        os.close(fd)
 
 
 def _owner_digest(root):
@@ -107,10 +94,10 @@ def read_run(root, operation_id):
             raise reconciliation_required(None, "resume_directory_disappeared") from exc
         if not os.path.samestat(writer.stages, current):
             raise reconciliation_required(None, "resume_directory_disappeared")
-    path = Path(check_path_no_symlink(str(root), RUN_FILE))
+    path = root / RUN_FILE
     if not os.path.lexists(path):
         return None
-    record = loads_strict(read_planner_record(path))
+    record = loads_strict(read_planner_record(path, root=root))
     if (not isinstance(record, dict) or set(record) != {"schema", "operation_id", "owner_sha256", "mode"}
             or record["schema"] != RUN_SCHEMA or record["operation_id"] != operation_id
             or record["mode"] not in ("native_writer", "projection")
@@ -167,7 +154,7 @@ def planner_writer(fn):
             if new_root:
                 run = {"schema": RUN_SCHEMA, "operation_id": operation_id, "owner_sha256": owner,
                        "mode": "projection" if separate_source else "native_writer"}
-                write_exclusive(str(root / RUN_FILE), canon(run), mode=0o600)
+                write_exclusive(str(root / RUN_FILE), canon(run), root=root)
                 _sync_run_ancestry(root, root)
             kwargs["out_dir"] = root
             return fn(**kwargs)
@@ -175,21 +162,8 @@ def planner_writer(fn):
 
 
 def _attempt_dir(root, stage_id):
-    return Path(check_path_no_symlink(str(root), f"stages/{stage_id}/attempts"))
-
-
-def read_planner_record(path, *, limit=CAP):
-    # Validate the opened file itself, not just its directory entry. A hard
-    # link can otherwise share a mutable journal record with another pathname.
-    check_path_no_symlink(str(path.parent), path.name)
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise QAError("Invalid planner record file.", code="unsafe_path")
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise QAError("Planner record exceeds the byte limit.", code="byte_limit_exceeded")
-    return data
+    check_path_no_symlink(str(root), f"stages/{stage_id}/attempts")
+    return root / "stages" / stage_id / "attempts"
 
 
 def latest_attempt(root, stage_id):
@@ -210,7 +184,7 @@ def latest_attempt(root, stage_id):
         return None, None  # No exclusive intent was published, so no send could occur.
     path = paths[-1]
     try:
-        record = loads_strict(read_planner_record(path, limit=ATTEMPT_CAP))
+        record = loads_strict(read_planner_record(path, root=root, limit=ATTEMPT_CAP))
         if not isinstance(record, dict):
             raise ValueError
         fields = {"schema", "binding", "attempt_id", "prior_projection", "status",
@@ -298,12 +272,8 @@ class StageAttempt:
                                           attempt_id=self.attempt_id)
         self._require_original_run()
         try:
-            # Create only descendants, never recreate the admitted run root
-            # if the operator moved or removed it during execution.
-            for path in (self.root / "stages", self.path.parent.parent, self.path.parent):
-                path.mkdir(mode=0o700, exist_ok=True)
             writer = write_atomic if replace else write_exclusive
-            writer(str(self.path), data, mode=0o600)
+            writer(str(self.path), data, root=self.root)
             _sync_run_ancestry(self.path.parent, self.root)
         except FileNotFoundError as exc:
             raise reconciliation_required(body["binding"]["stage_id"], "original_run_directory_unavailable",
@@ -319,7 +289,7 @@ class StageAttempt:
         self._require_original_run()
         completed = {**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest}
         try:
-            existing = read_planner_record(self.path, limit=ATTEMPT_CAP)
+            existing = read_planner_record(self.path, root=self.root, limit=ATTEMPT_CAP)
         except FileNotFoundError:
             # Local no-send outcomes (including explicit prior reuse) can be
             # committed without ever manufacturing a dispatch intent.

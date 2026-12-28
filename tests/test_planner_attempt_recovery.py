@@ -1,6 +1,7 @@
 """Planner recovery controls count provider sends independently of manifests."""
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 import json
 import os
@@ -131,6 +132,35 @@ def _child_run(path, boundary, *, resume=False):
 
 
 class PlannerAttemptRecoveryTests(unittest.TestCase):
+    def test_private_records_remain_rooted_at_every_parent(self):
+        for index in range(4):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve() / "run"
+                record = root / "stages/acceptance/attempts/00000001.json"
+                record.parent.mkdir(parents=True)
+                record.write_bytes(b"owned")
+                parent = (root, root / "stages", record.parent.parent, record.parent)[index]
+                original = parent.with_name("detached")
+                parent.rename(original)
+                parent.symlink_to(original, target_is_directory=True)
+                with self.assertRaises(QAError):
+                    attempts.read_planner_record(record, root=root)
+                with self.assertRaises(QAError):
+                    attempts.write_exclusive(record.with_name("00000002.json"), b"new", root=root)
+                self.assertFalse(record.with_name("00000002.json").exists())
+
+    def test_flat_projection_link_stops_recovery_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "run"
+            _run(root, _fake_transport([]))
+            flat = root / "stage-acceptance.json"
+            original = flat.rename(root / "original.json")
+            flat.symlink_to(original)
+            calls = []
+            with self.assertRaises(QAError):
+                _run(root, _fake_transport(calls), resume=True)
+            self.assertEqual(calls, [])
+
     def _cmd(self, path, boundary, *, resume=False):
         # Invoke a fresh interpreter. In installed CI the package imports from
         # site-packages, while only the test helper is loaded from this folder.
@@ -446,7 +476,7 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
             self.assertEqual(replay_calls, [])
 
     def test_inconsistent_workspace_history_holds_before_dispatch(self):
-        for fault in ("missing_tail", "partial_line", "changed_event", "extra_event", "wrong_next"):
+        for fault in ("missing_tail", "partial_line", "changed_event", "extra_event", "rolled_back_index", "wrong_next"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
                 root, output = Path(td) / "sensei", Path(td) / "out"
                 ns = workspace.init_workspace_run(
@@ -467,8 +497,13 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                     log.write_bytes(b"".join(lines[:-1]) + workspace.canon(event))
                 elif fault == "extra_event":
                     log.write_bytes(original + lines[-1])
+                elif fault == "rolled_back_index":
+                    # The index rolls back coherently, leaving a longer, valid JSONL journal.
+                    with closing(sqlite3.connect(run_dir / workspace.INDEX_DB_REL)) as db, db:
+                        db.execute("DELETE FROM events WHERE native_sequence=?", (len(lines) - 1,))
+                        db.execute("UPDATE run_meta SET next_sequence=?", (len(lines) - 1,))
                 else:
-                    with sqlite3.connect(run_dir / workspace.INDEX_DB_REL) as db:
+                    with closing(sqlite3.connect(run_dir / workspace.INDEX_DB_REL)) as db, db:
                         db.execute("UPDATE run_meta SET next_sequence=next_sequence+1")
                 before = log.read_bytes()
                 calls = []
@@ -510,7 +545,7 @@ class PlannerAttemptRecoveryTests(unittest.TestCase):
                 self.assertEqual(third["manifest"]["total_model_calls"], 0)
                 self.assertEqual((run_dir / workspace.EVENTS_JSONL_REL).read_bytes(), logs_after)
                 self.assertEqual([c["schema"] for c in calls], [ACCEPTANCE, VERIFICATION, INTEGRATION])
-                with sqlite3.connect(run_dir / workspace.INDEX_DB_REL) as db:
+                with closing(sqlite3.connect(run_dir / workspace.INDEX_DB_REL)) as db, db:
                     self.assertEqual(db.execute(
                         "SELECT COUNT(*) FROM pins WHERE kind LIKE 'planner_stage_manifest:%'"
                     ).fetchone()[0], 3)
