@@ -20,7 +20,8 @@ CAND_SRC = FIX / "candidate"
 PROBE_SRC = FIX / "probe"
 SOURCE_DATE_EPOCH = "1766707200"
 BUILDER_LOCK = FIX / "builder-requirements.txt"
-TAMPER_MODES = ("client-only", "client-service", "non-retryable-control")
+TAMPER_MODES = ("client-only", "client-service", "client-service-gateway", "gateway-removed",
+                "client-only-restored", "non-retryable-control", "missing-trace-control")
 
 
 def sha(data):
@@ -259,20 +260,19 @@ def qualify(wheel, root):
                         "--frozen", frozen, "--frozen-sha256", frozen_sha,
                         "--mode", run_mode, "--out", destination, code=code)
 
-        if label in TAMPER_MODES:
-            with TemporaryDirectory(prefix=f"{label}-refused-", dir=root) as folder:
-                negative = Path(folder)
-                bad_probe = negative / probe_wheel.name
-                bad_probe.write_bytes(probe_wheel.read_bytes() + b"not the approved archive")
-                bad_subject = save(negative / "tampered-probe-subject.json", {
-                    **subject, "probe": {**subject["probe"], "wheel": str(bad_probe)},
-                })
-                invalid_out = negative / "tampered-probe-evidence"
-                refused = run(bad_subject, invalid_out, code=2)
-                # Reject for the exact pin, not for an unrelated precondition.
-                assert refused["code"] == "architecture_refused" and refused["error"] == "unapproved probe wheel", refused
-                assert not any(invalid_out.glob("**/bundle")), refused
-            results["tampered_probe_refused"].append(label)
+        with TemporaryDirectory(prefix=f"{label}-refused-", dir=root) as folder:
+            negative = Path(folder)
+            bad_probe = negative / probe_wheel.name
+            bad_probe.write_bytes(probe_wheel.read_bytes() + b"not the approved archive")
+            bad_subject = save(negative / "tampered-probe-subject.json", {
+                **subject, "probe": {**subject["probe"], "wheel": str(bad_probe)},
+            })
+            invalid_out = negative / "tampered-probe-evidence"
+            refused = run(bad_subject, invalid_out, code=2)
+            # Reject for the exact pin, not for an unrelated precondition.
+            assert refused["code"] == "architecture_refused" and refused["error"] == "unapproved probe wheel", refused
+            assert not any(invalid_out.glob("**/bundle")), refused
+        results["tampered_probe_refused"].append(label)
 
         if label == "client-service":
             # Borrowed pre-fix subject/receipt must be refused
@@ -440,9 +440,14 @@ def qualify(wheel, root):
             changed_cmd = list(verify_cmd)
             changed_cmd[changed_cmd.index("--index-sha256") + 1] = sha(idx.read_bytes())
             try:
+                # Same bytes, two distinct boundaries: the stale outer pin must
+                # fail first; the matching outer pin reaches inner evidence comparison.
+                stale = call(*verify_cmd, br / "snapshot.json", code=2)
+                assert (stale["code"], stale["error"]) == ("architecture_refused", "file digest mismatch"), stale
                 result = call(*changed_cmd, br / "snapshot.json", code=2)
-                assert result["code"] == "architecture_refused", result
-                assert result["error"] == "retry index disagrees with verified native evidence", result
+                assert (result["code"], result["error"]) == (
+                    "architecture_refused", "retry index disagrees with verified native evidence",
+                ), result
             finally:
                 idx.write_bytes(original)
             results["tampered_probe_claim_replay_refused"] = True

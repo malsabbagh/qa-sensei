@@ -68,10 +68,15 @@ LOCK="$REPO/fixtures/architecture/retry-amplification/builder-requirements.txt"
 WHEELHOUSE="$WORK/wheelhouse"; mkdir "$WHEELHOUSE"
 "$PY" -I -m pip download --no-deps --only-binary=:all: --dest "$WHEELHOUSE" -r "$LOCK"
 "$PY" -I -m pip install --no-index --no-deps --find-links "$WHEELHOUSE" -r "$LOCK"
+"$PY" -I -m build --version  # must report build from this builder venv
+test ! -e "$WORK/r6"           # --out must name a path that does not exist
 "$PY" -I "$REPO/tests/qualify_retry_amplification.py" --wheel "$QA_WHEEL" --out "$WORK/r6"
 ```
 
-There is no separate manual probe build in this command sequence. The harness
+The isolated flag `-I` excludes the user site and Python environment variables,
+not the builder venv’s installed site-packages. The harness spawns the same
+interpreter via `sys.executable`; it does not download or install builder
+packages. There is no separate manual probe build. The harness
 copies only `probe/pyproject.toml` and the `qa_r6_probe` package (excluding
 bytecode) into each of `$WORK/r6/probe-build/src` and `$WORK/r6/probe-repeat/src`.
 It runs `python -I -m build --no-isolation --wheel` in each copy with
@@ -85,9 +90,10 @@ identity. Both wheels must match the unchanged mapping pin
 `b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0` before any
 probe executes. A mismatched archive holds rather than updating the pin. The
 native command must also refuse a changed-byte probe without an execution bundle
-in both retry topologies and the non-retryable case. Frozen replay uses retained
-evidence, not a current wheel: a forged probe digest with a valid outer index
-pin must still be refused.
+independently for every fixture revision, including the non-retryable case.
+Frozen replay uses retained evidence, not a current wheel: with only the
+retained probe digest forged, the old outer pin fails file-digest validation
+and the matching outer pin fails native-evidence reconciliation.
 
 Read `r6/qualification.json`: the independent retry observations must be
 3 (passed), 9 (failed), 27 (failed), 9 (failed), 3 (passed), 1 (non-retryable,
