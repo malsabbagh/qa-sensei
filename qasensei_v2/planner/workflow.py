@@ -760,7 +760,7 @@ def explain_workflow_recipe(
                     "base_url_host": s["route"]["base_url_host"],
                     "override_applied": s["route"]["override_applied"],
                     "sources": s["route"]["route_sources"],
-                    **{key: s["route"][key] for key in ("reasoning", "request_options", "reasoning_capability", "reasoning_dropped", "budget")
+                    **{key: s["route"][key] for key in ("reasoning", "request_options", "reasoning_capability", "reasoning_dropped", "budget", "native_cli")
                        if key in s["route"]},
                 },
             }

@@ -227,6 +227,40 @@ unknown when the response contract does not establish them. These native routes
 have offline contract coverage; exact live fixtures are manually qualified
 independently and do not run in CI.
 
+### External planner CLIs
+
+For each native CLI stage, configure the provider, model ID and
+`provider_options.<provider>.version` in trusted native JSON or stage YAML.
+Use the version reported by the executable qualified for that adapter's
+protocol. Before sending a prompt QA checks the executable identity and
+reported version. Changing the version or model changes the route identity.
+An operator-supplied model ID does not establish live qualification.
+
+The `codex` adapter takes `executable` (an absolute path, or find `codex` on PATH)
+and `account_home` (an absolute, already authenticated
+**dedicated** `CODEX_HOME`); `reasoning_effort` is optional and bound to the stage.
+QA does not read or copy credentials; it performs a local version/login probe,
+then passes only the projected request to an isolated one-turn subprocess.
+A personal profile with global instructions/skills is refused, and the API key
+route is never substituted. `workflow-explain` does not launch any CLI and
+shows only its public adapter, requested version and binary digest.
+
+`gemini-cli` uses the dedicated `GEMINI_CLI_API_KEY` and a temporary
+single-model headless configuration. QA requires a qualified executable that
+forwards the provider's terminal `modelVersion` with the answer, one
+successful request for that model and zero tool calls. The stock headless
+JSON format can omit that field. Missing or mismatched attribution holds the
+stage and retains aggregate token usage when available. Utility-model entries
+in the statistics are counted in usage without being treated as the answer's
+model. Planner call counters count native CLI launches. No CLI-specific
+token limit or explicit Gemini CLI reasoning setting is admitted by these profiles.
+
+`muse` is recognized for the offline
+terminal contract, but account-backed execution deliberately holds pending
+proof of native personal-context exclusion. Its observed model/usage must not
+be invented from the requested model. All native transport fixtures are
+synthetic. Live provider qualification is separate and must not be added to CI.
+
 ### Example configuration for another checkout
 
 ```yaml

@@ -1152,3 +1152,154 @@ class NativeApiRoutesTests(unittest.TestCase):
         with self.assertRaises(QAError):
             resolve_stage_route(None, "acceptance", env={}, require_credentials=False,
                                 invocation={"provider": "openrouter", "model": "openrouter/auto"})
+
+
+class NativeCliCodecTests(unittest.TestCase):
+    def test_cli_sibling_options_do_not_change_http_reasoning_qualification(self):
+        candidate = {"provider": "openai", "model": "gpt-6.2-sol", "provider_options": {
+            "openai": {"reasoning_effort": "medium"},
+            "codex": {"reasoning_effort": "high"},
+        }}
+        route = resolve_stage_route(None, "verification", invocation=candidate, env={}, require_credentials=False)
+        self.assertEqual(route["request_options"], {"reasoning_effort": "medium"})
+        for options in (
+            {"openai": {"think": "high"}},
+            {"openai": {"reasoning_effort": "medium"}, "reasoning_effort": {"bogus": "high"}},
+            {"codex": {"reasoning_effort": "high"}},
+        ):
+            with self.subTest(options=options), self.assertRaises(QAError):
+                resolve_stage_route(None, "verification", invocation={**candidate, "provider_options": options},
+                                    env={}, require_credentials=False)
+
+        cli_options = {"provider_options": {"codex": {"reasoning_effort": "high"}}}
+        http = {"provider": "openai", "model": "gpt-6.2-sol"}
+        with self.assertRaises(QAError) as native_tool:
+            resolve_stage_route({"schema": NATIVE["schema"], "default_route": {**http, **cli_options}},
+                                "verification", env={}, require_credentials=False)
+        self.assertEqual(native_tool.exception.code, "invalid_routing_config")
+        with self.assertRaises(QAError) as shared_stage:
+            resolve_stage_route(None, "verification", env={}, require_credentials=False,
+                                shared_config={"schema": 1, "llm": {"default": http, "tools": {
+                                    "qa": {"stages": {"verification": cli_options}},
+                                }}})
+        self.assertEqual(shared_stage.exception.code, "invalid_routing_config")
+        overridden = resolve_stage_route({"schema": NATIVE["schema"], "default_route": {
+            "provider": "codex", "model": "gpt-6.2-sol", **cli_options,
+        }}, "verification", invocation=http, env={}, require_credentials=False)
+        self.assertEqual(overridden["provider"], "openai")
+        self.assertNotIn("request_options", overridden)
+
+    def test_existing_temp_parent_accepts_new_gemini_settings_child(self):
+        from qasensei_v2.planner.native_cli import _gemini_settings
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td).resolve()
+            self.assertTrue(cwd.is_dir())
+            self.assertFalse((cwd / ".gemini").exists())
+            _gemini_settings(cwd, "gemini-3.8-flash")
+            cfg = json.loads((cwd / ".gemini" / "settings.json").read_bytes())
+            self.assertEqual(cfg["model"]["name"], "gemini-3.8-flash")
+
+    def test_gemini_cli_distinguishes_primary_identity_from_aggregate_usage(self):
+        from copy import deepcopy
+        from qasensei_v2.planner.native_cli import parse_gemini
+        model = "synthetic-planner-a"
+        result = {"session_id": "fixture", "response": "{}", "modelVersion": model, "stats": {
+            "tools": {"totalCalls": 0}, "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0},
+                                                           "tokens": {"prompt": 4, "candidates": 8, "thoughts": 2, "total": 14}}},
+        }}
+        text, observed, usage = parse_gemini(json.dumps(result).encode(), model)
+        self.assertEqual((text, observed, usage["total_tokens"], usage["output_tokens"]), ("{}", model, 14, 10))
+        self.assertIsNone(usage["cost_usd"])
+        result["stats"]["models"]["synthetic-utility"] = deepcopy(result["stats"]["models"][model])
+        for identity, expected, content, finish in (
+            (model, model, "{}", "stop"),
+            ("synthetic-substitute", "synthetic-substitute", "", "incomplete"),
+            (None, "unknown", "", "incomplete"),
+        ):
+            with self.subTest(identity=identity):
+                result["modelVersion"] = identity
+                text, observed, usage = parse_gemini(json.dumps(result).encode(), model)
+                self.assertEqual((text, observed, usage["finish_reason"]), (content, expected, finish))
+                self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]), (8, 20, 28))
+
+        result["modelVersion"] = model
+        result["stats"]["models"][model]["api"]["totalRequests"] = 2
+        text, observed, usage = parse_gemini(json.dumps(result).encode(), model)
+        self.assertEqual((text, observed, usage["finish_reason"]), ("", model, "incomplete"))
+        for defect in ("tool", "warning", "empty"):
+            with self.subTest(defect=defect):
+                bad = deepcopy(result)
+                if defect == "tool":
+                    bad["stats"]["tools"]["totalCalls"] = 1
+                elif defect == "warning":
+                    bad["warnings"] = ["route interrupted"]
+                else:
+                    bad["response"] = ""
+                with self.assertRaises(QAError) as refusal:
+                    parse_gemini(json.dumps(bad).encode(), model)
+                self.assertEqual(refusal.exception.code, "invalid_provider_response")
+
+    @unittest.skipUnless(os.name == "posix", "native CLI process profiles require POSIX")
+    def test_cli_model_and_expected_version_come_from_the_selected_profile(self):
+        from qasensei_v2.planner.native_cli import preflight
+
+        for provider in ("codex", "gemini-cli", "muse"):
+            for model, version in (("synthetic-a", "42.1-test"), ("synthetic-b", "52.2-fixture")):
+                with self.subTest(provider=provider, model=model):
+                    options = {"executable": sys.executable, "version": version}
+                    inv = {"provider": provider, "model": model, "provider_options": {provider: options}}
+                    route = resolve_stage_route(None, "verification", invocation=inv, env={},
+                                                require_credentials=False)
+                    self.assertEqual(route["model"], model)
+                    self.assertEqual(route["native_cli"]["expected_version"], version)
+                    if provider == "muse":
+                        with self.assertRaises(QAError) as hold:
+                            preflight(route["_native_cli"], 10)
+                        self.assertEqual(hold.exception.code, "unavailable_route")
+                    for invalid in ({"executable": sys.executable}, {**options, "version": "invalid version"}):
+                        with self.assertRaises(QAError) as missing:
+                            resolve_stage_route(None, "verification", invocation={**inv, "provider_options": {
+                                provider: invalid,
+                            }}, env={}, require_credentials=False)
+                        self.assertEqual(missing.exception.code, "invalid_routing_config")
+                        self.assertIn(f"provider_options.{provider}.version", str(missing.exception))
+
+    def test_muse_frame_complete_answer_does_not_attest_actual_model(self):
+        from qasensei_v2.planner.native_cli import parse_muse
+        # Field layout of the installed 1.4.10 echo protocol; no account or model effect.
+        def record(kind, **payload):
+            return {"schema_version": 1, "stream": {"kind": "session", "id": "s-fixture"},
+                    "payload_type": kind, "payload": {"command_id": "cmd-fixture", **payload}}
+        rows = [record("runtime.command.accepted"), record("run.lifecycle.started"),
+                record("task.lifecycle.proposed", task_id="t1", event={"task_kind": "model.unknown.response"}),
+                record("run.output.delta", text="ignore intermediate"),
+                record("run.terminal.completed", terminal="completed", text="{}")]
+
+        def payload(seq):
+            return ("\n".join(json.dumps(dict(row, sequence=i)) for i, row in enumerate(seq, 1))+"\n").encode()
+
+        content, observed, usage = parse_muse(payload(rows))
+        self.assertEqual((content, observed, usage["known"]), ("{}", "unknown", False))
+        for bad in (rows[:-1], [*rows, rows[-1]], [*rows[:3], record("task.lifecycle.proposed", task_id="t2",
+                  event={"task_kind": "model.unknown.response"}), *rows[3:]]):
+            with self.assertRaises(QAError):
+                parse_muse(payload(bad))
+        with self.assertRaises(QAError) as malformed:
+            parse_muse(payload(rows[:1]) + b"non-JSON diagnostic\n")
+        self.assertEqual(malformed.exception.code, "invalid_provider_response")
+
+    def test_codex_cli_ignores_unasserted_model_but_not_incomplete_lifecycle(self):
+        from qasensei_v2.planner.native_codex import parse_reply
+        events = [{"type": "thread.started", "thread_id": "fixture"}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}},
+                  {"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 3}}]
+        data = ("\n".join(json.dumps(x) for x in events) + "\n").encode()
+        self.assertEqual(parse_reply(data)[1], "unknown")
+        with self.assertRaises(QAError):
+            parse_reply(data.rstrip())
+        with self.assertRaises(QAError):
+            parse_reply(data + b'{"type":"turn.completed"}\n')
+        for malformed in (b'{"type":[]}\n', b'{"type":{}}\n', b'{"type":null}\n'):
+            with self.subTest(malformed=malformed), self.assertRaises(QAError) as exc:
+                parse_reply(malformed)
+            self.assertEqual(exc.exception.code, "invalid_provider_response")

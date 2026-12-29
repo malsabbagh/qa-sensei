@@ -591,7 +591,8 @@ def _cmd_planner_validate_config(rest):
             require_credentials=not args.allow_missing_credentials,
             **route_kwargs,
         )
-        emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "resolved_route": resolved})
+        visible = {k: v for k, v in resolved.items() if not k.startswith("_")}
+        emit({"schema": "sensei.qa.planner-config/1.0", "valid": True, "resolved_route": visible})
     else:
         if config is None:
             raise QAError("pass --stage to validate an effective route without native --config", code="invalid_arguments")

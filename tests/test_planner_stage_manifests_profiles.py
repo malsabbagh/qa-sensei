@@ -764,6 +764,190 @@ class PlannerStageManifestTests(unittest.TestCase):
                     self.assertEqual(json.load(stdout)["code"], "incomplete_stage_requires_review")
                 self.assertEqual(sender.call_count, 1)
 
+    @unittest.skipUnless(os.name == "posix", "native CLI process profiles require POSIX")
+    def test_installed_native_codex_proves_per_stage_lifecycle_and_zero_call_replay(self):
+        cli = Path(sys.executable).with_name("qa-sensei")
+        if not cli.is_file():
+            self.skipTest("requires the installed QA wheel")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            launcher, counter = root / "codex-fixture", root / "sends"
+            account, prompts = root / "synthetic-account", root / "prompts"
+            account.mkdir(); prompts.mkdir()
+            (prompts / "advice.md").write_text("Suggest useful edge cases.", encoding="utf-8")
+            launcher.write_text(f"#!{sys.executable}\n" + f'''
+import json, os, sys, tomllib
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 42.7.3-test"); sys.exit(0)
+if sys.argv[1:] == ["login", "status"]:
+    print("Logged in using ChatGPT", file=sys.stderr); sys.exit(0)
+assert "OPENAI_API_KEY" not in os.environ and os.environ["HOME"] == os.getcwd()
+assert sys.argv[1] == "exec" and "--ephemeral" in sys.argv and "--ignore-user-config" in sys.argv
+for idx, tok in enumerate(sys.argv):
+    if tok == "-c":
+        assert isinstance(tomllib.loads(sys.argv[idx + 1]), dict)
+model = sys.argv[sys.argv.index("--model") + 1]
+assert model in ("synthetic-qa-primary", "synthetic-qa-integration") and sys.argv[-1] == "-"
+packet = json.loads(sys.stdin.read().splitlines()[-1]); schema = packet["payload_schema"]
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle: handle.write(schema + "\\n")
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from test_planner_stage_manifests_profiles import _stage_payload
+print(json.dumps({{"type": "thread.started", "thread_id": "fixture"}}))
+print(json.dumps({{"type": "turn.started"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": _stage_payload(schema, packet["input"])}}}}))
+if not Path({str(root / "omit-terminal")!r}).exists():
+    observed = "synthetic-unrequested" if Path({str(root / "wrong-observed")!r}).exists() else model
+    print(json.dumps({{"type": "turn.completed", "model": observed, "usage": {{"input_tokens": 8, "output_tokens": 2}}}}))
+''', encoding="utf-8")
+            launcher.chmod(0o700)
+            config = dict(schema="sensei.qa.planner-config/1.0", default_route={
+                "provider": "codex", "model": "synthetic-qa-primary", "max_retries": 0,
+                "provider_options": {"codex": {"executable": str(launcher), "account_home": str(account),
+                                               "version": "42.7.3-test", "reasoning_effort": "high"}},
+            })
+            config["stage_overrides"] = {"integration": deepcopy(config["default_route"])}
+            overlay = {"schema": WORKFLOW_OVERLAY_SCHEMA, "base": "qa-default/1", "add": [{
+                "id": "edge-cases", "kind": ADVICE_KIND, "before": "verification",
+                "reads": ["acceptance.criteria"], "feeds": "verification.advice", "prompt": "prompts/advice.md",
+            }]}
+            for name, val in (("config", config), ("story", _story()), ("subject", _subject()),
+                              ("contracts", _contracts()), ("overlay", overlay)):
+                (root / (name + ".json")).write_bytes(canon(val))
+            env = {key: value for key, value in os.environ.items() if not key.startswith("SENSEI_")}
+            env["OPENAI_API_KEY"] = "must-not-be-inherited"
+            common = ["--config", "config.json", "--profiles", "installed-package/1", "--workflow", "overlay.json"]
+
+            def call(*args, rc=0):
+                child = subprocess.run([str(cli), *args], cwd=root, env=env, capture_output=True, timeout=30)
+                self.assertEqual(child.returncode, rc, (child.stdout, child.stderr))
+                return json.loads(child.stdout)
+
+            explained = call("workflow-explain", *common)
+            self.assertFalse(counter.exists())
+            self.assertEqual(explained["model_calls_dispatched"], 0)
+            self.assertTrue(all(s["route"]["native_cli"]["adapter"] == "codex-exec-jsonl/1" for s in explained["stages"]))
+            self.assertNotIn(str(launcher), json.dumps(explained))
+            workflow = ["plan-workflow", *common, "--story", "story.json", "--subject", "subject.json", "--contracts", "contracts.json"]
+            run = [*workflow, "--out-dir", "run", "--operation-id", "codex-fixture"]
+            result = call(*run)
+            self.assertEqual(result["executed_stages"], ["acceptance", "edge-cases", "verification", "integration"])
+            self.assertEqual(result["total_model_calls"], 4)
+            self.assertEqual(len(counter.read_text().splitlines()), 4)
+            for s in result["stages"]:
+                self.assertEqual(s["route"]["observed_model"], "synthetic-qa-primary")
+                self.assertEqual(s["route"]["usage"]["total_tokens"], 10)
+            for _ in range(2):
+                reentry = call(*run, "--resume")
+                self.assertEqual(reentry["total_model_calls"], 0)
+                self.assertEqual(len(counter.read_text().splitlines()), 4)
+
+            from importlib.resources import files
+            from jsonschema import Draft202012Validator
+
+            schema = json.loads(files("qasensei_contracts").joinpath("v2", "stage-output.schema.json").read_bytes())
+            validator = Draft202012Validator(schema)
+            for stage in result["stages"]:
+                validator.validate(json.loads((root / "run" / stage["artifact_file"]).read_bytes()))
+
+            config["stage_overrides"]["integration"]["model"] = "synthetic-qa-integration"
+            (root / "config.json").write_bytes(canon(config))
+            revised = call("workflow-explain", *common)
+            for before, after in zip(explained["stages"][:-1], revised["stages"][:-1], strict=True):
+                self.assertEqual(before, after)
+            unchanged = (root / "run" / "stage-acceptance.json").read_bytes()
+            replanned = call(*workflow, "--out-dir", "replanned", "--operation-id", "codex-fixture-replan",
+                             "--prior-manifest", "run/workflow-manifest.json")
+            self.assertEqual(replanned["reused_stages"], ["acceptance", "edge-cases", "verification"])
+            self.assertEqual(replanned["executed_stages"], ["integration"])
+            self.assertEqual(replanned["total_model_calls"], 1)
+            self.assertEqual(replanned["stages"][-1]["route"]["observed_model"], "synthetic-qa-integration")
+            self.assertEqual((root / "run" / "stage-acceptance.json").read_bytes(), unchanged)
+            self.assertEqual((root / "replanned" / "stage-acceptance.json").read_bytes(), unchanged)
+            for stage in replanned["stages"]:
+                validator.validate(json.loads((root / "replanned" / stage["artifact_file"]).read_bytes()))
+            self.assertEqual(len(counter.read_text().splitlines()), 5)
+
+            (root / "wrong-observed").touch()
+            mismatch = call(*workflow, "--out-dir", "mismatch", "--operation-id", "wrong-model", rc=2)
+            self.assertEqual(mismatch["status"], "hold")
+            self.assertEqual(mismatch["total_model_calls"], 1)
+            self.assertEqual(mismatch["stages"][0]["route"]["observed_model"], "synthetic-unrequested")
+            (root / "wrong-observed").unlink()
+            (root / "omit-terminal").touch()
+            rejected = call(*workflow, "--out-dir", "broken", "--operation-id", "broken-codex-fixture", rc=2)
+            self.assertEqual(rejected["status"], "hold")
+            self.assertEqual(rejected["total_model_calls"], 1)
+            self.assertEqual(len(counter.read_text().splitlines()), 7)
+            config["default_route"]["provider_options"]["codex"]["version"] = "43.0"
+            (root / "config.json").write_bytes(canon(config))
+            wrong_version = call(*workflow, "--out-dir", "wrong-version", "--operation-id", "wrong-version", rc=2)
+            self.assertEqual(wrong_version["total_model_calls"], 0)
+            self.assertIn("admitted version", wrong_version["hold_reasons"][0])
+            self.assertEqual(len(counter.read_text().splitlines()), 7)
+
+    @unittest.skipUnless(os.name == "posix", "native CLI process profiles require POSIX")
+    def test_installed_native_gemini_holds_without_matching_primary_attribution(self):
+        cli = Path(sys.executable).with_name("qa-sensei")
+        if not cli.is_file():
+            self.skipTest("requires the installed QA wheel")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            launcher, counter, attribution = (root / name for name in ("gemini-fixture", "calls", "attribution"))
+            launcher.write_text(f"#!{sys.executable}\n" + f'''
+import json, sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("52.2-fixture")
+    raise SystemExit(0)
+model = sys.argv[sys.argv.index("--model") + 1]
+packet = json.loads(sys.stdin.read().splitlines()[-1])
+with Path({str(counter)!r}).open("a", encoding="utf-8") as stream:
+    stream.write(model + "\\n")
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from test_planner_stage_manifests_profiles import _stage_payload
+usage = {{"api": {{"totalRequests": 1, "totalErrors": 0}},
+          "tokens": {{"prompt": 3, "candidates": 2, "total": 5}}}}
+reply = {{"session_id": "fixture", "response": _stage_payload(packet["payload_schema"], packet["input"]),
+          "stats": {{"tools": {{"totalCalls": 0}}, "models": {{model: usage, "fixture-utility": usage}}}}}}
+primary = Path({str(attribution)!r}).read_text()
+if primary:
+    reply["modelVersion"] = model if primary == "match" else primary
+print(json.dumps(reply))
+''', encoding="utf-8")
+            launcher.chmod(0o700)
+            config = {"schema": "sensei.qa.planner-config/1.0", "default_route": {
+                "provider": "gemini-cli", "model": "synthetic-gemini-a", "max_retries": 1,
+                "provider_options": {"gemini-cli": {"executable": str(launcher), "version": "52.2-fixture"}},
+            }}
+            for name, data in (("config", config), ("story", _story()), ("subject", _subject()), ("contracts", _contracts())):
+                (root / (name + ".json")).write_bytes(canon(data))
+            env = {key: value for key, value in os.environ.items() if not key.startswith("SENSEI_")}
+            env["GEMINI_CLI_API_KEY"] = "synthetic-no-network-fixture"
+            for case, marker, expected, count in (
+                ("absent", "", "unknown", 1),
+                ("mismatch", "synthetic-unrequested", "synthetic-unrequested", 1),
+                ("matched", "match", "synthetic-gemini-a", 3),
+            ):
+                with self.subTest(case=case):
+                    counter.write_text("")
+                    attribution.write_text(marker)
+                    process = subprocess.run([
+                        str(cli), "plan-workflow", "--config", "config.json", "--profiles", "installed-package/1",
+                        "--story", "story.json", "--subject", "subject.json", "--contracts", "contracts.json",
+                        "--operation-id", case, "--out-dir", case,
+                    ], cwd=root, env=env, capture_output=True, timeout=30)
+                    self.assertEqual(process.returncode, 0 if marker == "match" else 2, (process.stdout, process.stderr))
+                    receipt = json.loads(process.stdout)
+                    self.assertEqual(receipt["status"], "completed" if marker == "match" else "hold")
+                    if marker != "match":
+                        self.assertIn("incomplete_provider_output: incomplete", receipt["hold_reasons"])
+                    self.assertEqual(receipt["total_model_calls"], count)
+                    self.assertEqual(len(counter.read_text().splitlines()), count)
+                    self.assertEqual(receipt["stages"][0]["route"]["observed_model"], expected)
+                    self.assertEqual(receipt["stages"][0]["route"]["usage"]["total_tokens"], 10)
+                    self.assertEqual(receipt["stages"][0]["route"]["repair_attempts"], 0)
+
     def test_installed_cli_resume_replay_and_tamper_refusal(self):
         cli = Path(sys.executable).with_name("qa-sensei")
         if not cli.is_file():
@@ -1277,6 +1461,151 @@ class RuntimeProfileObservationValidationTests(unittest.TestCase):
                 driver=FakeBrowserDriver(),
             )
             self.assertEqual(r3["verdict"], "passed")
+
+
+class NativeCLIRegressionTests(unittest.TestCase):
+    def test_native_codex_env_drops_parent_secrets_and_emits_valid_toml_overrides(self):
+        from qasensei_v2.planner import native_codex
+        import tomllib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "codex-home"
+            home.mkdir()
+            secret_env = {
+                "PATH": os.defpath,
+                "OPENAI_API_KEY": "secret-openai",
+                "GEMINI_API_KEY": "secret-gemini",
+                "GEMINI_CLI_API_KEY": "secret-gemini-cli",
+                "OPENROUTER_API_KEY": "secret-openrouter",
+                "SENSEI_PLANNER_API_KEY": "secret-sensei",
+                "CODEX_API_KEY": "secret-codex",
+            }
+            with patch.dict(os.environ, secret_env, clear=True):
+                env = native_codex._environment(root / "cwd", home)
+            for key in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GEMINI_CLI_API_KEY",
+                        "OPENROUTER_API_KEY", "SENSEI_PLANNER_API_KEY", "CODEX_API_KEY"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["CODEX_HOME"], str(home))
+
+            captured_argv: list[str] = []
+
+            def fake_run(argv, **_kwargs):
+                captured_argv.extend(argv)
+                return b"", 0, None
+
+            fake_bin = root / "codex"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)
+            profile = {
+                "executable": str(fake_bin),
+                "executable_sha256": native_codex.fingerprint_executable(fake_bin),
+                "account_home": str(home),
+                "version": "0.163.0",
+                "effort": "medium",
+            }
+            route = {
+                "model": "synthetic-codex-model",
+                "timeout_seconds": 5,
+                "budget": {"effective": {"max_response_bytes": 4096}},
+                "_native_codex": profile,
+            }
+            with patch("qasensei_v2.planner.native_codex.run_bounded", side_effect=fake_run), \
+                 patch("qasensei_v2.planner.native_codex.parse_reply",
+                       return_value=('{}', "synthetic-codex-model", {"finish_reason": "stop", "known": False})):
+                native_codex.native_call(route, [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
+            overrides = [captured_argv[i + 1] for i, tok in enumerate(captured_argv) if tok == "-c"]
+            self.assertTrue(overrides)
+            for expr in overrides:
+                parsed = tomllib.loads(expr)
+                self.assertIsInstance(parsed, dict)
+
+    def test_native_gemini_settings_idempotent_private_modes_and_symlink_refused(self):
+        from qasensei_v2.planner import native_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            native_cli._gemini_settings(root, "synthetic-gemini-model")
+            native_cli._gemini_settings(root, "synthetic-gemini-model")
+            cfg = root / ".gemini"
+            if os.name == "posix":
+                self.assertEqual(cfg.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((cfg / "settings.json").stat().st_mode & 0o777, 0o600)
+                self.assertEqual((cfg / "trustedFolders.json").stat().st_mode & 0o777, 0o600)
+            bad = root / "bad"
+            bad.mkdir()
+            target = root / "outside"
+            target.mkdir()
+            (bad / ".gemini").symlink_to(target)
+            with self.assertRaises(QAError) as caught:
+                native_cli._gemini_settings(bad, "synthetic-gemini-model")
+            self.assertEqual(caught.exception.code, "unavailable_route")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX bounded process runner")
+    def test_native_run_bounded_handles_broken_pipe_and_timeout_cleanly(self):
+        import time
+        from qasensei_v2.planner.native_process import run_bounded
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw, status, failure = run_bounded(
+                [sys.executable, "-c", "import os; os.close(0)"],
+                cwd=root, env={"PATH": os.defpath}, payload=b"x" * 262144,
+                deadline=time.monotonic() + 5, cap=1024,
+            )
+            self.assertEqual(failure, "cli_input_not_delivered")
+            self.assertEqual(status, 0)
+            self.assertEqual(raw, b"")
+
+            started = time.monotonic()
+            raw, status, failure = run_bounded(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=root, env={"PATH": os.defpath}, payload=b"",
+                deadline=time.monotonic() + 0.3, cap=1024,
+            )
+            self.assertEqual(failure, "interrupted_cli_output")
+            self.assertEqual(status, -1)
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_transport_holds_on_incomplete_finish_reason_even_with_nonempty_text(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "gemini"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)
+            cfg = {
+                "schema": "sensei.qa.planner-config/1.0",
+                "default_route": {
+                    "provider": "gemini-cli",
+                    "model": "synthetic-gemini",
+                    "max_retries": 0,
+                    "provider_options": {
+                        "gemini-cli": {"executable": str(fake_bin), "version": "1.0.0-fixture"},
+                    },
+                },
+            }
+            out_dir = root / "wf"
+
+            for case_text in ('{"criteria":[]}', ""):
+                with self.subTest(text=case_text):
+                    def fake_incomplete(_route, _messages, _t=case_text):
+                        return (_t, "synthetic-gemini",
+                                {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                                 "cost_usd": None, "known": True, "finish_reason": "incomplete"})
+
+                    res = run_planning_workflow(
+                        request_id="r-inc",
+                        operation_id="op-inc-" + ("nonempty" if case_text else "empty"),
+                        subject=_subject(),
+                        story_input=_story(),
+                        qualified_profiles=["installed-package/1"],
+                        planner_config=cfg,
+                        interface_contracts=_contracts(),
+                        out_dir=root / ("wf-nonempty" if case_text else "wf-empty"),
+                        transport_fn=fake_incomplete,
+                    )
+                    self.assertEqual(res["manifest"]["status"], "hold")
+                    self.assertEqual(res["stage_manifests"]["acceptance"]["status"], "held")
 
 
 if __name__ == "__main__":

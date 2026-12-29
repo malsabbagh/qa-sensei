@@ -213,6 +213,10 @@ def _default_transport_call(
     # must inspect finish_reason before treating its text as a planner result.
     request_options = qualified_request_options(route)
     provider = route["provider"]
+    if "_native_cli" in route:
+        from .native_cli import call
+
+        return call(route, messages)
     base_url = route["base_url"].rstrip("/")
     cred_env = route.get("credential_env")
     if provider in NATIVE_API_PROFILES and (base_url, cred_env) != NATIVE_API_PROFILES[provider]:
@@ -576,6 +580,15 @@ def call_stage_model(
     # An oversized subject, methods list or coverage manifest cannot be fixed
     # by retrying a model. Verify that receipt metadata alone can be persisted.
     receipt(reason="capacity_preflight")
+    if mode == "live" and "_native_cli" in route:
+        from .native_cli import preflight
+
+        # Local version/login probes occur before any paid-stage send intent.
+        # A failed probe cannot debit calls or start a recoverable turn.
+        try:
+            preflight(route["_native_cli"], min(deadline - time.monotonic(), effective["timeout_seconds"]))
+        except QAError as exc:
+            return receipt(reason=f"{exc.code}: {exc}")
     results = []
     for index, part in enumerate(parts):
         attempt = 0
