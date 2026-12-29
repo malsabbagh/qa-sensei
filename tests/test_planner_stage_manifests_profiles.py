@@ -709,8 +709,7 @@ class PlannerStageManifestTests(unittest.TestCase):
                 self.assertTrue((rdir / "artifacts" / "sha256" / expected_sha).is_file())
 
     def test_openrouter_wrong_model_holds_before_validation_in_cli(self):
-        from contextlib import redirect_stdout
-        from unittest.mock import patch
+        from contextlib import chdir, redirect_stdout
         from qasensei import main
 
         with tempfile.TemporaryDirectory() as td:
@@ -725,7 +724,7 @@ class PlannerStageManifestTests(unittest.TestCase):
                 "provider": "openrouter", "model": model, "max_retries": 1,
             }}), encoding="utf-8")
             out = root / "workflow"
-            argv = ["qa-sensei", "plan-workflow", "--config", str(cfg), "--out-dir", str(out),
+            argv = ["plan-workflow", "--config", str(cfg), "--out-dir", str(out),
                     "--profiles", "installed-package/1", "--provider", "openrouter", "--model", model]
             for name, path in fixture_paths.items():
                 argv.extend((f"--{name}", str(path)))
@@ -744,12 +743,11 @@ class PlannerStageManifestTests(unittest.TestCase):
 
             env = {key: value for key, value in os.environ.items() if not key.startswith("SENSEI_")}
             env["OPENROUTER_API_KEY"] = "synthetic-no-network-fixture"
-            with patch.dict(os.environ, env, clear=True), patch(
+            with chdir(root), patch.dict(os.environ, env, clear=True), patch(
                 "qasensei_v2.planner.transport._http_post_json", side_effect=wrong_model,
             ) as sender:
                 with tempfile.TemporaryFile(mode="w+t") as stdout, redirect_stdout(stdout):
-                    with patch.object(sys, "argv", argv):
-                        self.assertEqual(main(), 2)
+                    self.assertEqual(main(argv), 2)
                     stdout.seek(0)
                     self.assertEqual(json.load(stdout)["status"], "hold")
                 _, stage_path, _ = stage_manifest_paths(out, "acceptance")
@@ -761,8 +759,7 @@ class PlannerStageManifestTests(unittest.TestCase):
                 self.assertEqual(result["route"]["execution"]["finish_reasons"], ["incomplete"])
                 self.assertEqual(result["hold_reasons"], ["incomplete_provider_output: incomplete"])
                 with tempfile.TemporaryFile(mode="w+t") as stdout, redirect_stdout(stdout):
-                    with patch.object(sys, "argv", [*argv, "--resume"]):
-                        self.assertEqual(main(), 2)
+                    self.assertEqual(main([*argv, "--resume"]), 2)
                     stdout.seek(0)
                     self.assertEqual(json.load(stdout)["code"], "incomplete_stage_requires_review")
                 self.assertEqual(sender.call_count, 1)
