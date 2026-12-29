@@ -209,6 +209,8 @@ def _default_transport_call(
     route: dict,
     messages: list[dict[str, str]],
 ) -> tuple[str, str, dict]:
+    # The wire tuple can carry provider usage even when not complete. Callers
+    # must inspect finish_reason before treating its text as a planner result.
     request_options = qualified_request_options(route)
     provider = route["provider"]
     base_url = route["base_url"].rstrip("/")
@@ -294,7 +296,7 @@ def _default_transport_call(
             raise QAError("OpenRouter returned an error envelope", code="invalid_provider_response")
         content, observed, usage = _extract_openai_response(resp, route["model"])
         if provider == "openrouter" and observed != route["model"]:
-            usage["finish_reason"] = "incomplete"
+            return "", observed, {**usage, "finish_reason": "incomplete"}
         return content, observed, usage
 
     raise QAError(f"unsupported provider: {provider!r}", code="invalid_routing_config")

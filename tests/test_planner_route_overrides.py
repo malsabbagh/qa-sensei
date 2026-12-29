@@ -1142,7 +1142,8 @@ class NativeApiRoutesTests(unittest.TestCase):
             self.assertEqual(payload["provider"], {"allow_fallbacks": False, "require_parameters": True})
             self.assertNotIn("models", payload)
             reply["model"] = "another/model"
-            self.assertEqual(_default_transport_call(route, [])[2]["finish_reason"], "incomplete")
+            content, observed, usage = _default_transport_call(route, [])
+            self.assertEqual((content, observed, usage["finish_reason"]), ("", "another/model", "incomplete"))
             reply.clear()
             reply["error"] = {"message": "fixture error"}
             with self.assertRaises(QAError) as provider_error:
