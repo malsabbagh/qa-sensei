@@ -69,13 +69,22 @@ PY="$WORK/builder/bin/python"
   --wheel "$WORK"/wheels/qa_sensei-*.whl --out "$WORK/r6"
 ```
 
-The harness builds two isolated, clean probe sources using `SOURCE_DATE_EPOCH=1766707200`.
+The first `build` command above packages QA-Sensei itself, not the probe. The
+second command calls `build_probe_wheel` twice; each probe build copies only
+`fixtures/architecture/retry-amplification/probe/pyproject.toml` and the
+`qa_r6_probe` package (excluding bytecode) to its own clean `src/` directory.
+It then runs the isolated interpreter's `-m build --no-isolation --wheel`
+from that copy, with `SOURCE_DATE_EPOCH=1766707200`, writing to a distinct
+`dist/`. Do not substitute a build of the QA root for these probe builds.
 Its isolated interpreter (`-I`) ignores Python's `PYTHONHASHSEED` startup
 variable; the digest check, not reliance on that variable, proves the archive
 identity. Both wheels must match the unchanged mapping pin
 `b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0` before any
 probe executes. A mismatched archive holds rather than updating the pin. The
-native command must also refuse a changed-byte probe without an execution bundle.
+native command must also refuse a changed-byte probe without an execution bundle
+in both retry topologies and the non-retryable case. Frozen replay uses retained
+evidence, not a current wheel: a forged probe digest with a valid outer index
+pin must still be refused.
 
 Read `r6/qualification.json`: the independent retry observations must be
 3 (passed), 9 (failed), 27 (failed), 9 (failed), 3 (passed), 1 (non-retryable,

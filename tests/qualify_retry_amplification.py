@@ -42,6 +42,8 @@ def git(repo, *args):
 
 
 def build_probe_wheel(root):
+    if root.exists():
+        raise ValueError("probe build destination must be absent")
     root.mkdir(mode=0o700)
     source = root / "src"
     source.mkdir()
@@ -178,6 +180,7 @@ def qualify(wheel, root):
     root.mkdir(mode=0o700)
     mapping_path = FIX / "mapping.json"
     approved_probe_pins = {row["probe_wheel_sha256"] for row in json.loads(mapping_path.read_bytes())["mappings"]}
+    assert len(approved_probe_pins) == 1, "the two benchmark modes must share one approved probe wheel"
     probe_wheel, probe_sha = build_probe_wheel(root / "probe-build")
     _, repeat_sha = build_probe_wheel(root / "probe-repeat")
     assert approved_probe_pins == {probe_sha} == {repeat_sha}, (
@@ -229,6 +232,7 @@ def qualify(wheel, root):
         "approved_baseline": approved_base,
         "python": sys.version,
         "runs": {},
+        "tampered_probe_refused": [],
     }
 
     for label, stage, mode, exp_status, exp_attempts, exp_control in candidate_revisions(repo):
@@ -244,7 +248,7 @@ def qualify(wheel, root):
                         "--frozen", frozen, "--frozen-sha256", frozen_sha,
                         "--mode", run_mode, "--out", destination, code=code)
 
-        if label == "client-only":
+        if label in ("client-only", "client-service", "non-retryable-control"):
             bad_probe = build_root / "tampered" / probe_wheel.name
             bad_probe.parent.mkdir()
             bad_probe.write_bytes(probe_wheel.read_bytes() + b"not the approved archive")
@@ -256,7 +260,7 @@ def qualify(wheel, root):
             # Native verification must reject the pin, not just fail for an unrelated reason.
             assert refused["code"] == "architecture_refused" and refused["error"] == "unapproved probe wheel", refused
             assert not any(invalid_out.glob("**/bundle")), refused
-            results["tampered_probe_refused"] = True
+            results["tampered_probe_refused"].append(label)
 
         if label == "client-service":
             # Borrowed pre-fix subject/receipt must be refused
@@ -411,6 +415,24 @@ def qualify(wheel, root):
             assert replayed["observed_attempts"] == entry["observed_attempts"]
             assert replayed["evidence"]["runtime_observation"]["trace_sha256"] == entry["trace_sha256"]
         entry["offline_replays"] = 2
+        if label == "client-service":
+            # Do not expect frozen replay to read a wheel. Forge its retained
+            # probe claim instead, and supply the new outer digest. Replay
+            # must reject the inconsistent proof even with a valid outer pin.
+            idx = br / "relocated/index.json"
+            original = idx.read_bytes()
+            forged = json.loads(original)
+            forged["evidence"]["probe_wheel_sha256"] = sha(b"not the approved probe")
+            idx.write_bytes(json.dumps(forged, ensure_ascii=False, sort_keys=True,
+                                       separators=(",", ":")).encode("utf-8") + b"\n")
+            changed_cmd = list(verify_cmd)
+            changed_cmd[changed_cmd.index("--index-sha256") + 1] = sha(idx.read_bytes())
+            try:
+                result = call(*changed_cmd, br / "snapshot.json", code=2)
+                assert result["code"] == "architecture_refused", result
+            finally:
+                idx.write_bytes(original)
+            results["tampered_probe_claim_replay_refused"] = True
 
     print(json.dumps(save(root / "qualification.json", results) and results, indent=2, sort_keys=True))
 
