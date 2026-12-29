@@ -1155,6 +1155,22 @@ class NativeApiRoutesTests(unittest.TestCase):
 
 
 class NativeCliCodecTests(unittest.TestCase):
+    def test_cli_sibling_options_do_not_change_http_reasoning_qualification(self):
+        candidate = {"provider": "openai", "model": "gpt-6.2-sol", "provider_options": {
+            "openai": {"reasoning_effort": "medium"},
+            "codex": {"reasoning_effort": "high"},
+        }}
+        route = resolve_stage_route(None, "verification", invocation=candidate, env={}, require_credentials=False)
+        self.assertEqual(route["request_options"], {"reasoning_effort": "medium"})
+        for options in (
+            {"openai": {"think": "high"}},
+            {"openai": {"reasoning_effort": "medium"}, "reasoning_effort": {"bogus": "high"}},
+            {"codex": {"reasoning_effort": "high"}},
+        ):
+            with self.subTest(options=options), self.assertRaises(QAError):
+                resolve_stage_route(None, "verification", invocation={**candidate, "provider_options": options},
+                                    env={}, require_credentials=False)
+
     def test_gemini_cli_requires_single_requested_labeled_request_and_no_tools(self):
         from copy import deepcopy
         from qasensei_v2.planner.native_cli import parse_gemini
