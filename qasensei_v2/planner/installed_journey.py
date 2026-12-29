@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..common import QAError, normalized_sha
+from ..profiles.installed_package import CORE_PROBES
 
 
 def unresolved_integration(scenario: dict, message: str):
@@ -11,8 +12,6 @@ def unresolved_integration(scenario: dict, message: str):
 
 def bind_installed_observations(sc: dict, override: dict) -> tuple[list[dict], dict]:
     """Bind each required read to a specific row. No model-provided argv or shell."""
-    from ..profiles.installed_package import CORE_PROBES
-
     steps = sc["steps"]
     names = [step["action"] for step in steps]
     if names == ["assert_json"]:

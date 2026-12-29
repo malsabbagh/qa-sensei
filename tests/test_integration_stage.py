@@ -174,17 +174,25 @@ class IntegrationStageTests(unittest.TestCase):
         plan["scenarios"].extend([pre_other, landed, landed_other])
         inspected = []
 
-        def execute(answer):
+        packets = []
+
+        def execute(*answers):
+            pending = iter(answers)
+
             def fake(_route, messages):
-                inspected.append(json.loads(messages[1]["content"])["input"])
-                return json.dumps(answer), "fixture", {"input_tokens": 1, "output_tokens": 1,
+                packet = json.loads(messages[1]["content"])
+                packets.append(packet)
+                inspected.append(packet["input"])
+                return json.dumps(next(pending)), "fixture", {"input_tokens": 1, "output_tokens": 1,
                                                        "total_tokens": 2, "cost_usd": None, "known": True}
 
             return run_integration_stage(
                 request_id="req", operation_id="op", attempt_id="att", subject=subject,
                 verification_output=verification, interface_contracts=[{"name": "ledger-store"}],
-                qualified_environments=[profile], route=_route("integration"),
-                transport_fn=fake, mode="mock", require_landed_scenario=True,
+                qualified_environments=[profile], route=resolve_stage_route(
+                    None, "integration", env={}, invocation={"provider": "local-ollama", "model": "fixture",
+                                                              "max_retries": len(answers) - 1},
+                ), transport_fn=fake, mode="mock", require_landed_scenario=True,
             )
 
         result = execute(plan)
@@ -206,6 +214,27 @@ class IntegrationStageTests(unittest.TestCase):
         self.assertEqual(held["status"], "hold")
         self.assertTrue(held["hold_reasons"][0].startswith("unresolved_integration_scenario:"))
         self.assertIn("cannot execute 'assert_json' as an installed CLI read", held["hold_reasons"][0])
+
+        # A repair answer can pass plan structure and still fail executable binding.
+        self.assertEqual(validate_integration_plan(
+            unsupported, verification["payload"], expected_parent_digest=verification["artifact_digest"],
+            qualified_environments={profile}, require_persistence_restart=True, require_landed_scenario=True,
+        ), unsupported)
+        failed_repair = execute(invalid, unsupported)
+        self.assertEqual(failed_repair["status"], "hold")
+        self.assertIsNone(failed_repair["payload"])
+        self.assertEqual(failed_repair["route"]["calls"], 2)
+        self.assertEqual(failed_repair["route"]["repair_attempts"], 1)
+        self.assertEqual(failed_repair["hold_reasons"], held["hold_reasons"])
+        self.assertNotIn("repair_diagnostic", packets[-2])
+        self.assertTrue(packets[-1]["repair_diagnostic"]["validation_error"].startswith("missing_restart_control:"))
+
+        repaired = execute(unsupported, plan)
+        self.assertEqual(repaired["status"], "completed")
+        self.assertEqual(repaired["route"]["calls"], 2)
+        self.assertEqual(repaired["route"]["repair_attempts"], 1)
+        self.assertEqual(packets[-1]["repair_diagnostic"]["validation_error"], held["hold_reasons"][0])
+
 
     def test_installed_restart_binding_uses_the_same_native_action_contract(self):
         from qasensei_v2.planner.installed_journey import (
