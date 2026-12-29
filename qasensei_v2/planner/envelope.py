@@ -252,7 +252,7 @@ def _validate_route_receipt(route: object) -> dict:
             validate_v2("stage-reasoning-receipt", route["reasoning"])
         except InvalidV2 as exc:
             raise QAError("invalid route.reasoning receipt", code="invalid_envelope") from exc
-        if route.get("provider") != "openai-compatible" or route.get("base_url_host") != "api.openai.com":
+        if route.get("provider") not in {"openai", "openai-compatible"} or route.get("base_url_host") != "api.openai.com":
             raise QAError("reasoning receipt does not match the adapter", code="invalid_envelope")
         extra["reasoning"] = dict(route["reasoning"])
     if isinstance(route, dict) and "execution" in route:

@@ -16,6 +16,7 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from ..common import CAP, QAError, loads_strict, read_regular
+from ..api_profiles import NATIVE_API_PROFILES, QA_PROVIDERS
 from .budgets import NATIVE_FIELDS, environment_controls, resolve_budget, validate_controls
 from .reasoning import (
     FIRST_PARTY_OPENAI_BASE as _FIRST_PARTY_OPENAI_BASE,
@@ -43,15 +44,12 @@ PLANNER_STAGES = (
     "failure-analysis",
 )
 
-SUPPORTED_PROVIDERS = (
-    "local-ollama",
-    "cloud-ollama",
-    "openai-compatible",
-)
+SUPPORTED_PROVIDERS = QA_PROVIDERS
 
 DEFAULT_BASE_URLS = {
     "local-ollama": "http://127.0.0.1:11434/api",
     "cloud-ollama": "https://ollama.com/api",
+    **{key: profile[0] for key, profile in NATIVE_API_PROFILES.items()},
 }
 
 # Canonical adapter capabilities, not default provider or model selections.
@@ -60,6 +58,7 @@ DEFAULT_CREDENTIAL_ENVS = {
     "local-ollama": None,
     "cloud-ollama": "OLLAMA_API_KEY",
     "openai-compatible": "OPENAI_API_KEY",
+    **{key: profile[1] for key, profile in NATIVE_API_PROFILES.items()},
 }
 
 _FORBIDDEN_SECRET_KEYS = frozenset({
@@ -200,14 +199,22 @@ def _normalize_route(route: object, path: str, *, stage: str | None = None) -> d
             code="invalid_routing_config",
         )
 
+    if provider in NATIVE_API_PROFILES and base_url != DEFAULT_BASE_URLS[provider]:
+        raise QAError(f"{path}.base_url must match the native {provider} endpoint",
+                      code="invalid_routing_config")
+
     # Check the actual pair for every source, including native profiles.
     # Unrecognized names remain usable without optional model capabilities.
     if (
         model in {"none", "unconfigured"}
         or (provider == "local-ollama" and model.endswith((":cloud", "-cloud")))
         or (provider in {"local-ollama", "cloud-ollama"} and known_first_party_model(model))
-        or (provider == "openai-compatible" and base_url == _FIRST_PARTY_OPENAI_BASE
+        or (provider in {"openai", "openai-compatible"} and base_url == _FIRST_PARTY_OPENAI_BASE
             and ":" in model and not model.startswith("ft:"))
+        or (provider == "openai" and "/" in model)
+        or (provider == "gemini" and not re.fullmatch(r"gemini-[A-Za-z0-9._-]+", model))
+        or (provider == "openrouter" and (not re.fullmatch(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._:-]+", model)
+                                           or model.startswith("openrouter/")))
     ):
         if stage is not None:
             raise _route_missing(stage, "incompatible_model")
@@ -228,6 +235,9 @@ def _normalize_route(route: object, path: str, *, stage: str | None = None) -> d
     else:
         cred_env = DEFAULT_CREDENTIAL_ENVS[provider]
 
+    if provider in NATIVE_API_PROFILES and cred_env != DEFAULT_CREDENTIAL_ENVS[provider]:
+        raise QAError(f"{path}.credential_env must match the native {provider} key binding",
+                      code="invalid_routing_config")
     if provider == "cloud-ollama" and not cred_env:
         raise QAError(
             f"{path}.credential_env is required for cloud-ollama",

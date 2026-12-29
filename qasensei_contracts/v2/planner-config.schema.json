@@ -106,7 +106,10 @@
           "enum": [
             "local-ollama",
             "cloud-ollama",
-            "openai-compatible"
+            "openai-compatible",
+            "openai",
+            "gemini",
+            "openrouter"
           ]
         },
         "model": {
@@ -243,7 +246,10 @@
           "enum": [
             "local-ollama",
             "cloud-ollama",
-            "openai-compatible"
+            "openai-compatible",
+            "openai",
+            "gemini",
+            "openrouter"
           ]
         },
         "model": {

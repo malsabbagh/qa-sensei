@@ -194,9 +194,38 @@ From this checkout or the extracted source archive, install with
 `qa-sensei workflow-explain` to inspect the defaults without a model call.
 The wheel does not install checkout defaults into other directories. To
 switch all QA stages to first-party OpenAI, set `SENSEI_QA_PROVIDER` to
-`openai-compatible` and `SENSEI_QA_MODEL` to your OpenAI model; the pair
+`openai` and `SENSEI_QA_MODEL` to your OpenAI model; the pair
 overrides the checkout config. For just one stage, use the corresponding
 stage-scoped pair below.
+
+### Direct APIs and legacy endpoints
+
+`openai` pins the first-party Chat Completions endpoint and `OPENAI_API_KEY`
+and uses `max_completion_tokens` without forced sampling. `gemini` selects
+Google's Gemini `generateContent` API, a `gemini-*` model ID, and `GEMINI_API_KEY`.
+`openrouter` selects OpenRouter's Chat Completions API, a named `vendor/model`,
+and `OPENROUTER_API_KEY`. It disables upstream fallback, does not use automatic
+router aliases, and refuses a completion whose reported model differs from
+the requested slug. For these native selectors the endpoint and credential
+binding cannot be overridden. `openai-compatible` still accepts the existing
+custom native JSON endpoint and credential association; existing configurations
+using the first-party OpenAI endpoint also retain their old identity. Do not
+switch providers on an old operation to force it to resume.
+
+For example, before initiating any request:
+
+```sh
+qa-sensei planner-validate-config --stage verification --provider openai \
+  --model gpt-6.2-sol --reasoning medium --allow-missing-credentials
+```
+
+This verifies configuration and admitted capability, not API authentication
+or live support. Only the exact first-party capability table implies optional
+reasoning options. A Gemini or OpenRouter route with an unadmitted reasoning
+option is held; it is not silently dropped. Token counts and actual charges are
+unknown when the response contract does not establish them. These native routes
+have offline contract coverage; exact live fixtures are manually qualified
+independently and do not run in CI.
 
 ### Example configuration for another checkout
 

@@ -708,6 +708,62 @@ class PlannerStageManifestTests(unittest.TestCase):
                 self.assertEqual(pins.get(f"planner_stage_manifest:{sid}"), expected_sha)
                 self.assertTrue((rdir / "artifacts" / "sha256" / expected_sha).is_file())
 
+    def test_openrouter_wrong_model_holds_before_validation_in_cli(self):
+        from contextlib import chdir, redirect_stdout
+        from qasensei import main
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fixture_paths = {}
+            for name, value in (("story", _story()), ("subject", _subject()), ("contracts", _contracts())):
+                fixture_paths[name] = root / f"{name}.json"
+                fixture_paths[name].write_text(json.dumps(value), encoding="utf-8")
+            cfg = root / "config.json"
+            model = "deepseek/deepseek-v4.1-flash"
+            cfg.write_text(json.dumps({"schema": "sensei.qa.planner-config/1.0", "default_route": {
+                "provider": "openrouter", "model": model, "max_retries": 1,
+            }}), encoding="utf-8")
+            out = root / "workflow"
+            argv = ["plan-workflow", "--config", str(cfg), "--out-dir", str(out),
+                    "--profiles", "installed-package/1", "--provider", "openrouter", "--model", model]
+            for name, path in fixture_paths.items():
+                argv.extend((f"--{name}", str(path)))
+
+            def wrong_model(url, payload, **kwargs):
+                self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
+                self.assertEqual(payload["model"], model)
+                packet = json.loads(payload["messages"][1]["content"])
+                self.assertEqual(packet["payload_schema"], "sensei.qa.acceptance-plan/1.0")
+                # Otherwise-valid payload; the wrong model alone must prevent acceptance.
+                return {"model": "alternate/model", "choices": [{
+                    "finish_reason": "stop", "message": {
+                        "content": _stage_payload(packet["payload_schema"], packet["input"]),
+                    },
+                }]}
+
+            env = {key: value for key, value in os.environ.items() if not key.startswith("SENSEI_")}
+            env["OPENROUTER_API_KEY"] = "synthetic-no-network-fixture"
+            with chdir(root), patch.dict(os.environ, env, clear=True), patch(
+                "qasensei_v2.planner.transport._http_post_json", side_effect=wrong_model,
+            ) as sender:
+                with tempfile.TemporaryFile(mode="w+t") as stdout, redirect_stdout(stdout):
+                    self.assertEqual(main(argv), 2)
+                    stdout.seek(0)
+                    self.assertEqual(json.load(stdout)["status"], "hold")
+                _, stage_path, _ = stage_manifest_paths(out, "acceptance")
+                result = json.loads(stage_path.read_bytes())
+                self.assertEqual(result["status"], "hold")
+                self.assertIsNone(result["payload"])
+                self.assertEqual(result["route"]["calls"], 1)
+                self.assertEqual(result["route"]["repair_attempts"], 0)
+                self.assertEqual(result["route"]["execution"]["finish_reasons"], ["incomplete"])
+                self.assertEqual(result["hold_reasons"], ["incomplete_provider_output: incomplete"])
+                with tempfile.TemporaryFile(mode="w+t") as stdout, redirect_stdout(stdout):
+                    self.assertEqual(main([*argv, "--resume"]), 2)
+                    stdout.seek(0)
+                    self.assertEqual(json.load(stdout)["code"], "incomplete_stage_requires_review")
+                self.assertEqual(sender.call_count, 1)
+
     def test_installed_cli_resume_replay_and_tamper_refusal(self):
         cli = Path(sys.executable).with_name("qa-sensei")
         if not cli.is_file():

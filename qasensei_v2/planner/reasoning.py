@@ -6,14 +6,15 @@ from importlib.resources import files
 import re
 
 from ..common import QAError, loads_strict, sha256_bytes
+from ..api_profiles import OPENAI_BASE as FIRST_PARTY_OPENAI_BASE
 
-FIRST_PARTY_OPENAI_BASE = "https://api.openai.com/v1"
 _OPENAI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _PORTABLE_INTENTS = frozenset({"off", "low", "medium", "high"})
 _REASONING_INTENTS = _OPENAI_EFFORTS | _PORTABLE_INTENTS
 _LEVEL_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _PARAMETER = {
     "openai-compatible": "reasoning_effort",
+    "openai": "reasoning_effort",
     "local-ollama": "think",
     "cloud-ollama": "think",
 }
@@ -79,7 +80,7 @@ def known_first_party_model(model: str) -> bool:
 
 
 def _exact_capability(route: dict) -> tuple[dict | None, dict | None]:
-    if route.get("provider") != "openai-compatible" or route.get("base_url") != FIRST_PARTY_OPENAI_BASE:
+    if route.get("provider") not in {"openai", "openai-compatible"} or route.get("base_url") != FIRST_PARTY_OPENAI_BASE:
         return None, None
     catalog, digest = _catalog()
     record = next(
@@ -117,7 +118,7 @@ def validate_option_map(value: object, path: str) -> dict:
 
 
 def _is_wire_value(provider: str, value: object) -> bool:
-    if provider == "openai-compatible":
+    if provider in {"openai", "openai-compatible"}:
         return isinstance(value, str) and value in _OPENAI_EFFORTS
     if provider in {"local-ollama", "cloud-ollama"}:
         return type(value) is bool or (isinstance(value, str) and bool(_LEVEL_RE.fullmatch(value)))
@@ -195,7 +196,10 @@ def resolve_reasoning(layers: list[tuple[str, dict]], route: dict, stage: str, a
     if not portable and not native:
         return provenance
     detail = {"stage": stage, "provider": provider, "model": route["model"]}
-    parameter = _PARAMETER[provider]
+    parameter = _PARAMETER.get(provider)
+    if parameter is None:
+        raise QAError("the selected native adapter has no admitted reasoning option",
+                      code="unsupported_reasoning", details=detail)
     intent = validate_intent(portable[1]["reasoning"], "reasoning") if portable else None
     record, capability = _exact_capability(route)
     if record is None:
