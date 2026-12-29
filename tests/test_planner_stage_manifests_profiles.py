@@ -776,7 +776,7 @@ class PlannerStageManifestTests(unittest.TestCase):
             account.mkdir(); prompts.mkdir()
             (prompts / "advice.md").write_text("Suggest useful edge cases.", encoding="utf-8")
             launcher.write_text(f"#!{sys.executable}\n" + f'''
-import json, os, sys
+import json, os, sys, tomllib
 from pathlib import Path
 if sys.argv[1:] == ["--version"]:
     print("codex-cli 42.7.3-test"); sys.exit(0)
@@ -784,6 +784,9 @@ if sys.argv[1:] == ["login", "status"]:
     print("Logged in using ChatGPT", file=sys.stderr); sys.exit(0)
 assert "OPENAI_API_KEY" not in os.environ and os.environ["HOME"] == os.getcwd()
 assert sys.argv[1] == "exec" and "--ephemeral" in sys.argv and "--ignore-user-config" in sys.argv
+for idx, tok in enumerate(sys.argv):
+    if tok == "-c":
+        assert isinstance(tomllib.loads(sys.argv[idx + 1]), dict)
 model = sys.argv[sys.argv.index("--model") + 1]
 assert model in ("synthetic-qa-primary", "synthetic-qa-integration") and sys.argv[-1] == "-"
 packet = json.loads(sys.stdin.read().splitlines()[-1]); schema = packet["payload_schema"]
@@ -1583,24 +1586,26 @@ class NativeCLIRegressionTests(unittest.TestCase):
             }
             out_dir = root / "wf"
 
-            def fake_incomplete(_route, _messages):
-                return ('{"criteria":[]}', "synthetic-gemini",
-                        {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
-                         "cost_usd": None, "known": True, "finish_reason": "incomplete"})
+            for case_text in ('{"criteria":[]}', ""):
+                with self.subTest(text=case_text):
+                    def fake_incomplete(_route, _messages, _t=case_text):
+                        return (_t, "synthetic-gemini",
+                                {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                                 "cost_usd": None, "known": True, "finish_reason": "incomplete"})
 
-            res = run_planning_workflow(
-                request_id="r-inc",
-                operation_id="op-inc",
-                subject=_subject(),
-                story_input=_story(),
-                qualified_profiles=["installed-package/1"],
-                planner_config=cfg,
-                interface_contracts=_contracts(),
-                out_dir=out_dir,
-                transport_fn=fake_incomplete,
-            )
-            self.assertEqual(res["manifest"]["status"], "hold")
-            self.assertEqual(res["stage_manifests"]["acceptance"]["status"], "held")
+                    res = run_planning_workflow(
+                        request_id="r-inc",
+                        operation_id="op-inc-" + ("nonempty" if case_text else "empty"),
+                        subject=_subject(),
+                        story_input=_story(),
+                        qualified_profiles=["installed-package/1"],
+                        planner_config=cfg,
+                        interface_contracts=_contracts(),
+                        out_dir=root / ("wf-nonempty" if case_text else "wf-empty"),
+                        transport_fn=fake_incomplete,
+                    )
+                    self.assertEqual(res["manifest"]["status"], "hold")
+                    self.assertEqual(res["stage_manifests"]["acceptance"]["status"], "held")
 
 
 if __name__ == "__main__":

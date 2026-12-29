@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import stat
 from tempfile import TemporaryDirectory
 import time
 
@@ -114,6 +115,18 @@ def _gemini_settings(cwd, model):
     if cfg.is_symlink():
         raise QAError("Gemini CLI settings directory must not be a symlink", code="unavailable_route")
     cfg.mkdir(mode=0o700, exist_ok=True)
+    try:
+        st = os.lstat(cfg)
+        resolved_cfg = cfg.resolve(strict=True)
+        resolved_cwd = cwd.resolve(strict=True)
+    except OSError as exc:
+        raise QAError("Gemini CLI settings directory could not be verified", code="unavailable_route") from exc
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or (hasattr(os, "getuid") and st.st_uid != os.getuid())
+        or resolved_cfg != resolved_cwd / ".gemini"
+    ):
+        raise QAError("Gemini CLI settings directory failed safety check", code="unavailable_route")
     os.chmod(cfg, 0o700)
     states = ("terminal", "transient", "not_found", "unknown")
     only_model = [{"model": model, "isLastResort": True, "maxAttempts": 1,
