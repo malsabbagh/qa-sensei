@@ -151,8 +151,12 @@ The index identifies missing coverage for inspection and does not authorize
 a paid replay. An interrupted provider response or an incomplete batch
 cannot be retried by passing `--resume` or `--prior-manifest` for the same live
 operation. Inspect the hold and confirm the provider outcome before deciding
-whether to start a new operation. With a new `--operation-id` and `--out-dir`,
-`--resume --stage-dir <previous-run>` can reuse completed checkpoints. Older receipts still replay offline.
+whether to start a new operation. After review, start a distinct operation with a
+new `--operation-id`, an absent `--out-dir`, and
+`--prior-manifest <previous-run>/workflow-manifest.json`. Do not pass `--resume`
+or `--stage-dir` for that replan. Completed stages whose inputs still match are
+reused; changed stages and their dependents are planned under the new operation.
+Older complete receipts still replay offline.
 
 A provider-reported length stop, explicit incomplete status, refusal or
 empty response cannot produce completion, even if the content parses.
@@ -657,8 +661,12 @@ reconcile it before explicitly starting a distinct operation in a fresh output
 directory. This is not an exactly-once guarantee from the provider.
 
 A moved/copied directory is not the live writer. Verified completed stages
-can be projected without dispatch by passing `--resume --stage-dir <copy>`
-and a distinct `--out-dir`. Older complete manifest/output pairs remain
+can be projected without dispatch by passing
+`--resume --operation-id <original-id> --stage-dir <copy> --out-dir <new-projection-dir>`.
+Keep the original operation ID and use an absent destination. Substituting a new
+ID returns `planner_reconciliation_required` (`run_operation_mismatch`) before
+dispatch. This projection cannot resume the original writer. Older complete
+manifest/output pairs remain
 replayable; an orphan legacy artifact or unprovable unfinished legacy stage
 holds rather than inferring that no prior send occurred. Workspace pins and
 events are projections of the native outcome and are reconciled without
@@ -667,10 +675,32 @@ reappending the same event. The local writer is not a cross-host lease.
 Start a new operation with an absent output path. An existing directory,
 even an empty one, returns `output_exists`. If recovery reports a linked
 or replaced projection, stop all writers and preserve the original directory
-and its attempt records. Check the run identity and the completed outcome
-before using a verified copy as `--stage-dir` with `--resume` and a fresh
-`--out-dir`. Never delete a link or an intent to force a retry. An uncertain
-send still requires reconciliation with the original provider record.
+and its attempt records. Never delete a link or an intent to force a retry.
+An uncertain send still requires reconciliation with the original provider record.
+
+For example, run these alternatives with the same story, subject, contracts,
+profiles, and route configuration as the original (append those common flags to
+each command):
+
+```sh
+# Original writer, including a zero-call replay of a terminal hold.
+qa-sensei plan-workflow --operation-id op-workflow-1 --out-dir A-dir --resume
+
+# A new, explicitly reviewed operation; A-dir is not modified.
+qa-sensei plan-workflow --operation-id op-separate-2 --out-dir B-dir \
+  --prior-manifest A-dir/workflow-manifest.json
+
+# Replay the new operation without passing --prior-manifest again.
+qa-sensei plan-workflow --operation-id op-separate-2 --out-dir B-dir --resume
+```
+
+For an offline exercise, install the candidate QA wheel in a clean venv. From
+outside the source tree, run the installed interpreter with
+`-B -m unittest discover -s "$REPO/tests" -p test_planner_stage_manifests_profiles.py -k test_installed_cli_resume_replay_and_tamper_refusal -v`.
+The loopback fixture confirms an unchanged Acceptance is not called again, the
+new operation runs only Verification and Integration after the known failure,
+and repeated replay, a mismatched operation ID, and tampered artifact bytes
+produce no model calls.
 
 
 ### Installed `#83` live qualification receipt (`ledger-cli-v2`, `installed-package/1`)
