@@ -178,6 +178,15 @@ def build_candidate_subject(repo, base_commit, probe_wheel, probe_sha, build_roo
     }
 
 
+def require_reproduced_probe(approved_pins, first_digest, repeat_digest, builder_versions):
+    """Stop qualification before execution unless both builds match one approved pin."""
+    if approved_pins != {first_digest} or approved_pins != {repeat_digest}:
+        raise ValueError(
+            "R6 probe wheel reproduction failed before execution; see docs/architecture-assurance.md",
+            sorted(approved_pins), first_digest, repeat_digest, builder_versions,
+        )
+
+
 def qualify(wheel, root):
     if not __debug__:
         raise RuntimeError("R6 qualification requires enabled assertions")
@@ -186,20 +195,19 @@ def qualify(wheel, root):
     locked_versions = dict(line.split("==", maxsplit=1) for line in
                            BUILDER_LOCK.read_text(encoding="utf-8").splitlines()
                            if line.strip() and not line.startswith("#"))
-    try:
-        builder_versions = {pkg: version(pkg) for pkg in locked_versions}
-    except PackageNotFoundError as exc:
-        raise RuntimeError(f"R6 probe builder lacks {exc.name}; use the documented wheelhouse lock") from exc
+    builder_versions = {}
+    for pkg in locked_versions:
+        try:
+            builder_versions[pkg] = version(pkg)
+        except PackageNotFoundError as exc:
+            raise RuntimeError(f"R6 probe builder lacks {pkg}; use the documented wheelhouse lock") from exc
     if builder_versions != locked_versions:
         raise RuntimeError(f"R6 probe builder package mismatch: expected {locked_versions}; found {builder_versions}")
     approved_probe_pins = {row["probe_wheel_sha256"] for row in json.loads(mapping_path.read_bytes())["mappings"]}
     assert len(approved_probe_pins) == 1, "the two benchmark modes must share one approved probe wheel"
     probe_wheel, probe_sha = build_probe_wheel(root / "probe-build")
     _, repeat_sha = build_probe_wheel(root / "probe-repeat")
-    assert approved_probe_pins == {probe_sha} == {repeat_sha}, (
-        "Pinned probe wheel reproduction failed before execution; see the builder recipe in docs/architecture-assurance.md",
-        sorted(approved_probe_pins), probe_sha, repeat_sha, builder_versions,
-    )
+    require_reproduced_probe(approved_probe_pins, probe_sha, repeat_sha, builder_versions)
     venv.create(root / "env", with_pip=True)
     bin_dir = root / "env/bin"
     cli = bin_dir / "qa-sensei"
@@ -452,7 +460,8 @@ def qualify(wheel, root):
                 idx.write_bytes(original)
             results["tampered_probe_claim_replay_refused"] = True
 
-    assert results["tampered_probe_refused"] == list(TAMPER_MODES), results
+    assert len(results["tampered_probe_refused"]) == len(set(TAMPER_MODES)), results
+    assert set(results["tampered_probe_refused"]) == set(results["runs"]) == set(TAMPER_MODES), results
     assert results["tampered_probe_claim_replay_refused"] is True, results
     print(json.dumps(save(root / "qualification.json", results) and results, indent=2, sort_keys=True))
 

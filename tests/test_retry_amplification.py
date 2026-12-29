@@ -32,6 +32,22 @@ from qasensei_v2.architecture.retry import (
 from qasensei_v2.common import QAError, canon, normalized_sha as digest, sha256_bytes
 from qasensei_v2.contracts import InvalidV2
 
+from qualify_retry_amplification import require_reproduced_probe
+
+
+class ProbeBuildPinTests(unittest.TestCase):
+    def test_first_and_repeat_builds_independently_require_the_approved_pin(self):
+        approved = "1" * 64
+        changed = "2" * 64
+        versions = {"fixture-builder": "1.0"}
+        require_reproduced_probe({approved}, approved, approved, versions)
+        for first, repeat in ((approved, changed), (changed, approved), (changed, changed)):
+            with self.subTest(first=first, repeat=repeat), self.assertRaisesRegex(
+                ValueError, "failed before execution",
+            ):
+                require_reproduced_probe({approved}, first, repeat, versions)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 ARCH_PKG = ROOT / "qasensei_v2/architecture"
 REVIEW_R6 = ROOT / "fixtures/architecture/review-r6"

@@ -51,8 +51,7 @@ The original approved archive is reproduced on macOS 26.5.1 arm64 with the
 python.org CPython 3.14.6 build (`c63aec69bd5`) and zlib 1.2.12; use the four
 versions in the [fixture builder lock](../fixtures/architecture/retry-amplification/builder-requirements.txt).
 Setuptools supplies the wheel command, so a separate `wheel` distribution is
-not needed. Setuptools 84.2.1 produced a different archive and is not this
-qualification environment. Other platforms or toolchains are unqualified unless
+not needed. Other platforms or toolchains are unqualified unless
 they reproduce the exact approved bytes.
 
 Build and pin the **QA-Sensei candidate** separately, then set `QA_WHEEL` to
@@ -61,6 +60,10 @@ fresh scratch and preload an absolute local wheelhouse during the dependency
 staging step. After staging, package installation and qualification are offline:
 
 ```sh
+# Example: QA_WHEEL=/absolute/path/to/qa_sensei-0.1.0a2-py3-none-any.whl
+: "${QA_WHEEL:?Set QA_WHEEL to the pinned QA-Sensei candidate wheel}"
+case "$QA_WHEEL" in /*) ;; *) exit 2 ;; esac
+test -f "$QA_WHEEL" || exit 2
 REPO="$PWD"; WORK=$(mktemp -d)
 python3.14 -m venv "$WORK/builder"
 PY="$WORK/builder/bin/python"
