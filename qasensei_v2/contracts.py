@@ -25,6 +25,7 @@ from .common import (
     sha256_bytes,
 )
 from .lifecycle import HANDLE_SCHEMA, HANDLE_STATUSES
+from .api_profiles import QA_PROVIDERS
 
 DIALECT = "https://json-schema.org/draft/2020-12/schema"
 
@@ -142,7 +143,7 @@ def _planner_route(controls):
     return {
         "type": "object",
         "properties": {
-            "provider": _choice("local-ollama", "cloud-ollama", "openai-compatible"),
+            "provider": _choice(*QA_PROVIDERS),
             "model": TEXT,
             "base_url": TEXT,
             "credential_env": NULLABLE_TEXT,

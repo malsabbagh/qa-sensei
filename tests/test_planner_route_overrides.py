@@ -1026,3 +1026,117 @@ class CapabilityConformanceTests(unittest.TestCase):
                         "expect": {"provider": "openai-compatible", "model": "gpt-6.2-sol"},
                     })
                 sender.assert_not_called()
+
+
+class NativeApiRoutesTests(unittest.TestCase):
+    def test_first_party_openai_has_disjoint_binding_and_legacy_digest(self):
+        from qasensei_v2.planner.routing import route_identity
+        opts = dict(env={}, require_credentials=False)
+        first = resolve_stage_route(None, "verification", invocation={
+            "provider": "openai", "model": "gpt-6.2-sol", "reasoning": "medium",
+        }, **opts)
+        self.assertEqual(first["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(first["credential_env"], "OPENAI_API_KEY")
+        self.assertEqual(first["request_options"], {"reasoning_effort": "medium"})
+        legacy = resolve_stage_route(None, "verification", invocation={
+            "provider": "openai-compatible", "model": "gpt-6.2-sol", "reasoning": "medium",
+        }, **opts)
+        self.assertEqual(legacy["request_options"], first["request_options"])
+        self.assertNotEqual(route_identity(first), route_identity(legacy))
+        from unittest.mock import patch
+        from qasensei_v2.planner.transport import _default_transport_call
+        first = {**first, "max_tokens": 222}
+        reply = {"model": first["model"], "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), patch(
+            "qasensei_v2.planner.transport._http_post_json", return_value=reply,
+        ) as sender:
+            self.assertEqual(_default_transport_call(first, [])[2]["finish_reason"], "stop")
+            self.assertEqual(sender.call_args.args[0], "https://api.openai.com/v1/chat/completions")
+            self.assertEqual(sender.call_args.args[1]["max_completion_tokens"], 222)
+            self.assertNotIn("temperature", sender.call_args.args[1])
+            self.assertNotIn("max_tokens", sender.call_args.args[1])
+        with self.assertRaises(QAError) as missing:
+            resolve_stage_route(None, "verification", env={"GEMINI_API_KEY": "fixture"},
+                                invocation={"provider": "openai", "model": "gpt-6.2-sol"})
+        self.assertEqual(missing.exception.code, "missing_credentials")
+        for fields in ({"base_url": "https://custom.example/v1"}, {"credential_env": "ROUTER_KEY"}):
+            with self.subTest(fields=fields), self.assertRaises(QAError) as refusal:
+                resolve_stage_route({"schema": NATIVE["schema"], "default_route": {
+                    "provider": "openai", "model": "gpt-6.2-sol", **fields,
+                }}, "verification", **opts)
+            self.assertEqual(refusal.exception.code, "invalid_routing_config")
+
+    def test_installed_entry_point_preflights_api_routes_and_unknown_reasoning(self):
+        with tempfile.TemporaryDirectory() as td:
+            for provider, model, endpoint in (
+                ("openai", "gpt-6.2-sol", "api.openai.com"),
+                ("gemini", "gemini-3.5-flash", "generativelanguage.googleapis.com"),
+                ("openrouter", "deepseek/deepseek-v4.1-flash", "openrouter.ai"),
+            ):
+                with self.subTest(provider=provider):
+                    child_env = {key: value for key, value in os.environ.items()
+                                 if not key.startswith("SENSEI_") and key not in
+                                 {"OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"}}
+                    proc = subprocess.run([*_cli(), "planner-validate-config", "--stage", "verification",
+                                           "--provider", provider, "--model", model, "--allow-missing-credentials"],
+                                          cwd=td, env=child_env, capture_output=True, check=True, timeout=20)
+                    route = json.loads(proc.stdout)["resolved_route"]
+                    self.assertEqual((route["provider"], route["base_url_host"]), (provider, endpoint))
+                    self.assertFalse(route["credential_present"])
+                    if provider != "openai":
+                        with self.assertRaises(QAError) as unsupported:
+                            resolve_stage_route(None, "verification", env={}, require_credentials=False,
+                                                invocation={"provider": provider, "model": model, "reasoning": "high"})
+                        self.assertEqual(unsupported.exception.code, "unsupported_reasoning")
+
+    def test_gemini_native_http_binding_and_completion(self):
+        from unittest.mock import patch
+        from qasensei_v2.planner.transport import _default_transport_call
+        messages = [{"role": "system", "content": "Produce QA JSON"}, {"role": "user", "content": "{}"}]
+        route = resolve_stage_route(None, "acceptance", env={}, require_credentials=False,
+                                    invocation={"provider": "gemini", "model": "gemini-3.5-flash", "max_output_tokens": 100})
+        body = {"modelVersion": "gemini-3.5-flash-001", "usageMetadata": {
+            "promptTokenCount": 8, "candidatesTokenCount": 9, "thoughtsTokenCount": 3, "totalTokenCount": 20,
+        }, "candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"thought": True, "text": "Excluded"}, {"text": "{}"},
+        ]}}]}
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch(
+            "qasensei_v2.planner.transport._http_post_json", return_value=body,
+        ) as sender:
+            output, observed, usage = _default_transport_call(route, messages)
+            self.assertEqual((output, observed), ("{}", "gemini-3.5-flash-001"))
+            self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]), (8, 12, 20))
+            self.assertIsNone(usage["cost_usd"])
+            url, payload = sender.call_args.args
+            self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent")
+            self.assertEqual(payload["systemInstruction"]["parts"], [{"text": "Produce QA JSON"}])
+            self.assertEqual(payload["generationConfig"]["maxOutputTokens"], 100)
+            self.assertEqual(sender.call_args.kwargs["headers"]["x-goog-api-key"], "test-key")
+            self.assertNotIn("Authorization", sender.call_args.kwargs["headers"])
+            body["candidates"][0]["finishReason"] = "MAX_TOKENS"
+            self.assertEqual(_default_transport_call(route, messages)[2]["finish_reason"], "length")
+            sender.reset_mock()
+            with self.assertRaises(QAError):
+                _default_transport_call({**route, "base_url": "https://custom.example/v1"}, messages)
+            sender.assert_not_called()
+
+    def test_openrouter_disables_upstream_fallback_and_refuses_model_mismatch(self):
+        from unittest.mock import patch
+        from qasensei_v2.planner.transport import _default_transport_call
+        model = "deepseek/deepseek-v4.1-flash"
+        route = resolve_stage_route(None, "acceptance", env={}, require_credentials=False,
+                                    invocation={"provider": "openrouter", "model": model})
+        reply = {"model": model, "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}), patch(
+            "qasensei_v2.planner.transport._http_post_json", return_value=reply,
+        ) as sender:
+            self.assertEqual(_default_transport_call(route, [])[2]["finish_reason"], "stop")
+            url, payload = sender.call_args.args
+            self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
+            self.assertEqual(payload["provider"], {"allow_fallbacks": False, "require_parameters": True})
+            self.assertNotIn("models", payload)
+            reply["model"] = "another/model"
+            self.assertEqual(_default_transport_call(route, [])[2]["finish_reason"], "incomplete")
+        with self.assertRaises(QAError):
+            resolve_stage_route(None, "acceptance", env={}, require_credentials=False,
+                                invocation={"provider": "openrouter", "model": "openrouter/auto"})

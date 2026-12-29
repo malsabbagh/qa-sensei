@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 
 from ..common import CAP, QAError, canon_no_lf, loads_strict, normalized_sha, read_regular
+from ..api_profiles import NATIVE_API_PROFILES
 from .batches import BatchPolicy, partition_input
 from .budgets import resolve_budget
 from .envelope import (
@@ -113,6 +114,44 @@ def _extract_openai_response(body: dict, requested_model: str) -> tuple[str, str
     return msg.get("content") or "", observed, usage
 
 
+def _extract_gemini_response(body: dict) -> tuple[str, str, dict]:
+    if not isinstance(body, dict):
+        raise QAError("invalid Gemini generateContent response", code="invalid_provider_response")
+    observed = body.get("modelVersion")
+    if not isinstance(observed, str) or not observed:
+        observed = "unknown"
+    raw = body.get("usageMetadata")
+    raw = raw if isinstance(raw, dict) else {}
+    input_tokens = raw.get("promptTokenCount")
+    output_parts = (raw.get("candidatesTokenCount"), raw.get("thoughtsTokenCount", 0))
+    total = raw.get("totalTokenCount")
+    known = (all(type(v) is int and v >= 0 for v in (input_tokens, *output_parts, total))
+             and total == input_tokens + sum(output_parts))
+    usage = {"input_tokens": input_tokens if known else None,
+             "output_tokens": sum(output_parts) if known else None,
+             "total_tokens": total if known else None, "cost_usd": None, "known": known}
+    feedback = body.get("promptFeedback")
+    if isinstance(feedback, dict) and feedback.get("blockReason"):
+        usage["finish_reason"] = "content_filter"
+        return "", observed, usage
+    candidates = body.get("candidates")
+    if not isinstance(candidates, list) or len(candidates) != 1 or not isinstance(candidates[0], dict):
+        raise QAError("invalid Gemini candidate shape", code="invalid_provider_response")
+    candidate = candidates[0]
+    reason = candidate.get("finishReason")
+    usage["finish_reason"] = {"STOP": "stop", "MAX_TOKENS": "length", "SAFETY": "content_filter"}.get(
+        reason if isinstance(reason, str) else "", "incomplete",
+    )
+    if usage["finish_reason"] != "stop":
+        return "", observed, usage
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if (not isinstance(parts, list) or not parts
+            or any(not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in parts)):
+        raise QAError("invalid Gemini text response", code="invalid_provider_response")
+    return "".join(part["text"] for part in parts if part.get("thought") is not True), observed, usage
+
+
 def _http_post_json(
     url: str,
     payload: dict,
@@ -171,6 +210,9 @@ def _default_transport_call(
     provider = route["provider"]
     base_url = route["base_url"].rstrip("/")
     cred_env = route.get("credential_env")
+    if provider in NATIVE_API_PROFILES and (base_url, cred_env) != NATIVE_API_PROFILES[provider]:
+        raise QAError("native model route does not match its endpoint and credential binding",
+                      code="invalid_routing_config")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if cred_env:
         token = os.environ.get(cred_env)
@@ -180,7 +222,10 @@ def _default_transport_call(
                 code="missing_credentials",
                 details={"credential_env": cred_env},
             )
-        headers["Authorization"] = f"Bearer {token}"
+        if provider == "gemini":
+            headers["x-goog-api-key"] = token
+        else:
+            headers["Authorization"] = f"Bearer {token}"
 
     if provider in ("local-ollama", "cloud-ollama"):
         url = f"{base_url}/chat"
@@ -201,7 +246,25 @@ def _default_transport_call(
         )
         return _extract_ollama_response(resp, route["model"])
 
-    if provider == "openai-compatible":
+    if provider == "gemini":
+        from urllib.parse import quote
+
+        generation = {"responseMimeType": "application/json", "candidateCount": 1}
+        if route.get("max_tokens") is not None:
+            generation["maxOutputTokens"] = route["max_tokens"]
+        body = {
+            "systemInstruction": {"parts": [{"text": messages[0]["content"]}]},
+            "contents": [{"role": "user", "parts": [{"text": messages[1]["content"]}]}],
+            "generationConfig": generation,
+        }
+        resp = _http_post_json(
+            f"{base_url}/models/{quote(route['model'], safe='')}:generateContent", body,
+            headers=headers, timeout_seconds=route["timeout_seconds"],
+            max_response_bytes=route.get("budget", {}).get("effective", {}).get("max_response_bytes", MAX_RESPONSE_BYTES),
+        )
+        return _extract_gemini_response(resp)
+
+    if provider in ("openai", "openai-compatible", "openrouter"):
         url = f"{base_url}/chat/completions"
         first_party = base_url == FIRST_PARTY_OPENAI_BASE
         body = {
@@ -213,6 +276,8 @@ def _default_transport_call(
         # sampling and the legacy token field. Preserve custom endpoint
         # behavior instead of guessing by model name or retrying a route.
         body.update(request_options)
+        if provider == "openrouter":
+            body["provider"] = {"allow_fallbacks": False, "require_parameters": True}
         if not first_party and not request_options:
             body["temperature"] = 0
         if route.get("max_tokens") is not None:
@@ -222,7 +287,10 @@ def _default_transport_call(
             url, body, headers=headers, timeout_seconds=route["timeout_seconds"],
             max_response_bytes=route.get("budget", {}).get("effective", {}).get("max_response_bytes", MAX_RESPONSE_BYTES),
         )
-        return _extract_openai_response(resp, route["model"])
+        content, observed, usage = _extract_openai_response(resp, route["model"])
+        if provider == "openrouter" and (observed != route["model"] or resp.get("error")):
+            usage["finish_reason"] = "incomplete"
+        return content, observed, usage
 
     raise QAError(f"unsupported provider: {provider!r}", code="invalid_routing_config")
 
@@ -448,8 +516,10 @@ def call_stage_model(
 
     # Even an empty JSON object must fit inside the selected wire envelope.
     minimal = {"message": {"content": "{}"}}
-    if route["provider"] == "openai-compatible":
+    if route["provider"] in ("openai", "openai-compatible", "openrouter"):
         minimal = {"choices": [minimal]}
+    elif route["provider"] == "gemini":
+        minimal = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}]}
     if effective["max_response_bytes"] < len(canon_no_lf(minimal)):
         return receipt(reason="response_capacity_exceeded: max_response_bytes cannot fit a JSON response")
 
