@@ -1215,3 +1215,7 @@ class NativeCliCodecTests(unittest.TestCase):
             parse_reply(data.rstrip())
         with self.assertRaises(QAError):
             parse_reply(data + b'{"type":"turn.completed"}\n')
+        for malformed in (b'{"type":[]}\n', b'{"type":{}}\n', b'{"type":null}\n'):
+            with self.subTest(malformed=malformed), self.assertRaises(QAError) as exc:
+                parse_reply(malformed)
+            self.assertEqual(exc.exception.code, "invalid_provider_response")

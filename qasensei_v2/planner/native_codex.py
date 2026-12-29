@@ -6,31 +6,20 @@ inherited. Reuse the fixed invocation/event protocol of ManagerSensei #166.
 """
 from __future__ import annotations
 
-from hashlib import file_digest
 import os
 from pathlib import Path
 import re
-import selectors
 import shutil
-import signal
-import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from ..common import QAError, loads_strict, normalized_sha
+from ..common import QAError, loads_strict
+from .native_process import fingerprint_executable, reported_usage, run_bounded
 
 
 VERSION = "0.163.0"
 MODELS = frozenset({"gpt-6.2-sol", "gpt-6.3-astra"})
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
-
-
-def _fingerprint(program):
-    try:
-        with Path(program).open("rb") as source:
-            return file_digest(source, "sha256").hexdigest()
-    except OSError as exc:
-        raise QAError("the Codex executable is unavailable", code="unavailable_route") from exc
 
 
 def resolve_profile(model, options, reasoning, env):
@@ -63,19 +52,13 @@ def resolve_profile(model, options, reasoning, env):
         raise QAError("configure an absolute path for the existing dedicated Codex account home",
                       code="invalid_routing_config")
     return {"executable": str(program), "account_home": str(Path(home).resolve()) if home else None,
-            "executable_sha256": _fingerprint(program), "version": VERSION, "effort": effort}
+            "executable_sha256": fingerprint_executable(program), "version": VERSION, "effort": effort}
 
 
 def public_profile(profile):
     return {"adapter": "codex-exec-jsonl/1", "executable_sha256": profile["executable_sha256"],
             "expected_version": profile["version"], "account_configured": profile["account_home"] is not None,
             "reasoning_effort": profile["effort"]}
-
-
-def profile_binding(profile):
-    return {**public_profile(profile), "local_profile_sha256": normalized_sha(
-        [profile["executable"], profile["account_home"]],
-    )}
 
 
 def _home(profile):
@@ -95,89 +78,6 @@ def _environment(cwd, home):
             "NO_COLOR": "1"}
 
 
-def _run(
-    argv: list[str], *, cwd: Path, env: Mapping[str, str], payload: bytes,
-    deadline: float, cap: int, include_stderr: bool = False,
-) -> tuple[bytes, int, str | None]:
-    """Read at most cap+1 bytes; own the child group, pipes and wall clock."""
-    if deadline <= time.monotonic():
-        return b"", -1, "interrupted_cli_output"
-    try:
-        proc = subprocess.Popen(
-            argv, cwd=cwd, env=env, stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL,
-            start_new_session=True, bufsize=0,
-        )
-    except OSError as exc:
-        raise QAError("the admitted planning CLI could not start", code="unavailable_route") from exc
-    read = bytearray()
-    pending = memoryview(payload)
-    try:
-        with selectors.DefaultSelector() as selector:
-            if proc.stdout is None:
-                raise AssertionError("stdout pipe not created")
-            os.set_blocking(proc.stdout.fileno(), False)
-            selector.register(proc.stdout, selectors.EVENT_READ)
-            if proc.stdin is not None:
-                os.set_blocking(proc.stdin.fileno(), False)
-                selector.register(proc.stdin, selectors.EVENT_WRITE)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return bytes(read), -1, "interrupted_cli_output"
-                for key, event in selector.select(timeout=remaining):
-                    if event & selectors.EVENT_READ:
-                        try:
-                            part = os.read(key.fd, min(65536, cap + 1 - len(read)))
-                        except BlockingIOError:
-                            continue
-                        if not part:
-                            selector.unregister(key.fileobj)
-                            continue
-                        read.extend(part)
-                        if len(read) > cap:
-                            return bytes(read), -1, "response_byte_limit"
-                    elif event & selectors.EVENT_WRITE:
-                        try:
-                            written = os.write(key.fd, pending[:65536])
-                        except BlockingIOError:
-                            continue
-                        except BrokenPipeError:
-                            written = 0
-                        pending = pending[written:]
-                        if not pending or not written:
-                            selector.unregister(key.fd)
-                            if proc.stdin is not None:
-                                proc.stdin.close()
-            try:
-                status = proc.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                return bytes(read), -1, "interrupted_cli_output"
-            return bytes(read), status, "cli_input_not_delivered" if pending else None
-    finally:
-        # This group is created by Popen above, never inherited from Manager.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        finally:
-            if proc.stdin is not None:
-                proc.stdin.close()
-            if proc.stdout is not None:
-                proc.stdout.close()
-            proc.wait()
-
-
-
-
-def _raw_usage(tokens=None):
-    raw = tokens or {}
-    p, c = raw.get("input_tokens"), raw.get("output_tokens")
-    known = type(p) is int and type(c) is int and p >= 0 and c >= 0
-    return {"input_tokens": p if known else None, "output_tokens": c if known else None,
-            "total_tokens": p + c if known else None, "cost_usd": None, "known": known}
-
-
 def parse_reply(raw):
     """Accept one linked terminal turn with exactly one completed assistant text."""
     state = "new"
@@ -189,6 +89,8 @@ def parse_reply(raw):
         if not isinstance(event, dict):
             raise QAError("invalid Codex JSONL event", code="invalid_provider_response")
         kind = event.get("type")
+        if not isinstance(kind, str):
+            raise QAError("Codex event type is not a string", code="invalid_provider_response")
         if kind == "thread.started" and state == "new" and isinstance(event.get("thread_id"), str):
             state = "thread"
         elif kind == "turn.started" and state == "thread":
@@ -211,23 +113,23 @@ def parse_reply(raw):
             raise QAError("incomplete or conflicting Codex turn lifecycle", code="invalid_provider_response")
     if not raw.endswith(b"\n") or state != "complete" or not answer or not answer.strip():
         raise QAError("Codex did not complete a textual turn", code="invalid_provider_response")
-    return answer, observed, {**_raw_usage(usage), "finish_reason": "stop"}
+    return answer, observed, {**reported_usage(usage), "finish_reason": "stop"}
 
 
 def preflight(profile, timeout):
     home = _home(profile)
-    if _fingerprint(profile["executable"]) != profile["executable_sha256"]:
+    if fingerprint_executable(profile["executable"]) != profile["executable_sha256"]:
         raise QAError("the admitted Codex executable has changed", code="unavailable_route")
     deadline = time.monotonic() + min(timeout, 15)
     with TemporaryDirectory(prefix="qa-codex-probe-") as tmp:
         cwd = Path(tmp).resolve()
         env = _environment(cwd, home)
         cmd = [profile["executable"]]
-        raw, status, failure = _run([*cmd, "--version"], cwd=cwd, env=env, payload=b"",
+        raw, status, failure = run_bounded([*cmd, "--version"], cwd=cwd, env=env, payload=b"",
                                     deadline=deadline, cap=8192)
         if status != 0 or failure or not re.fullmatch(rb"codex-cli 0\.163\.0\s*", raw):
             raise QAError("the Codex executable did not prove the admitted version", code="unavailable_route")
-        raw, status, failure = _run([*cmd, "login", "status"], cwd=cwd, env=env, payload=b"",
+        raw, status, failure = run_bounded([*cmd, "login", "status"], cwd=cwd, env=env, payload=b"",
                                     deadline=deadline, cap=8192, include_stderr=True)
         if status != 0 or failure or b"Logged in using ChatGPT" not in raw.splitlines():
             raise QAError("the dedicated Codex home has no verified ChatGPT login",
@@ -237,7 +139,7 @@ def preflight(profile, timeout):
 def native_call(route, messages):
     profile = route["_native_codex"]
     home = _home(profile)
-    if _fingerprint(profile["executable"]) != profile["executable_sha256"]:
+    if fingerprint_executable(profile["executable"]) != profile["executable_sha256"]:
         raise QAError("the admitted Codex executable has changed", code="unavailable_route")
     deadline = time.monotonic() + route["timeout_seconds"]
     with TemporaryDirectory(prefix="qa-codex-turn-") as tmp:
@@ -256,7 +158,7 @@ def native_call(route, messages):
         packet = (messages[0]["content"] + "\n\n"
                   + "Use only this input and no tools. Return exactly one JSON object.\n"
                   + messages[1]["content"] + "\n").encode("utf-8")
-        raw, status, failure = _run([*argv, "-"], cwd=cwd, env=_environment(cwd, home),
+        raw, status, failure = run_bounded([*argv, "-"], cwd=cwd, env=_environment(cwd, home),
                                     payload=packet, deadline=deadline,
                                     cap=route["budget"]["effective"]["max_response_bytes"])
     if failure == "response_byte_limit":

@@ -9,6 +9,7 @@ import time
 
 from ..common import QAError, canon, loads_strict
 from . import native_codex
+from .native_process import fingerprint_executable, reported_usage, run_bounded
 
 
 _GEMINI_VERSION = "0.74.1"
@@ -44,7 +45,7 @@ def resolve_profile(provider, model, options, reasoning, env):
     except (OSError, ValueError) as exc:
         raise QAError(f"the configured {binary} CLI is unavailable", code="unavailable_route") from exc
     return {"provider": provider, "executable": str(executable), "account_home": None,
-            "executable_sha256": native_codex._fingerprint(executable), "version": expected_version,
+            "executable_sha256": fingerprint_executable(executable), "version": expected_version,
             "effort": None}
 
 
@@ -76,7 +77,7 @@ def _env(cwd, key=None):
 
 
 def _assert_binary(profile):
-    if native_codex._fingerprint(profile["executable"]) != profile["executable_sha256"]:
+    if fingerprint_executable(profile["executable"]) != profile["executable_sha256"]:
         raise QAError("the admitted planner CLI executable changed", code="unavailable_route")
 
 
@@ -95,8 +96,9 @@ def preflight(profile, timeout):
     _assert_binary(profile)
     with TemporaryDirectory(prefix="qa-gemini-cli-preflight-") as tmp:
         cwd = Path(tmp).resolve()
-        raw, status, failure = native_codex._run([profile["executable"], "--version"], cwd=cwd,
-             env=_env(cwd), payload=b"", deadline=time.monotonic() + min(timeout, 15), cap=8192)
+        raw, status, failure = run_bounded([profile["executable"], "--version"], cwd=cwd,
+             env=_env(cwd), payload=b"", deadline=time.monotonic() + min(timeout, 15),
+             cap=8192, include_stderr=True)
         if status or failure or raw.strip() != _GEMINI_VERSION.encode("ascii"):
             raise QAError("Gemini CLI did not prove the admitted version", code="unavailable_route")
 
@@ -141,12 +143,12 @@ def parse_gemini(raw, model):
             or type(api.get("totalErrors")) is not int or api["totalErrors"] != 0):
         raise QAError("Gemini CLI did not report exactly one successful native request", code="invalid_provider_response")
     counts = evidence.get("tokens")
-    usage = native_codex._raw_usage()
+    usage = reported_usage()
     if isinstance(counts, dict):
         p, c, thought, total = (counts.get("prompt"), counts.get("candidates"),
                                 counts.get("thoughts", 0), counts.get("total"))
         if all(type(x) is int and x >= 0 for x in (p, c, thought, total)) and p+c+thought == total:
-            usage = native_codex._raw_usage({"input_tokens": p, "output_tokens": c + thought})
+            usage = reported_usage({"input_tokens": p, "output_tokens": c + thought})
     # Model keys here are CLI configuration labels, not server-side identity.
     return text, "unknown", {**usage, "finish_reason": "stop"}
 
@@ -201,7 +203,7 @@ def parse_muse(raw):
     if (not raw.endswith(b"\n") or not ended or len(task_ids) != 1 or None in task_ids
             or not isinstance(answer, str) or not answer.strip()):
         raise QAError("Muse did not complete one textual model turn", code="invalid_provider_response")
-    return answer, "unknown", {**native_codex._raw_usage(), "finish_reason": "stop"}
+    return answer, "unknown", {**reported_usage(), "finish_reason": "stop"}
 
 
 def call(route, messages):
@@ -222,8 +224,8 @@ def call(route, messages):
         packet = (messages[0]["content"] + "\n\n" + messages[1]["content"] + "\n").encode("utf-8")
         argv = [profile["executable"], "--output-format", "json", "--model", route["model"],
                 "--prompt", "Use only the supplied input. Return one JSON object without tools."]
-        raw, status, failure = native_codex._run(argv, cwd=cwd, env=_env(cwd, key), payload=packet,
-                 deadline=deadline, cap=route["budget"]["effective"]["max_response_bytes"])
+        raw, status, failure = run_bounded(argv, cwd=cwd, env=_env(cwd, key), payload=packet,
+                 deadline=deadline, cap=route["budget"]["effective"]["max_response_bytes"], include_stderr=True)
     if failure == "response_byte_limit":
         raise QAError("Gemini CLI output exceeded the admitted response size", code="response_too_large")
     if status or failure:
