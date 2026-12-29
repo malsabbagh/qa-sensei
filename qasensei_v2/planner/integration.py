@@ -243,8 +243,13 @@ def validate_integration_plan(
     qualified_environments: set[str] | frozenset[str],
     require_persistence_restart: bool = False,
     require_landed_scenario: bool = False,
+    check_installed_restart_contract: bool = False,
 ) -> dict:
-    """Deterministically validate `IntegrationPlan/v1`."""
+    """Validate plans; fresh generation also checks installed restart executability.
+
+    Replay keeps the historical structural contract. Both paths require a
+    genuine write/restart/read for each assigned persistence obligation.
+    """
     if not isinstance(plan, dict):
         raise QAError("integration plan must be an object", code="invalid_integration_plan")
     missing = sorted(_PLAN_KEYS - set(plan.keys()))
@@ -359,6 +364,12 @@ def validate_integration_plan(
             raise QAError("empty or duplicate boundary assertion", code="unresolved_integration_scenario")
         assigned = selected if len(selected) <= 1 else frozenset(assertions)
         _validate_observations(sc, assigned, require_persistence_restart)
+        # Structural validation above already holds any restart obligation that
+        # has no ordered write/restart/read. This second contract checks that
+        # native installed-package actions can bind the claimed observations.
+        if (check_installed_restart_contract and sc["profile"] == "installed-package/1"
+                and any(step["action"] in _RESTART_ACTIONS for step in steps)):
+            validate_installed_restart_journey(sc)
         if assigned - selected:
             raise QAError(
                 f"scenario '{sc['scenario_id']}' names unselected boundaries {sorted(assigned - selected)}",
@@ -538,22 +549,16 @@ def run_integration_stage(
     )
 
     def _validator(candidate: dict) -> dict:
-        validated = validate_integration_plan(
+        # The stage runner turns QAError codes from either validation layer
+        # into repair diagnostics or a typed hold after the bounded allowance.
+        return validate_integration_plan(
             candidate,
             ver_payload,
             expected_parent_digest=parent["artifact_digest"],
             qualified_environments=env_set,
             require_landed_scenario=require_landed_scenario,
+            check_installed_restart_contract=True,
         )
-        # Use the same executable journey binding as compilation while repair
-        # is still possible. Historical artifacts and generic profile checks
-        # retain their original validators. Standalone probes with operator
-        # expectations are not model-owned restart journeys.
-        for scenario in validated.get("scenarios", []):
-            if (scenario["profile"] == "installed-package/1" and
-                    any(step["action"] in _RESTART_ACTIONS for step in scenario["steps"])):
-                validate_installed_restart_journey(scenario)
-        return validated
 
     return call_stage_model(
         stage="integration",

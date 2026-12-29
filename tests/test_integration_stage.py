@@ -207,13 +207,25 @@ class IntegrationStageTests(unittest.TestCase):
         refused = execute(invalid)
         self.assertEqual(refused["status"], "hold")
         self.assertTrue(refused["hold_reasons"][0].startswith("missing_restart_control"))
+
+        missing_restart = deepcopy(plan)
+        missing_restart["scenarios"][0]["steps"].pop(1)
+        rejected_restart = execute(missing_restart)
+        self.assertEqual(rejected_restart["status"], "hold")
+        self.assertIsNone(rejected_restart["payload"])
+        self.assertEqual(rejected_restart["hold_reasons"], [
+            "missing_restart_control: scenario 'SC-restart-durability' "
+            "requires write -> restart/replace -> read after its last write",
+        ])
         unsupported = deepcopy(plan)
         first = unsupported["scenarios"][0]
         first["steps"][-1].update(action="assert_json")
         held = execute(unsupported)
         self.assertEqual(held["status"], "hold")
-        self.assertTrue(held["hold_reasons"][0].startswith("unresolved_integration_scenario:"))
-        self.assertIn("cannot execute 'assert_json' as an installed CLI read", held["hold_reasons"][0])
+        self.assertEqual(held["hold_reasons"], [
+            "unresolved_integration_scenario: integration scenario 'SC-restart-durability': "
+            "cannot execute 'assert_json' as an installed CLI read",
+        ])
 
         # A repair answer can pass plan structure and still fail executable binding.
         self.assertEqual(validate_integration_plan(
@@ -250,7 +262,13 @@ class IntegrationStageTests(unittest.TestCase):
         actions, expected = bind_installed_observations(case, {})
         self.assertEqual([step["op"] for step in actions], ["add", "version", "show"])
         self.assertEqual(expected, {"observations": {"read": {"id": "$last_id", "text": "new"}}})
-        for bad in ([steps[0], steps[2], steps[1]], [*steps[:2], dict(steps[2], action="assert_json")]):
+        probe = {"action": "assert_json", "step_id": "status", "target": "core-status/1"}
+        probed, expectation = bind_installed_observations({**case, "steps": [probe]}, {"expected": {"ok": True}})
+        self.assertEqual(probed, [{"action": "assert_json", "op": "argv",
+                                  "args": ["status", "--json"], "parse_json": True}])
+        self.assertEqual(expectation, {"ok": True})
+        for bad in ([], [steps[0], steps[2], steps[1]], [*steps[:2], dict(steps[2], action="assert_json")],
+                    [probe, *steps], [{"action": "seed_data", "expected_effect": "new"}, *steps]):
             with self.subTest(actions=[step["action"] for step in bad]), self.assertRaises(QAError) as failure:
                 validate_installed_restart_journey({**case, "steps": bad})
             self.assertEqual(failure.exception.code, "unresolved_integration_scenario")

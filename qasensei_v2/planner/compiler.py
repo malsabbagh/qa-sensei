@@ -28,7 +28,7 @@ from ..oracle import (
 )
 from .envelope import verify_upstream_chain
 from .integration import _check_no_commands, assertions_by_step, validate_integration_plan
-from .installed_journey import bind_installed_observations, unresolved_integration as _unresolved
+from . import installed_journey
 
 COMPILE_MANIFEST_SCHEMA = "sensei.qa.compile-manifest/1.0"
 
@@ -77,11 +77,16 @@ def _selected_profile(profiles: dict, profile_id: str, *, code: str) -> dict:
     return entry
 
 
+def _unresolved(scenario: dict, message: str):
+    raise QAError(f"integration scenario {scenario['scenario_id']!r}: {message}",
+                  code="unresolved_integration_scenario")
+
+
 def installed_integration_writes(scenario: dict) -> tuple[str, ...]:
     """Project the ordered appends from a validated installed ledger journey for fixture setup."""
     if scenario["profile"] != "installed-package/1":
         _unresolved(scenario, "ledger writes require an installed package")
-    actions, _ = bind_installed_observations(scenario, {})
+    actions, _ = installed_journey.bind_installed_observations(scenario, {})
     return tuple(action["text"] for action in actions if action["op"] == "add")
 
 
@@ -95,7 +100,7 @@ def _compile_integration_actions(scenario: dict, prof_id: str, prof_entry: dict,
     if isinstance(prof_entry.get("allowed_actions"), list):
         allowed_set = allowed_set & frozenset(prof_entry["allowed_actions"])
     if prof_id == "installed-package/1":
-        actions, expected = bind_installed_observations(scenario, override)
+        actions, expected = installed_journey.bind_installed_observations(scenario, override)
     else:
         actions, expected = _profile_observations(scenario, prof_id, prof_entry)
     if any(a["action"] not in allowed_set for a in actions):
