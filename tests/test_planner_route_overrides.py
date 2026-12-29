@@ -1152,3 +1152,66 @@ class NativeApiRoutesTests(unittest.TestCase):
         with self.assertRaises(QAError):
             resolve_stage_route(None, "acceptance", env={}, require_credentials=False,
                                 invocation={"provider": "openrouter", "model": "openrouter/auto"})
+
+
+class NativeCliCodecTests(unittest.TestCase):
+    def test_gemini_cli_requires_single_requested_labeled_request_and_no_tools(self):
+        from copy import deepcopy
+        from qasensei_v2.planner.native_cli import parse_gemini
+        model = "gemini-3.8-flash"
+        result = {"session_id": "fixture", "response": "{}", "stats": {
+            "tools": {"totalCalls": 0}, "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0},
+                                                           "tokens": {"prompt": 4, "candidates": 8, "thoughts": 2, "total": 14}}},
+        }}
+        text, observed, usage = parse_gemini(json.dumps(result).encode(), model)
+        self.assertEqual((text, observed, usage["total_tokens"], usage["output_tokens"]), ("{}", "unknown", 14, 10))
+        self.assertIsNone(usage["cost_usd"])
+        for defect in ("secondary-model", "two-requests", "tool", "warning", "empty"):
+            with self.subTest(defect=defect):
+                bad = deepcopy(result)
+                if defect == "secondary-model":
+                    bad["stats"]["models"]["other"] = bad["stats"]["models"][model]
+                elif defect == "two-requests":
+                    bad["stats"]["models"][model]["api"]["totalRequests"] = 2
+                elif defect == "tool":
+                    bad["stats"]["tools"]["totalCalls"] = 1
+                elif defect == "warning":
+                    bad["warnings"] = ["route interrupted"]
+                else:
+                    bad["response"] = ""
+                with self.assertRaises(QAError) as refusal:
+                    parse_gemini(json.dumps(bad).encode(), model)
+                self.assertEqual(refusal.exception.code, "invalid_provider_response")
+
+    def test_muse_frame_complete_answer_does_not_attest_actual_model(self):
+        from qasensei_v2.planner.native_cli import parse_muse
+        # Field layout of the installed 1.4.10 echo protocol; no account or model effect.
+        def record(kind, **payload):
+            return {"schema_version": 1, "stream": {"kind": "session", "id": "s-fixture"},
+                    "payload_type": kind, "payload": {"command_id": "cmd-fixture", **payload}}
+        rows = [record("runtime.command.accepted"), record("run.lifecycle.started"),
+                record("task.lifecycle.proposed", task_id="t1", event={"task_kind": "model.unknown.response"}),
+                record("run.output.delta", text="ignore intermediate"),
+                record("run.terminal.completed", terminal="completed", text="{}")]
+
+        def payload(seq):
+            return ("\n".join(json.dumps(dict(row, sequence=i)) for i, row in enumerate(seq, 1))+"\n").encode()
+
+        content, observed, usage = parse_muse(payload(rows))
+        self.assertEqual((content, observed, usage["known"]), ("{}", "unknown", False))
+        for bad in (rows[:-1], [*rows, rows[-1]], [*rows[:3], record("task.lifecycle.proposed", task_id="t2",
+                  event={"task_kind": "model.unknown.response"}), *rows[3:]]):
+            with self.assertRaises(QAError):
+                parse_muse(payload(bad))
+
+    def test_codex_cli_ignores_unasserted_model_but_not_incomplete_lifecycle(self):
+        from qasensei_v2.planner.native_codex import parse_reply
+        events = [{"type": "thread.started", "thread_id": "fixture"}, {"type": "turn.started"},
+                  {"type": "item.completed", "item": {"type": "agent_message", "text": "{}"}},
+                  {"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 3}}]
+        data = ("\n".join(json.dumps(x) for x in events) + "\n").encode()
+        self.assertEqual(parse_reply(data)[1], "unknown")
+        with self.assertRaises(QAError):
+            parse_reply(data.rstrip())
+        with self.assertRaises(QAError):
+            parse_reply(data + b'{"type":"turn.completed"}\n')

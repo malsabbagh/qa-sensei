@@ -109,7 +109,10 @@
             "openai-compatible",
             "openai",
             "gemini",
-            "openrouter"
+            "openrouter",
+            "codex",
+            "gemini-cli",
+            "muse"
           ]
         },
         "model": {
@@ -249,7 +252,10 @@
             "openai-compatible",
             "openai",
             "gemini",
-            "openrouter"
+            "openrouter",
+            "codex",
+            "gemini-cli",
+            "muse"
           ]
         },
         "model": {

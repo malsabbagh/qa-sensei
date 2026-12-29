@@ -16,10 +16,11 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 from ..common import CAP, QAError, loads_strict, read_regular
-from ..api_profiles import NATIVE_API_PROFILES, QA_PROVIDERS
+from ..api_profiles import CLI_PROVIDERS, NATIVE_API_PROFILES, QA_PROVIDERS
 from .budgets import NATIVE_FIELDS, environment_controls, resolve_budget, validate_controls
 from .reasoning import (
     FIRST_PARTY_OPENAI_BASE as _FIRST_PARTY_OPENAI_BASE,
+    _matches_option_binding,
     known_first_party_model,
     resolve_reasoning,
     validate_capabilities,
@@ -59,6 +60,7 @@ DEFAULT_CREDENTIAL_ENVS = {
     "cloud-ollama": "OLLAMA_API_KEY",
     "openai-compatible": "OPENAI_API_KEY",
     **{key: profile[1] for key, profile in NATIVE_API_PROFILES.items()},
+    **dict.fromkeys(CLI_PROVIDERS),
 }
 
 _FORBIDDEN_SECRET_KEYS = frozenset({
@@ -189,7 +191,12 @@ def _normalize_route(route: object, path: str, *, stage: str | None = None) -> d
             f"{path}.model must be a valid nonempty model identifier",
             code="invalid_routing_config",
         )
-    if "base_url" in route and route["base_url"] is not None:
+    if provider in CLI_PROVIDERS:
+        if route.get("base_url") is not None or route.get("credential_env") is not None:
+            raise QAError(f"{path}: native CLI routes do not accept API endpoints or credential aliases",
+                          code="invalid_routing_config")
+        base_url = None
+    elif "base_url" in route and route["base_url"] is not None:
         base_url = _validate_base_url(provider, route["base_url"], path)
     elif provider in DEFAULT_BASE_URLS:
         base_url = DEFAULT_BASE_URLS[provider]
@@ -341,6 +348,10 @@ def route_identity(route: dict) -> dict:
         for key in ("stage", "provider", "model", "base_url", "credential_env",
                     "timeout_seconds", "max_tokens", "max_repair_attempts", "budget")
     }
+    if "_native_cli" in route:
+        from .native_cli import profile_binding
+
+        identity["native_cli"] = profile_binding(route["_native_cli"])
     if route.get("request_options"):
         identity["request_options"] = route["request_options"]
         identity["reasoning_capability"] = route["reasoning_capability"]
@@ -437,10 +448,37 @@ def resolve_stage_route(
             raw["base_url"] = endpoint
 
     route = _normalize_route(raw, f"{stage}.route", stage=stage)
-    options = resolve_reasoning(layers, route, stage, {
-        **DEFAULT_BASE_URLS, "openai-compatible": _FIRST_PARTY_OPENAI_BASE,
-    })
+    endpoints = {**DEFAULT_BASE_URLS, "openai-compatible": _FIRST_PARTY_OPENAI_BASE}
     route_sources = {"provider": provider_source, "model": model_source}
+    if provider in CLI_PROVIDERS:
+        from .native_cli import public_profile, resolve_profile
+
+        if controls["max_output_tokens"] is not None:
+            raise QAError("native CLI profile does not implement a wire output-token limit",
+                          code="invalid_routing_config")
+        options = {}
+        selected_cli, effort = None, None
+        for idx, (source, layer) in enumerate(layers):
+            option_map = layer.get("provider_options", {})
+            if option_map and source != "shared.global" and set(option_map) - set(SUPPORTED_PROVIDERS):
+                raise QAError("unknown QA provider options", code="invalid_routing_config")
+            if not _matches_option_binding(layers, idx, route, endpoints):
+                continue
+            if (option_map and provider not in option_map
+                    and (source == "invocation" or layer.get("provider") == provider)):
+                raise QAError("explicit options do not name the selected native CLI",
+                              code="invalid_routing_config")
+            if selected_cli is None and provider in option_map:
+                selected_cli = option_map[provider]
+                route_sources["provider_options"] = source
+            if effort is None and "reasoning" in layer:
+                effort = layer["reasoning"]
+                route_sources["reasoning"] = source
+        profile = resolve_profile(provider, model, selected_cli or {}, effort, environ)
+        options["_native_cli"] = profile
+        options["native_cli"] = public_profile(profile)
+    else:
+        options = resolve_reasoning(layers, route, stage, endpoints)
     reasoning_source = options.pop("reasoning_source", None)
     if reasoning_source:
         route_sources["reasoning"] = reasoning_source
@@ -462,7 +500,7 @@ def resolve_stage_route(
                 "credential_env": cred_env,
             },
         )
-    parsed = urlsplit(route["base_url"])
+    parsed = urlsplit(route["base_url"] or "")
     return {
         **route,
         "budget": budget,

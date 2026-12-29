@@ -764,6 +764,83 @@ class PlannerStageManifestTests(unittest.TestCase):
                     self.assertEqual(json.load(stdout)["code"], "incomplete_stage_requires_review")
                 self.assertEqual(sender.call_count, 1)
 
+    @unittest.skipUnless(os.name == "posix", "native CLI process profiles require POSIX")
+    def test_installed_native_codex_proves_per_stage_lifecycle_and_zero_call_replay(self):
+        cli = Path(sys.executable).with_name("qa-sensei")
+        if not cli.is_file():
+            self.skipTest("requires the installed QA wheel")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            launcher, counter = root / "codex-fixture", root / "sends"
+            account, prompts = root / "synthetic-account", root / "prompts"
+            account.mkdir(); prompts.mkdir()
+            (prompts / "advice.md").write_text("Suggest useful edge cases.", encoding="utf-8")
+            launcher.write_text(f"#!{sys.executable}\n" + f'''
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.163.0"); sys.exit(0)
+if sys.argv[1:] == ["login", "status"]:
+    print("Logged in using ChatGPT", file=sys.stderr); sys.exit(0)
+assert "OPENAI_API_KEY" not in os.environ and os.environ["HOME"] == os.getcwd()
+assert sys.argv[1] == "exec" and "--ephemeral" in sys.argv and "--ignore-user-config" in sys.argv
+assert "gpt-6.2-sol" in sys.argv and sys.argv[-1] == "-"
+packet = json.loads(sys.stdin.read().splitlines()[-1]); schema = packet["payload_schema"]
+with Path({str(counter)!r}).open("a", encoding="utf-8") as handle: handle.write(schema + "\\n")
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from test_planner_stage_manifests_profiles import _stage_payload
+print(json.dumps({{"type": "thread.started", "thread_id": "fixture"}}))
+print(json.dumps({{"type": "turn.started"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": _stage_payload(schema, packet["input"])}}}}))
+if not Path({str(root / "omit-terminal")!r}).exists():
+    print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 8, "output_tokens": 2}}}}))
+''', encoding="utf-8")
+            launcher.chmod(0o700)
+            config = dict(schema="sensei.qa.planner-config/1.0", default_route={
+                "provider": "codex", "model": "gpt-6.2-sol", "max_retries": 0,
+                "provider_options": {"codex": {"executable": str(launcher), "account_home": str(account),
+                                               "version": "0.163.0", "reasoning_effort": "high"}},
+            })
+            overlay = {"schema": WORKFLOW_OVERLAY_SCHEMA, "base": "qa-default/1", "add": [{
+                "id": "edge-cases", "kind": ADVICE_KIND, "before": "verification",
+                "reads": ["acceptance.criteria"], "feeds": "verification.advice", "prompt": "prompts/advice.md",
+            }]}
+            for name, val in (("config", config), ("story", _story()), ("subject", _subject()),
+                              ("contracts", _contracts()), ("overlay", overlay)):
+                (root / (name + ".json")).write_bytes(canon(val))
+            env = {key: value for key, value in os.environ.items() if not key.startswith("SENSEI_")}
+            env["OPENAI_API_KEY"] = "must-not-be-inherited"
+            common = ["--config", "config.json", "--profiles", "installed-package/1", "--workflow", "overlay.json"]
+
+            def call(*args, rc=0):
+                child = subprocess.run([str(cli), *args], cwd=root, env=env, capture_output=True, timeout=30)
+                self.assertEqual(child.returncode, rc, (child.stdout, child.stderr))
+                return json.loads(child.stdout)
+
+            explained = call("workflow-explain", *common)
+            self.assertFalse(counter.exists())
+            self.assertEqual(explained["model_calls_dispatched"], 0)
+            self.assertTrue(all(s["route"]["native_cli"]["adapter"] == "codex-exec-jsonl/1" for s in explained["stages"]))
+            self.assertNotIn(str(launcher), json.dumps(explained))
+            workflow = ["plan-workflow", *common, "--story", "story.json", "--subject", "subject.json", "--contracts", "contracts.json"]
+            run = [*workflow, "--out-dir", "run", "--operation-id", "codex-fixture"]
+            result = call(*run)
+            self.assertEqual(result["executed_stages"], ["acceptance", "edge-cases", "verification", "integration"])
+            self.assertEqual(result["total_model_calls"], 4)
+            self.assertEqual(len(counter.read_text().splitlines()), 4)
+            for s in result["stages"]:
+                self.assertEqual(s["route"]["observed_model"], "unknown")
+                self.assertEqual(s["route"]["usage"]["total_tokens"], 10)
+            for _ in range(2):
+                reentry = call(*run, "--resume")
+                self.assertEqual(reentry["total_model_calls"], 0)
+                self.assertEqual(len(counter.read_text().splitlines()), 4)
+            (root / "omit-terminal").touch()
+            rejected = call(*workflow, "--out-dir", "broken", "--operation-id", "broken-codex-fixture", rc=2)
+            self.assertEqual(rejected["status"], "hold")
+            self.assertEqual(rejected["total_model_calls"], 1)
+            self.assertEqual(len(counter.read_text().splitlines()), 5)
+
     def test_installed_cli_resume_replay_and_tamper_refusal(self):
         cli = Path(sys.executable).with_name("qa-sensei")
         if not cli.is_file():

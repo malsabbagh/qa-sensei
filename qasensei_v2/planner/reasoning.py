@@ -6,7 +6,7 @@ from importlib.resources import files
 import re
 
 from ..common import QAError, loads_strict, sha256_bytes
-from ..api_profiles import OPENAI_BASE as FIRST_PARTY_OPENAI_BASE
+from ..api_profiles import OPENAI_BASE as FIRST_PARTY_OPENAI_BASE, QA_PROVIDERS
 
 _OPENAI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 _PORTABLE_INTENTS = frozenset({"off", "low", "medium", "high"})
@@ -165,7 +165,7 @@ def resolve_reasoning(layers: list[tuple[str, dict]], route: dict, stage: str, a
         if source == "shared.global":
             invalid = layer.get("provider") == provider and provider not in options
         else:
-            invalid = bool(options.keys() - _PARAMETER.keys()) or (source == "invocation" and provider not in options)
+            invalid = bool(options.keys() - set(QA_PROVIDERS)) or (source == "invocation" and provider not in options)
         if invalid:
             raise QAError(
                 f"provider options in {source} do not name a valid QA adapter for this route",

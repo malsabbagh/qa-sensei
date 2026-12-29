@@ -8,4 +8,5 @@ NATIVE_API_PROFILES = {
     "gemini": (GEMINI_BASE, "GEMINI_API_KEY"),
     "openrouter": (OPENROUTER_BASE, "OPENROUTER_API_KEY"),
 }
-QA_PROVIDERS = ("local-ollama", "cloud-ollama", "openai-compatible", *NATIVE_API_PROFILES)
+CLI_PROVIDERS = ("codex", "gemini-cli", "muse")
+QA_PROVIDERS = ("local-ollama", "cloud-ollama", "openai-compatible", *NATIVE_API_PROFILES, *CLI_PROVIDERS)
