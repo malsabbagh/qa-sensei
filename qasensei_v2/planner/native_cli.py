@@ -224,8 +224,10 @@ def call(route, messages):
         packet = (messages[0]["content"] + "\n\n" + messages[1]["content"] + "\n").encode("utf-8")
         argv = [profile["executable"], "--output-format", "json", "--model", route["model"],
                 "--prompt", "Use only the supplied input. Return one JSON object without tools."]
+        # Gemini uses stderr for CLI diagnostics, including on successful runs.
+        # The machine contract is exit status plus the complete stdout envelope.
         raw, status, failure = run_bounded(argv, cwd=cwd, env=_env(cwd, key), payload=packet,
-                 deadline=deadline, cap=route["budget"]["effective"]["max_response_bytes"], include_stderr=True)
+                 deadline=deadline, cap=route["budget"]["effective"]["max_response_bytes"])
     if failure == "response_byte_limit":
         raise QAError("Gemini CLI output exceeded the admitted response size", code="response_too_large")
     if status or failure:
