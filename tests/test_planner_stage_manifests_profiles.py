@@ -760,15 +760,15 @@ class PlannerStageManifestTests(unittest.TestCase):
                 subj_p.write_text(json.dumps(_subject()), encoding="utf-8")
                 contracts_p.write_text(json.dumps(_contracts()), encoding="utf-8")
 
-                base_cmd = [
+                common_cmd = [
                     str(cli), "plan-workflow",
                     "--config", str(cfg_p),
                     "--story", str(story_p),
                     "--subject", str(subj_p),
                     "--profiles", "installed-package/1",
                     "--contracts", str(contracts_p),
-                    "--out-dir", str(out_dir),
                 ]
+                base_cmd = [*common_cmd, "--operation-id", "op-workflow-1", "--out-dir", str(out_dir)]
 
                 # 1. HTTP 500 leaves a completed acceptance and a held verification receipt.
                 p1 = subprocess.run(base_cmd, cwd=root, capture_output=True, text=True, timeout=30)
@@ -795,19 +795,21 @@ class PlannerStageManifestTests(unittest.TestCase):
 
                 # 2. A distinct operation cannot resume the original writer's journal (#107).
                 wrong_op = subprocess.run(
-                    [*base_cmd[:-1], str(root / "wrong-op"), "--operation-id", "reviewed-recovery",
+                    [*common_cmd, "--out-dir", str(root / "wrong-op"), "--operation-id", "reviewed-recovery",
                      "--stage-dir", str(out_dir), "--resume"],
                     cwd=root, capture_output=True, text=True, timeout=30,
                 )
                 self.assertEqual(wrong_op.returncode, 2, wrong_op.stdout + wrong_op.stderr)
-                self.assertEqual(json.loads(wrong_op.stdout)["code"], "planner_reconciliation_required")
+                refusal = json.loads(wrong_op.stdout)
+                self.assertEqual(refusal["code"], "planner_reconciliation_required")
+                self.assertEqual(refusal["details"]["reason"], "run_operation_mismatch")
                 self.assertEqual(state["calls"], [])
 
                 # 3. An explicit new operation in a fresh directory with --prior-manifest
                 #    reuses acceptance without repeating it, and replays offline on --resume.
                 previous_dir = out_dir
                 out_dir = root / "wf-new"
-                new_cmd = [*base_cmd[:-1], str(out_dir), "--operation-id", "op-separate-2"]
+                new_cmd = [*common_cmd, "--out-dir", str(out_dir), "--operation-id", "op-separate-2"]
                 successful = subprocess.run(
                     [*new_cmd, "--prior-manifest", str(previous_dir / "workflow-manifest.json")],
                     cwd=root, capture_output=True, text=True, timeout=30,
@@ -818,16 +820,17 @@ class PlannerStageManifestTests(unittest.TestCase):
                 self.assertEqual(m2["executed_stages"], ["verification", "integration"])
                 self.assertEqual(state["calls"], ["sensei.qa.verification-plan/1.0", "sensei.qa.integration-plan/1.0"])
                 state["calls"].clear()
-                p3 = subprocess.run([*new_cmd, "--resume"], cwd=root, capture_output=True, text=True, timeout=30)
-                self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
-                self.assertEqual(state["calls"], [])
+                for _ in range(2):
+                    p3 = subprocess.run([*new_cmd, "--resume"], cwd=root, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+                    self.assertEqual(state["calls"], [])
                 acc_mf = out_dir / "stages" / "acceptance" / "stage-manifest.json"
 
                 # The new budget invalidates all saved profiles. Do not spend
                 # the sole call on acceptance when verification cannot run.
                 limited_dir = root / "limited"
                 limited = subprocess.run(
-                    [*base_cmd[:-1], str(limited_dir), "--operation-id", "limited",
+                    [*common_cmd, "--out-dir", str(limited_dir), "--operation-id", "limited",
                      "--max-total-calls", "1", "--prior-manifest", str(out_dir / "workflow-manifest.json")],
                     cwd=root, capture_output=True, text=True, timeout=20,
                 )
