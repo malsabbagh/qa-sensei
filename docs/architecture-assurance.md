@@ -55,8 +55,9 @@ not needed. Setuptools 84.2.1 produced a different archive and is not this
 qualification environment. Other platforms or toolchains are unqualified unless
 they reproduce the exact approved bytes.
 
-From the QA checkout, using an absolute local wheelhouse with the locked build
-packages already staged, and a fresh disposable work directory:
+Build and pin the **QA-Sensei candidate** separately, then set `QA_WHEEL` to
+its verified absolute path. From the candidate's source checkout, use an
+absolute local wheelhouse with the locked builder packages and fresh scratch:
 
 ```sh
 REPO="$PWD"; WORK=$(mktemp -d)
@@ -64,18 +65,15 @@ python3.14 -m venv "$WORK/builder"
 PY="$WORK/builder/bin/python"
 "$PY" -I -m pip install --no-index --no-deps --find-links "$WHEELHOUSE" \
   -r "$REPO/fixtures/architecture/retry-amplification/builder-requirements.txt"
-"$PY" -I -m build --no-isolation --wheel --outdir "$WORK/wheels" "$REPO"
-"$PY" -I "$REPO/tests/qualify_retry_amplification.py" \
-  --wheel "$WORK"/wheels/qa_sensei-*.whl --out "$WORK/r6"
+"$PY" -I "$REPO/tests/qualify_retry_amplification.py" --wheel "$QA_WHEEL" --out "$WORK/r6"
 ```
 
-The first `build` command above packages QA-Sensei itself, not the probe. The
-second command calls `build_probe_wheel` twice; each probe build copies only
-`fixtures/architecture/retry-amplification/probe/pyproject.toml` and the
-`qa_r6_probe` package (excluding bytecode) to its own clean `src/` directory.
-It then runs the isolated interpreter's `-m build --no-isolation --wheel`
-from that copy, with `SOURCE_DATE_EPOCH=1766707200`, writing to a distinct
-`dist/`. Do not substitute a build of the QA root for these probe builds.
+There is no separate manual probe build in this command sequence. The harness
+copies only `probe/pyproject.toml` and the `qa_r6_probe` package (excluding
+bytecode) into each of `$WORK/r6/probe-build/src` and `$WORK/r6/probe-repeat/src`.
+It runs `python -I -m build --no-isolation --wheel` in each copy with
+`SOURCE_DATE_EPOCH=1766707200`, writing to that copy's sibling `dist/`.
+The input `QA_WHEEL` is not one of these probe wheels.
 Its isolated interpreter (`-I`) ignores Python's `PYTHONHASHSEED` startup
 variable; the digest check, not reliance on that variable, proves the archive
 identity. Both wheels must match the unchanged mapping pin

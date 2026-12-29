@@ -9,9 +9,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
 import venv
 import zlib
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "fixtures/architecture/retry-amplification"
@@ -179,13 +180,17 @@ def qualify(wheel, root):
         raise RuntimeError("R6 qualification requires enabled assertions")
     root.mkdir(mode=0o700)
     mapping_path = FIX / "mapping.json"
+    try:
+        builder_versions = {pkg: version(pkg) for pkg in ("build", "setuptools", "packaging", "pyproject-hooks")}
+    except PackageNotFoundError as exc:
+        raise RuntimeError(f"R6 probe builder lacks {exc.name}; use the documented wheelhouse lock") from exc
     approved_probe_pins = {row["probe_wheel_sha256"] for row in json.loads(mapping_path.read_bytes())["mappings"]}
     assert len(approved_probe_pins) == 1, "the two benchmark modes must share one approved probe wheel"
     probe_wheel, probe_sha = build_probe_wheel(root / "probe-build")
     _, repeat_sha = build_probe_wheel(root / "probe-repeat")
     assert approved_probe_pins == {probe_sha} == {repeat_sha}, (
         "Pinned probe wheel reproduction failed before execution; see the builder recipe in docs/architecture-assurance.md",
-        sorted(approved_probe_pins), probe_sha, repeat_sha,
+        sorted(approved_probe_pins), probe_sha, repeat_sha, builder_versions,
     )
     venv.create(root / "env", with_pip=True)
     bin_dir = root / "env/bin"
@@ -226,8 +231,7 @@ def qualify(wheel, root):
         "probe_builder": {"platform": platform.platform(), "python": sys.version,
                           "compression_runtime": zlib.ZLIB_RUNTIME_VERSION,
                           "source_date_epoch": SOURCE_DATE_EPOCH,
-                          "packages": {pkg: version(pkg) for pkg in
-                                       ("build", "setuptools", "packaging", "pyproject-hooks")}},
+                          "packages": builder_versions},
         "frozen_sha256": frozen_sha,
         "approved_baseline": approved_base,
         "python": sys.version,
@@ -249,17 +253,18 @@ def qualify(wheel, root):
                         "--mode", run_mode, "--out", destination, code=code)
 
         if label in ("client-only", "client-service", "non-retryable-control"):
-            bad_probe = build_root / "tampered" / probe_wheel.name
-            bad_probe.parent.mkdir()
-            bad_probe.write_bytes(probe_wheel.read_bytes() + b"not the approved archive")
-            bad_subject = save(build_root / "tampered-probe-subject.json", {
-                **subject, "probe": {**subject["probe"], "wheel": str(bad_probe)},
-            })
-            invalid_out = build_root / "tampered-probe-evidence"
-            refused = run(bad_subject, invalid_out, code=2)
-            # Native verification must reject the pin, not just fail for an unrelated reason.
-            assert refused["code"] == "architecture_refused" and refused["error"] == "unapproved probe wheel", refused
-            assert not any(invalid_out.glob("**/bundle")), refused
+            with TemporaryDirectory(prefix=f"{label}-refused-", dir=root) as folder:
+                negative = Path(folder)
+                bad_probe = negative / probe_wheel.name
+                bad_probe.write_bytes(probe_wheel.read_bytes() + b"not the approved archive")
+                bad_subject = save(negative / "tampered-probe-subject.json", {
+                    **subject, "probe": {**subject["probe"], "wheel": str(bad_probe)},
+                })
+                invalid_out = negative / "tampered-probe-evidence"
+                refused = run(bad_subject, invalid_out, code=2)
+                # Reject for the exact pin, not for an unrelated precondition.
+                assert refused["code"] == "architecture_refused" and refused["error"] == "unapproved probe wheel", refused
+                assert not any(invalid_out.glob("**/bundle")), refused
             results["tampered_probe_refused"].append(label)
 
         if label == "client-service":
