@@ -19,6 +19,8 @@ FIX = ROOT / "fixtures/architecture/retry-amplification"
 CAND_SRC = FIX / "candidate"
 PROBE_SRC = FIX / "probe"
 SOURCE_DATE_EPOCH = "1766707200"
+BUILDER_LOCK = FIX / "builder-requirements.txt"
+TAMPER_MODES = ("client-only", "client-service", "non-retryable-control")
 
 
 def sha(data):
@@ -180,10 +182,15 @@ def qualify(wheel, root):
         raise RuntimeError("R6 qualification requires enabled assertions")
     root.mkdir(mode=0o700)
     mapping_path = FIX / "mapping.json"
+    locked_versions = dict(line.split("==", maxsplit=1) for line in
+                           BUILDER_LOCK.read_text(encoding="utf-8").splitlines()
+                           if line.strip() and not line.startswith("#"))
     try:
-        builder_versions = {pkg: version(pkg) for pkg in ("build", "setuptools", "packaging", "pyproject-hooks")}
+        builder_versions = {pkg: version(pkg) for pkg in locked_versions}
     except PackageNotFoundError as exc:
         raise RuntimeError(f"R6 probe builder lacks {exc.name}; use the documented wheelhouse lock") from exc
+    if builder_versions != locked_versions:
+        raise RuntimeError(f"R6 probe builder package mismatch: expected {locked_versions}; found {builder_versions}")
     approved_probe_pins = {row["probe_wheel_sha256"] for row in json.loads(mapping_path.read_bytes())["mappings"]}
     assert len(approved_probe_pins) == 1, "the two benchmark modes must share one approved probe wheel"
     probe_wheel, probe_sha = build_probe_wheel(root / "probe-build")
@@ -252,7 +259,7 @@ def qualify(wheel, root):
                         "--frozen", frozen, "--frozen-sha256", frozen_sha,
                         "--mode", run_mode, "--out", destination, code=code)
 
-        if label in ("client-only", "client-service", "non-retryable-control"):
+        if label in TAMPER_MODES:
             with TemporaryDirectory(prefix=f"{label}-refused-", dir=root) as folder:
                 negative = Path(folder)
                 bad_probe = negative / probe_wheel.name
@@ -435,10 +442,13 @@ def qualify(wheel, root):
             try:
                 result = call(*changed_cmd, br / "snapshot.json", code=2)
                 assert result["code"] == "architecture_refused", result
+                assert result["error"] == "retry index disagrees with verified native evidence", result
             finally:
                 idx.write_bytes(original)
             results["tampered_probe_claim_replay_refused"] = True
 
+    assert results["tampered_probe_refused"] == list(TAMPER_MODES), results
+    assert results["tampered_probe_claim_replay_refused"] is True, results
     print(json.dumps(save(root / "qualification.json", results) and results, indent=2, sort_keys=True))
 
 

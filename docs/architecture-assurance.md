@@ -57,14 +57,17 @@ they reproduce the exact approved bytes.
 
 Build and pin the **QA-Sensei candidate** separately, then set `QA_WHEEL` to
 its verified absolute path. From the candidate's source checkout, use an
-absolute local wheelhouse with the locked builder packages and fresh scratch:
+fresh scratch and preload an absolute local wheelhouse during the dependency
+staging step. After staging, package installation and qualification are offline:
 
 ```sh
 REPO="$PWD"; WORK=$(mktemp -d)
 python3.14 -m venv "$WORK/builder"
 PY="$WORK/builder/bin/python"
-"$PY" -I -m pip install --no-index --no-deps --find-links "$WHEELHOUSE" \
-  -r "$REPO/fixtures/architecture/retry-amplification/builder-requirements.txt"
+LOCK="$REPO/fixtures/architecture/retry-amplification/builder-requirements.txt"
+WHEELHOUSE="$WORK/wheelhouse"; mkdir "$WHEELHOUSE"
+"$PY" -I -m pip download --no-deps --only-binary=:all: --dest "$WHEELHOUSE" -r "$LOCK"
+"$PY" -I -m pip install --no-index --no-deps --find-links "$WHEELHOUSE" -r "$LOCK"
 "$PY" -I "$REPO/tests/qualify_retry_amplification.py" --wheel "$QA_WHEEL" --out "$WORK/r6"
 ```
 
@@ -72,7 +75,9 @@ There is no separate manual probe build in this command sequence. The harness
 copies only `probe/pyproject.toml` and the `qa_r6_probe` package (excluding
 bytecode) into each of `$WORK/r6/probe-build/src` and `$WORK/r6/probe-repeat/src`.
 It runs `python -I -m build --no-isolation --wheel` in each copy with
-`SOURCE_DATE_EPOCH=1766707200`, writing to that copy's sibling `dist/`.
+`SOURCE_DATE_EPOCH=1766707200`, writing to that copy's sibling `dist/`. The exact build outputs are
+`$WORK/r6/probe-build/dist/*.whl` and `$WORK/r6/probe-repeat/dist/*.whl` (the
+harness moves them aside for the final offline replay).
 The input `QA_WHEEL` is not one of these probe wheels.
 Its isolated interpreter (`-I`) ignores Python's `PYTHONHASHSEED` startup
 variable; the digest check, not reliance on that variable, proves the archive
