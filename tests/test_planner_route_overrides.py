@@ -1171,6 +1171,34 @@ class NativeCliCodecTests(unittest.TestCase):
                 resolve_stage_route(None, "verification", invocation={**candidate, "provider_options": options},
                                     env={}, require_credentials=False)
 
+        cli_options = {"provider_options": {"codex": {"reasoning_effort": "high"}}}
+        http = {"provider": "openai", "model": "gpt-6.2-sol"}
+        with self.assertRaises(QAError) as native_tool:
+            resolve_stage_route({"schema": NATIVE["schema"], "default_route": {**http, **cli_options}},
+                                "verification", env={}, require_credentials=False)
+        self.assertEqual(native_tool.exception.code, "invalid_routing_config")
+        with self.assertRaises(QAError) as shared_stage:
+            resolve_stage_route(None, "verification", env={}, require_credentials=False,
+                                shared_config={"schema": 1, "llm": {"default": http, "tools": {
+                                    "qa": {"stages": {"verification": cli_options}},
+                                }}})
+        self.assertEqual(shared_stage.exception.code, "invalid_routing_config")
+        overridden = resolve_stage_route({"schema": NATIVE["schema"], "default_route": {
+            "provider": "codex", "model": "gpt-6.2-sol", **cli_options,
+        }}, "verification", invocation=http, env={}, require_credentials=False)
+        self.assertEqual(overridden["provider"], "openai")
+        self.assertNotIn("request_options", overridden)
+
+    def test_existing_temp_parent_accepts_new_gemini_settings_child(self):
+        from qasensei_v2.planner.native_cli import _gemini_settings
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td).resolve()
+            self.assertTrue(cwd.is_dir())
+            self.assertFalse((cwd / ".gemini").exists())
+            _gemini_settings(cwd, "gemini-3.8-flash")
+            cfg = json.loads((cwd / ".gemini" / "settings.json").read_bytes())
+            self.assertEqual(cfg["model"]["name"], "gemini-3.8-flash")
+
     def test_gemini_cli_requires_single_requested_labeled_request_and_no_tools(self):
         from copy import deepcopy
         from qasensei_v2.planner.native_cli import parse_gemini

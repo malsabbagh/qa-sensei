@@ -158,7 +158,7 @@ def resolve_reasoning(layers: list[tuple[str, dict]], route: dict, stage: str, a
     provider = route["provider"]
     # Only QA owns the invocation, native routes and QA tool/stage maps.
     # A shared global map can also contain other products' adapters.
-    for source, layer in layers:
+    for index, (source, layer) in enumerate(layers):
         options = layer.get("provider_options", {})
         if not options:
             continue
@@ -169,7 +169,12 @@ def resolve_reasoning(layers: list[tuple[str, dict]], route: dict, stage: str, a
             # are still validated against _PARAMETER[provider] below. Native
             # CLI siblings may coexist but cannot supply HTTP reasoning.
             supported_options = _PARAMETER.keys() | set(CLI_PROVIDERS)
-            invalid = bool(options.keys() - supported_options) or (source == "invocation" and provider not in options)
+            cli_only_for_bound_http = (
+                provider not in options and bool(options.keys() & set(CLI_PROVIDERS))
+                and _matches_option_binding(layers, index, route, adapter_endpoints)
+            )
+            invalid = (bool(options.keys() - supported_options) or cli_only_for_bound_http
+                       or (source == "invocation" and provider not in options))
         if invalid:
             raise QAError(
                 f"provider options in {source} do not name a valid QA adapter for this route",
