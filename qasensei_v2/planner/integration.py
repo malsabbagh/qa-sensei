@@ -23,11 +23,12 @@ from .envelope import (
     project_fields,
     verify_upstream_chain,
 )
+from .installed_journey import validate_installed_restart_journey
 from .transport import call_stage_model
 
 INTEGRATION_PLAN_SCHEMA = "sensei.qa.integration-plan/1.0"
 INTEGRATION_INPUT_SCHEMA = STAGE_INPUT_SCHEMAS["integration"]
-INTEGRATION_PROMPT_VERSION = "integration-designer/1.1"
+INTEGRATION_PROMPT_VERSION = "integration-designer/1.2"
 
 ALLOWED_INTEGRATION_ACTIONS = frozenset({
     "arrange",
@@ -116,10 +117,27 @@ SYSTEM_PROMPT = (
     "Include even preliminary assert_json observations. When multiple boundaries are requested, "
     "use only exact boundary_obligation names as assertions. Scenarios may divide the obligations "
     "within a phase, but each phase must cover all of them. "
-    "For installed-package/1 persistence use write_note, restart_service and assert_persisted. "
-    "Add assert_unrelated_preserved to test preservation of a separate seeded row. "
-    "For persistence/restart obligations include write_note/c_store_write/ui_save BEFORE "
-    "restart_service/replace_service BEFORE c_store_reconnect_read/ui_reopen/assert_persisted. "
+    "For every name in input.restart_read_obligations, in EACH required phase, "
+    "emit that exact name as the assertion for its OWN criterion-bearing post-restart read. "
+    "Use separate read steps and assertion slots for separate restart obligations: a read for one "
+    "obligation cannot attest another. Generate the steps first; build boundary_assertions in the "
+    "order of the observation steps, not the order of the input obligations. "
+    "For example with installed-package/1 and one restart obligation: write_note for the newest row, "
+    "restart_service, then assert_persisted reading the same ID and text in a fresh process. "
+    "Put the exact restart obligation name in the assert_persisted slot. For an installed-package/1 "
+    "restart scenario the executable order is optional arrange, optional seed_data, write_note, "
+    "restart_service, assert_persisted, optional assert_unrelated_preserved, optional teardown. "
+    "Use only one assert_persisted and at most one separate preserved-row assertion per scenario; "
+    "use separate scenarios in the same phase if there are multiple restart obligations. "
+    "Do not add assert_json to an installed persistence journey and do not include unrelated "
+    "Verification criteria in that scenario (e.g. accounting conservation belongs in Verification). "
+    "When a separate preserved-row check is applicable, use assert_unrelated_preserved and its own slot; "
+    "its seeded row must have different text from the new row. Do not assign a restart obligation "
+    "to assert_json or assert_unrelated_preserved. "
+    "For other profiles use c_store_write → replace_service → c_store_reconnect_read or "
+    "ui_save → restart_service → ui_reopen, as compatible with the qualified interface. "
+    "If there is another write, restart after it before the required reads. A control description, "
+    "successful write, or read before restart is not evidence of persistence. "
     "Only declare phases actually supplied. Use stage_scope=pre_merge for pre_merge alone. "
     "When required_stages is provided in input (e.g. ['pre_merge', 'landed']), set stage_scope to 'both' "
     "and emit at least one scenario with stage='pre_merge' and at least one scenario with stage='landed'. "
@@ -225,8 +243,13 @@ def validate_integration_plan(
     qualified_environments: set[str] | frozenset[str],
     require_persistence_restart: bool = False,
     require_landed_scenario: bool = False,
+    check_installed_restart_contract: bool = False,
 ) -> dict:
-    """Deterministically validate `IntegrationPlan/v1`."""
+    """Validate plans; fresh generation also checks installed restart executability.
+
+    Replay keeps the historical structural contract. Both paths require a
+    genuine write/restart/read for each assigned persistence obligation.
+    """
     if not isinstance(plan, dict):
         raise QAError("integration plan must be an object", code="invalid_integration_plan")
     missing = sorted(_PLAN_KEYS - set(plan.keys()))
@@ -341,6 +364,12 @@ def validate_integration_plan(
             raise QAError("empty or duplicate boundary assertion", code="unresolved_integration_scenario")
         assigned = selected if len(selected) <= 1 else frozenset(assertions)
         _validate_observations(sc, assigned, require_persistence_restart)
+        # Structural validation above already holds any restart obligation that
+        # has no ordered write/restart/read. This second contract checks that
+        # native installed-package actions can bind the claimed observations.
+        if (check_installed_restart_contract and sc["profile"] == "installed-package/1"
+                and any(step["action"] in _RESTART_ACTIONS for step in steps)):
+            validate_installed_restart_journey(sc)
         if assigned - selected:
             raise QAError(
                 f"scenario '{sc['scenario_id']}' names unselected boundaries {sorted(assigned - selected)}",
@@ -473,6 +502,9 @@ def run_integration_stage(
         "story_id": ver_payload["story_id"],
         "parent_artifact_digest": parent["artifact_digest"],
         "boundary_obligations": list(obligations),
+        # This is a planning hint computed from the same classifier as the
+        # validator, never a substitute for validating each emitted read.
+        "restart_read_obligations": [name for name in obligations if _needs_restart([name])],
         "checks": ver_payload["checks"],
         "scenario_capacity": {"pre_merge": primary_slots, "landed": MAX_CHECKS},
         "interface_contracts": interface_contracts,
@@ -482,6 +514,7 @@ def run_integration_stage(
         "story_id",
         "parent_artifact_digest",
         "boundary_obligations",
+        "restart_read_obligations",
         "scenario_capacity",
         "checks.*.check_id",
         "checks.*.criterion_ids",
@@ -516,12 +549,15 @@ def run_integration_stage(
     )
 
     def _validator(candidate: dict) -> dict:
+        # The stage runner turns QAError codes from either validation layer
+        # into repair diagnostics or a typed hold after the bounded allowance.
         return validate_integration_plan(
             candidate,
             ver_payload,
             expected_parent_digest=parent["artifact_digest"],
             qualified_environments=env_set,
             require_landed_scenario=require_landed_scenario,
+            check_installed_restart_contract=True,
         )
 
     return call_stage_model(

@@ -153,6 +153,126 @@ def _valid_int_plan(story_id, parent_digest, *, profile="container-service/1"):
 
 
 class IntegrationStageTests(unittest.TestCase):
+    def test_agent_projection_names_restart_reads_without_weakening_phase_validation(self):
+        names = ["persist_current_after_restart", "prior_row_survives_restart", "preserve_other"]
+        profile = "installed-package/1"
+        subject, _, verification = _upstream_chain("restart-hints", names, profile=profile)
+        plan = _valid_int_plan("restart-hints", verification["artifact_digest"], profile=profile)
+        plan["stage_scope"] = "both"
+        pre = plan["scenarios"][0]
+        pre["steps"][0]["action"] = "write_note"
+        pre["steps"][1]["action"] = "restart_service"
+        pre["steps"][2]["action"] = "assert_persisted"
+        pre["boundary_assertions"] = [names[0], names[2]]
+        pre_other = deepcopy(pre)
+        pre_other.update(scenario_id="pre-other", boundary_assertions=[names[1]], preserves_unrelated_data=False)
+        pre_other["steps"].pop()
+        landed = deepcopy(pre)
+        landed.update(scenario_id="post", stage="landed")
+        landed_other = deepcopy(pre_other)
+        landed_other.update(scenario_id="post-other", stage="landed")
+        plan["scenarios"].extend([pre_other, landed, landed_other])
+        inspected = []
+
+        packets = []
+
+        def execute(*answers):
+            pending = iter(answers)
+
+            def fake(_route, messages):
+                packet = json.loads(messages[1]["content"])
+                packets.append(packet)
+                inspected.append(packet["input"])
+                return json.dumps(next(pending)), "fixture", {"input_tokens": 1, "output_tokens": 1,
+                                                       "total_tokens": 2, "cost_usd": None, "known": True}
+
+            return run_integration_stage(
+                request_id="req", operation_id="op", attempt_id="att", subject=subject,
+                verification_output=verification, interface_contracts=[{"name": "ledger-store"}],
+                qualified_environments=[profile], route=resolve_stage_route(
+                    None, "integration", env={}, invocation={"provider": "local-ollama", "model": "fixture",
+                                                              "max_retries": len(answers) - 1},
+                ), transport_fn=fake, mode="mock", require_landed_scenario=True,
+            )
+
+        result = execute(plan)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["prompt_version"], "integration-designer/1.2")
+        self.assertEqual(inspected[0]["restart_read_obligations"], names[:2])
+        self.assertEqual(inspected[0]["required_stages"], ["pre_merge", "landed"])
+        invalid = deepcopy(plan)
+        # The other post-restart read cannot prove the prior row by itself.
+        late = invalid["scenarios"][3]
+        late["steps"].insert(0, late["steps"].pop(2))
+        refused = execute(invalid)
+        self.assertEqual(refused["status"], "hold")
+        self.assertTrue(refused["hold_reasons"][0].startswith("missing_restart_control"))
+
+        missing_restart = deepcopy(plan)
+        missing_restart["scenarios"][0]["steps"].pop(1)
+        rejected_restart = execute(missing_restart)
+        self.assertEqual(rejected_restart["status"], "hold")
+        self.assertIsNone(rejected_restart["payload"])
+        self.assertEqual(rejected_restart["hold_reasons"], [
+            "missing_restart_control: scenario 'SC-restart-durability' "
+            "requires write -> restart/replace -> read after its last write",
+        ])
+        unsupported = deepcopy(plan)
+        first = unsupported["scenarios"][0]
+        first["steps"][-1].update(action="assert_json")
+        held = execute(unsupported)
+        self.assertEqual(held["status"], "hold")
+        self.assertEqual(held["hold_reasons"], [
+            "unresolved_integration_scenario: integration scenario 'SC-restart-durability': "
+            "cannot execute 'assert_json' as an installed CLI read",
+        ])
+
+        # A repair answer can pass plan structure and still fail executable binding.
+        self.assertEqual(validate_integration_plan(
+            unsupported, verification["payload"], expected_parent_digest=verification["artifact_digest"],
+            qualified_environments={profile}, require_persistence_restart=True, require_landed_scenario=True,
+        ), unsupported)
+        failed_repair = execute(invalid, unsupported)
+        self.assertEqual(failed_repair["status"], "hold")
+        self.assertIsNone(failed_repair["payload"])
+        self.assertEqual(failed_repair["route"]["calls"], 2)
+        self.assertEqual(failed_repair["route"]["repair_attempts"], 1)
+        self.assertEqual(failed_repair["hold_reasons"], held["hold_reasons"])
+        self.assertNotIn("repair_diagnostic", packets[-2])
+        self.assertTrue(packets[-1]["repair_diagnostic"]["validation_error"].startswith("missing_restart_control:"))
+
+        repaired = execute(unsupported, plan)
+        self.assertEqual(repaired["status"], "completed")
+        self.assertEqual(repaired["route"]["calls"], 2)
+        self.assertEqual(repaired["route"]["repair_attempts"], 1)
+        self.assertEqual(packets[-1]["repair_diagnostic"]["validation_error"], held["hold_reasons"][0])
+
+
+    def test_installed_restart_binding_uses_the_same_native_action_contract(self):
+        from qasensei_v2.planner.installed_journey import (
+            bind_installed_observations, validate_installed_restart_journey,
+        )
+        steps = [
+            {"action": "write_note", "expected_effect": "new", "step_id": "write"},
+            {"action": "restart_service", "step_id": "restart"},
+            {"action": "assert_persisted", "step_id": "read"},
+        ]
+        case = {"scenario_id": "fixture", "steps": steps, "preserves_unrelated_data": False}
+        self.assertIsNone(validate_installed_restart_journey(case))
+        actions, expected = bind_installed_observations(case, {})
+        self.assertEqual([step["op"] for step in actions], ["add", "version", "show"])
+        self.assertEqual(expected, {"observations": {"read": {"id": "$last_id", "text": "new"}}})
+        probe = {"action": "assert_json", "step_id": "status", "target": "core-status/1"}
+        probed, expectation = bind_installed_observations({**case, "steps": [probe]}, {"expected": {"ok": True}})
+        self.assertEqual(probed, [{"action": "assert_json", "op": "argv",
+                                  "args": ["status", "--json"], "parse_json": True}])
+        self.assertEqual(expectation, {"ok": True})
+        for bad in ([], [steps[0], steps[2], steps[1]], [*steps[:2], dict(steps[2], action="assert_json")],
+                    [probe, *steps], [{"action": "seed_data", "expected_effect": "new"}, *steps]):
+            with self.subTest(actions=[step["action"] for step in bad]), self.assertRaises(QAError) as failure:
+                validate_installed_restart_journey({**case, "steps": bad})
+            self.assertEqual(failure.exception.code, "unresolved_integration_scenario")
+
     def test_combined_primary_capacity_and_separate_landed_capacity(self):
         _, ver = _upstream_ver("restart", ["durable_store_after_restart"])
         plan = _valid_int_plan("restart", ver["artifact_digest"])

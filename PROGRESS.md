@@ -45,6 +45,22 @@ faulty applications. It retains the native counterexample and the separate
 runtime witness. Fixture-only approvals remain distinct from independent
 review of a live project translation.
 
+## Installed DeepSeek restart-planning control (#115)
+
+The versioned Integration prompt projects which boundaries need their own
+post-restart read. Installed-package restart journeys are checked against the
+same executable action binding used by the native compiler before a stage can
+complete. The ledger fixture retains the invalid borrowed/early-read and
+unrepresentable combined JSON-probe controls.
+
+An isolated installed candidate produced both required restart journeys in one
+manual `cloud-ollama/deepseek-v4.1-flash:1214` call using deterministic synthetic
+Acceptance and Verification inputs. The unchanged Integration artifact compiled
+and froze under a fixture-only approval; good and zero-exit faulty ledger wheels
+returned native gates 0 and 1 in both phases. The planner artifact replay and
+export readbacks ran without inference. This is not a fresh fully live upstream
+planning graph, production approval, or proof for another route.
+
 ## Integration phase coverage (#57, #76)
 
 The stage validator and native compiler now check the required boundaries in
