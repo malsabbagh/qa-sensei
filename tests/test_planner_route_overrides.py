@@ -1084,10 +1084,12 @@ class NativeApiRoutesTests(unittest.TestCase):
                     self.assertEqual((route["provider"], route["base_url_host"]), (provider, endpoint))
                     self.assertFalse(route["credential_present"])
                     if provider != "openai":
+                        self.assertNotIn("request_options", route)
                         with self.assertRaises(QAError) as unsupported:
                             resolve_stage_route(None, "verification", env={}, require_credentials=False,
                                                 invocation={"provider": provider, "model": model, "reasoning": "high"})
                         self.assertEqual(unsupported.exception.code, "unsupported_reasoning")
+                        self.assertNotIn("parameter", unsupported.exception.details)
 
     def test_gemini_native_http_binding_and_completion(self):
         from unittest.mock import patch
@@ -1115,6 +1117,10 @@ class NativeApiRoutesTests(unittest.TestCase):
             self.assertNotIn("Authorization", sender.call_args.kwargs["headers"])
             body["candidates"][0]["finishReason"] = "MAX_TOKENS"
             self.assertEqual(_default_transport_call(route, messages)[2]["finish_reason"], "length")
+            body["candidates"][0]["finishReason"] = "STOP"
+            body["candidates"][0]["content"]["parts"].pop()
+            output, _, usage = _default_transport_call(route, messages)
+            self.assertEqual((output, usage["finish_reason"]), ("", "incomplete"))
             sender.reset_mock()
             with self.assertRaises(QAError):
                 _default_transport_call({**route, "base_url": "https://custom.example/v1"}, messages)
@@ -1137,6 +1143,11 @@ class NativeApiRoutesTests(unittest.TestCase):
             self.assertNotIn("models", payload)
             reply["model"] = "another/model"
             self.assertEqual(_default_transport_call(route, [])[2]["finish_reason"], "incomplete")
+            reply.clear()
+            reply["error"] = {"message": "fixture error"}
+            with self.assertRaises(QAError) as provider_error:
+                _default_transport_call(route, [])
+            self.assertEqual(provider_error.exception.code, "invalid_provider_response")
         with self.assertRaises(QAError):
             resolve_stage_route(None, "acceptance", env={}, require_credentials=False,
                                 invocation={"provider": "openrouter", "model": "openrouter/auto"})

@@ -197,6 +197,9 @@ def resolve_reasoning(layers: list[tuple[str, dict]], route: dict, stage: str, a
         return provenance
     detail = {"stage": stage, "provider": provider, "model": route["model"]}
     parameter = _PARAMETER.get(provider)
+    if parameter is None:
+        raise QAError("the selected native adapter has no admitted reasoning option",
+                      code="unsupported_reasoning", details=detail)
     intent = validate_intent(portable[1]["reasoning"], "reasoning") if portable else None
     record, capability = _exact_capability(route)
     if record is None:

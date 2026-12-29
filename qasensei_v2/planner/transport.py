@@ -149,7 +149,10 @@ def _extract_gemini_response(body: dict) -> tuple[str, str, dict]:
     if (not isinstance(parts, list) or not parts
             or any(not isinstance(part, dict) or not isinstance(part.get("text"), str) for part in parts)):
         raise QAError("invalid Gemini text response", code="invalid_provider_response")
-    return "".join(part["text"] for part in parts if part.get("thought") is not True), observed, usage
+    text = "".join(part["text"] for part in parts if part.get("thought") is not True)
+    if not text.strip():
+        usage["finish_reason"] = "incomplete"
+    return text, observed, usage
 
 
 def _http_post_json(
@@ -287,8 +290,10 @@ def _default_transport_call(
             url, body, headers=headers, timeout_seconds=route["timeout_seconds"],
             max_response_bytes=route.get("budget", {}).get("effective", {}).get("max_response_bytes", MAX_RESPONSE_BYTES),
         )
+        if provider == "openrouter" and isinstance(resp, dict) and resp.get("error"):
+            raise QAError("OpenRouter returned an error envelope", code="invalid_provider_response")
         content, observed, usage = _extract_openai_response(resp, route["model"])
-        if provider == "openrouter" and (observed != route["model"] or resp.get("error")):
+        if provider == "openrouter" and observed != route["model"]:
             usage["finish_reason"] = "incomplete"
         return content, observed, usage
 
