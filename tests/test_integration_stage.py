@@ -153,6 +153,60 @@ def _valid_int_plan(story_id, parent_digest, *, profile="container-service/1"):
 
 
 class IntegrationStageTests(unittest.TestCase):
+    def test_agent_projection_names_restart_reads_without_weakening_phase_validation(self):
+        names = ["persist_current_after_restart", "prior_row_survives_restart", "preserve_other"]
+        profile = "installed-package/1"
+        subject, _, verification = _upstream_chain("restart-hints", names, profile=profile)
+        plan = _valid_int_plan("restart-hints", verification["artifact_digest"], profile=profile)
+        plan["stage_scope"] = "both"
+        pre = plan["scenarios"][0]
+        pre["steps"][0]["action"] = "write_note"
+        pre["steps"][1]["action"] = "restart_service"
+        pre["steps"][2]["action"] = "assert_persisted"
+        pre["boundary_assertions"] = [names[0], names[2]]
+        pre_other = deepcopy(pre)
+        pre_other.update(scenario_id="pre-other", boundary_assertions=[names[1]], preserves_unrelated_data=False)
+        pre_other["steps"].pop()
+        landed = deepcopy(pre)
+        landed.update(scenario_id="post", stage="landed")
+        landed_other = deepcopy(pre_other)
+        landed_other.update(scenario_id="post-other", stage="landed")
+        plan["scenarios"].extend([pre_other, landed, landed_other])
+        inspected = []
+
+        def execute(answer):
+            def fake(_route, messages):
+                inspected.append(json.loads(messages[1]["content"])["input"])
+                self.assertIn("OWN criterion-bearing post-restart read", messages[0]["content"])
+                return json.dumps(answer), "fixture", {"input_tokens": 1, "output_tokens": 1,
+                                                       "total_tokens": 2, "cost_usd": None, "known": True}
+
+            return run_integration_stage(
+                request_id="req", operation_id="op", attempt_id="att", subject=subject,
+                verification_output=verification, interface_contracts=[{"name": "ledger-store"}],
+                qualified_environments=[profile], route=_route("integration"),
+                transport_fn=fake, mode="mock", require_landed_scenario=True,
+            )
+
+        result = execute(plan)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["prompt_version"], "integration-designer/1.2")
+        self.assertEqual(inspected[0]["restart_read_obligations"], names[:2])
+        self.assertEqual(inspected[0]["required_stages"], ["pre_merge", "landed"])
+        invalid = deepcopy(plan)
+        # The other post-restart read cannot prove the prior row by itself.
+        late = invalid["scenarios"][3]
+        late["steps"].insert(0, late["steps"].pop(2))
+        refused = execute(invalid)
+        self.assertEqual(refused["status"], "hold")
+        self.assertTrue(refused["hold_reasons"][0].startswith("missing_restart_control"))
+        unsupported = deepcopy(plan)
+        first = unsupported["scenarios"][0]
+        first["steps"][-1].update(action="assert_json")
+        held = execute(unsupported)
+        self.assertEqual(held["status"], "hold")
+        self.assertIn("cannot execute 'assert_json' as an installed CLI read", held["hold_reasons"][0])
+
     def test_combined_primary_capacity_and_separate_landed_capacity(self):
         _, ver = _upstream_ver("restart", ["durable_store_after_restart"])
         plan = _valid_int_plan("restart", ver["artifact_digest"])
