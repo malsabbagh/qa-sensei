@@ -14,11 +14,11 @@ import time
 from ..common import QAError
 
 
-def configured_version(options, name):
+def configured_version(options, provider):
     """Read the version of the operator's qualified executable profile."""
     version = options.get("version")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9][A-Za-z0-9.+_-]{0,127}", version):
-        raise QAError(f"configure the expected {name} CLI version in provider_options",
+        raise QAError(f"configure the expected CLI version in provider_options.{provider}.version",
                       code="invalid_routing_config")
     return version
 

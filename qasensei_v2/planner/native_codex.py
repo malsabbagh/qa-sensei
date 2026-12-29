@@ -31,7 +31,7 @@ def resolve_profile(options, reasoning, env):
         or options.get("reasoning_effort", effort) != effort
     ):
         raise QAError("unsupported or conflicting Codex reasoning effort", code="unsupported_reasoning")
-    version = configured_version(options, "Codex")
+    version = configured_version(options, "codex")
     path = options.get("executable")
     if path is None:
         path = shutil.which("codex", path=env.get("PATH", os.defpath))

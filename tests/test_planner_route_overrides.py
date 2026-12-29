@@ -1262,6 +1262,7 @@ class NativeCliCodecTests(unittest.TestCase):
                                 provider: invalid,
                             }}, env={}, require_credentials=False)
                         self.assertEqual(missing.exception.code, "invalid_routing_config")
+                        self.assertIn(f"provider_options.{provider}.version", str(missing.exception))
 
     def test_muse_frame_complete_answer_does_not_attest_actual_model(self):
         from qasensei_v2.planner.native_cli import parse_muse
@@ -1283,6 +1284,9 @@ class NativeCliCodecTests(unittest.TestCase):
                   event={"task_kind": "model.unknown.response"}), *rows[3:]]):
             with self.assertRaises(QAError):
                 parse_muse(payload(bad))
+        with self.assertRaises(QAError) as malformed:
+            parse_muse(payload(rows[:1]) + b"non-JSON diagnostic\n")
+        self.assertEqual(malformed.exception.code, "invalid_provider_response")
 
     def test_codex_cli_ignores_unasserted_model_but_not_incomplete_lifecycle(self):
         from qasensei_v2.planner.native_codex import parse_reply

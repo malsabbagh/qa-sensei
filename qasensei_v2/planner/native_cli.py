@@ -23,7 +23,7 @@ def resolve_profile(provider, options, reasoning, env):
     if os.name != "posix":
         raise QAError(f"{provider} requires POSIX", code="unavailable_route")
     binary = "gemini" if provider == "gemini-cli" else "muse"
-    expected_version = configured_version(options, binary)
+    expected_version = configured_version(options, provider)
     program = options.get("executable")
     if program is None:
         program = shutil.which(binary, path=env.get("PATH", os.defpath))
@@ -177,7 +177,10 @@ def parse_muse(raw):
                "task.lifecycle.started", "task.lifecycle.completed", "run.output.delta",
                "run.terminal.completed"}
     for line in raw.splitlines():
-        event = loads_strict(line)
+        try:
+            event = loads_strict(line)
+        except QAError as exc:
+            raise QAError("Muse returned a malformed JSONL event", code="invalid_provider_response") from exc
         if not isinstance(event, dict) or ended or event.get("schema_version") != 1:
             raise QAError("invalid Muse terminal framing", code="invalid_provider_response")
         stream = event.get("stream")
