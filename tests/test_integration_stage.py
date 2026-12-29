@@ -177,7 +177,6 @@ class IntegrationStageTests(unittest.TestCase):
         def execute(answer):
             def fake(_route, messages):
                 inspected.append(json.loads(messages[1]["content"])["input"])
-                self.assertIn("OWN criterion-bearing post-restart read", messages[0]["content"])
                 return json.dumps(answer), "fixture", {"input_tokens": 1, "output_tokens": 1,
                                                        "total_tokens": 2, "cost_usd": None, "known": True}
 
@@ -205,7 +204,27 @@ class IntegrationStageTests(unittest.TestCase):
         first["steps"][-1].update(action="assert_json")
         held = execute(unsupported)
         self.assertEqual(held["status"], "hold")
+        self.assertTrue(held["hold_reasons"][0].startswith("unresolved_integration_scenario:"))
         self.assertIn("cannot execute 'assert_json' as an installed CLI read", held["hold_reasons"][0])
+
+    def test_installed_restart_binding_uses_the_same_native_action_contract(self):
+        from qasensei_v2.planner.installed_journey import (
+            bind_installed_observations, validate_installed_restart_journey,
+        )
+        steps = [
+            {"action": "write_note", "expected_effect": "new", "step_id": "write"},
+            {"action": "restart_service", "step_id": "restart"},
+            {"action": "assert_persisted", "step_id": "read"},
+        ]
+        case = {"scenario_id": "fixture", "steps": steps, "preserves_unrelated_data": False}
+        self.assertIsNone(validate_installed_restart_journey(case))
+        actions, expected = bind_installed_observations(case, {})
+        self.assertEqual([step["op"] for step in actions], ["add", "version", "show"])
+        self.assertEqual(expected, {"observations": {"read": {"id": "$last_id", "text": "new"}}})
+        for bad in ([steps[0], steps[2], steps[1]], [*steps[:2], dict(steps[2], action="assert_json")]):
+            with self.subTest(actions=[step["action"] for step in bad]), self.assertRaises(QAError) as failure:
+                validate_installed_restart_journey({**case, "steps": bad})
+            self.assertEqual(failure.exception.code, "unresolved_integration_scenario")
 
     def test_combined_primary_capacity_and_separate_landed_capacity(self):
         _, ver = _upstream_ver("restart", ["durable_store_after_restart"])

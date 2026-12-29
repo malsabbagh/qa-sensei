@@ -23,6 +23,7 @@ from .envelope import (
     project_fields,
     verify_upstream_chain,
 )
+from .installed_journey import validate_installed_restart_journey
 from .transport import call_stage_model
 
 INTEGRATION_PLAN_SCHEMA = "sensei.qa.integration-plan/1.0"
@@ -548,12 +549,10 @@ def run_integration_stage(
         # is still possible. Historical artifacts and generic profile checks
         # retain their original validators. Standalone probes with operator
         # expectations are not model-owned restart journeys.
-        from .compiler import _installed_observations
-
         for scenario in validated.get("scenarios", []):
             if (scenario["profile"] == "installed-package/1" and
                     any(step["action"] in _RESTART_ACTIONS for step in scenario["steps"])):
-                _installed_observations(scenario, {})
+                validate_installed_restart_journey(scenario)
         return validated
 
     return call_stage_model(
