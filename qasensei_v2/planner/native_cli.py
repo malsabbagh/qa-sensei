@@ -9,30 +9,21 @@ import time
 
 from ..common import QAError, canon, loads_strict
 from . import native_codex
-from .native_process import fingerprint_executable, reported_usage, run_bounded
+from .native_process import configured_version, fingerprint_executable, reported_usage, run_bounded
 
 
-_GEMINI_VERSION = "0.74.1"
-_GEMINI_MODEL = "gemini-3.8-flash"
-_MUSE_VERSION = "1.4.10-R6427.1"
-_MUSE_MODEL = "muse-wonder-full-1.0"
-
-
-def resolve_profile(provider, model, options, reasoning, env):
+def resolve_profile(provider, options, reasoning, env):
     if provider == "codex":
-        return {"provider": provider, **native_codex.resolve_profile(model, options, reasoning, env)}
+        return {"provider": provider, **native_codex.resolve_profile(options, reasoning, env)}
     if set(options) - {"executable", "version"}:
         raise QAError(f"unsupported {provider} native profile option", code="invalid_routing_config")
     if reasoning is not None:
         raise QAError(f"no explicit reasoning option has been admitted for {provider}",
                       code="unsupported_reasoning")
-    binary, expected_version, exact_model = (
-        ("gemini", _GEMINI_VERSION, _GEMINI_MODEL) if provider == "gemini-cli" else
-        ("muse", _MUSE_VERSION, _MUSE_MODEL)
-    )
-    if os.name != "posix" or model != exact_model or options.get("version", expected_version) != expected_version:
-        raise QAError(f"{provider} requires POSIX and its exact admitted model/version tuple",
-                      code="unavailable_route")
+    if os.name != "posix":
+        raise QAError(f"{provider} requires POSIX", code="unavailable_route")
+    binary = "gemini" if provider == "gemini-cli" else "muse"
+    expected_version = configured_version(options, binary)
     program = options.get("executable")
     if program is None:
         program = shutil.which(binary, path=env.get("PATH", os.defpath))
@@ -99,7 +90,7 @@ def preflight(profile, timeout):
         raw, status, failure = run_bounded([profile["executable"], "--version"], cwd=cwd,
              env=_env(cwd), payload=b"", deadline=time.monotonic() + min(timeout, 15),
              cap=8192, include_stderr=True)
-        if status or failure or raw.strip() != _GEMINI_VERSION.encode("ascii"):
+        if status or failure or raw.strip() != profile["version"].encode("ascii"):
             raise QAError("Gemini CLI did not prove the admitted version", code="unavailable_route")
 
 
@@ -134,27 +125,46 @@ def parse_gemini(raw, model):
     if not isinstance(session, str) or not session or not isinstance(text, str) or not text.strip() or not isinstance(stats, dict):
         raise QAError("Gemini CLI provided no usable response or statistics", code="invalid_provider_response")
     models, tools = stats.get("models"), stats.get("tools")
-    if (not isinstance(models, dict) or set(models) != {model} or not isinstance(tools, dict)
+    if (not isinstance(models, dict) or not models or not isinstance(tools, dict)
             or type(tools.get("totalCalls")) is not int or tools["totalCalls"] != 0):
-        raise QAError("Gemini CLI model/tool request evidence does not match the route", code="invalid_provider_response")
-    evidence = models[model]
+        raise QAError("Gemini CLI did not provide model statistics with zero tool calls",
+                      code="invalid_provider_response")
+    # Only a terminal provider modelVersion attached to the response attributes
+    # its text. Stock headless JSON can omit it. Session statistics are totals
+    # and can include utility models, so retain them independently of attribution.
+    observed = reply.get("modelVersion")
+    usage = _gemini_usage(models.values())
+    if not isinstance(observed, str) or not observed.strip() or observed == "unknown":
+        return "", "unknown", {**usage, "finish_reason": "incomplete"}
+    if observed != model:
+        return "", observed, {**usage, "finish_reason": "incomplete"}
+    evidence = models.get(observed)
     api = evidence.get("api") if isinstance(evidence, dict) else None
     if (not isinstance(api, dict) or type(api.get("totalRequests")) is not int or api["totalRequests"] != 1
             or type(api.get("totalErrors")) is not int or api["totalErrors"] != 0):
-        raise QAError("Gemini CLI did not report exactly one successful native request", code="invalid_provider_response")
-    counts = evidence.get("tokens")
-    usage = reported_usage()
-    if isinstance(counts, dict):
-        p, c, thought, total = (counts.get("prompt"), counts.get("candidates"),
-                                counts.get("thoughts", 0), counts.get("total"))
-        if all(type(x) is int and x >= 0 for x in (p, c, thought, total)) and p+c+thought == total:
-            usage = reported_usage({"input_tokens": p, "output_tokens": c + thought})
-    # Model keys here are CLI configuration labels, not server-side identity.
-    return text, "unknown", {**usage, "finish_reason": "stop"}
+        return "", observed, {**usage, "finish_reason": "incomplete"}
+    return text, observed, {**usage, "finish_reason": "stop"}
+
+
+def _gemini_usage(model_rows):
+    input_tokens = output_tokens = 0
+    for row in model_rows:
+        counts = row.get("tokens") if isinstance(row, dict) else None
+        if not isinstance(counts, dict):
+            return reported_usage()
+        prompt, candidates, thoughts, total = (
+            counts.get("prompt"), counts.get("candidates"), counts.get("thoughts", 0), counts.get("total"),
+        )
+        if (not all(type(n) is int and n >= 0 for n in (prompt, candidates, thoughts, total))
+                or prompt + candidates + thoughts != total):
+            return reported_usage()
+        input_tokens += prompt
+        output_tokens += candidates + thoughts
+    return reported_usage({"input_tokens": input_tokens, "output_tokens": output_tokens})
 
 
 def parse_muse(raw):
-    """Offline 1.4.10 event decoder; no assumption of resolved Meta identity or cost."""
+    """Offline exec JSONL decoder. Model identity and cost remain unknown."""
     command = None
     session = None
     started = ended = False

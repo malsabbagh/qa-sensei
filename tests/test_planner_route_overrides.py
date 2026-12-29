@@ -1199,25 +1199,37 @@ class NativeCliCodecTests(unittest.TestCase):
             cfg = json.loads((cwd / ".gemini" / "settings.json").read_bytes())
             self.assertEqual(cfg["model"]["name"], "gemini-3.8-flash")
 
-    def test_gemini_cli_requires_single_requested_labeled_request_and_no_tools(self):
+    def test_gemini_cli_distinguishes_primary_identity_from_aggregate_usage(self):
         from copy import deepcopy
         from qasensei_v2.planner.native_cli import parse_gemini
-        model = "gemini-3.8-flash"
-        result = {"session_id": "fixture", "response": "{}", "stats": {
+        model = "synthetic-planner-a"
+        result = {"session_id": "fixture", "response": "{}", "modelVersion": model, "stats": {
             "tools": {"totalCalls": 0}, "models": {model: {"api": {"totalRequests": 1, "totalErrors": 0},
                                                            "tokens": {"prompt": 4, "candidates": 8, "thoughts": 2, "total": 14}}},
         }}
         text, observed, usage = parse_gemini(json.dumps(result).encode(), model)
-        self.assertEqual((text, observed, usage["total_tokens"], usage["output_tokens"]), ("{}", "unknown", 14, 10))
+        self.assertEqual((text, observed, usage["total_tokens"], usage["output_tokens"]), ("{}", model, 14, 10))
         self.assertIsNone(usage["cost_usd"])
-        for defect in ("secondary-model", "two-requests", "tool", "warning", "empty"):
+        result["stats"]["models"]["synthetic-utility"] = deepcopy(result["stats"]["models"][model])
+        for identity, expected, content, finish in (
+            (model, model, "{}", "stop"),
+            ("synthetic-substitute", "synthetic-substitute", "", "incomplete"),
+            (None, "unknown", "", "incomplete"),
+        ):
+            with self.subTest(identity=identity):
+                result["modelVersion"] = identity
+                text, observed, usage = parse_gemini(json.dumps(result).encode(), model)
+                self.assertEqual((text, observed, usage["finish_reason"]), (content, expected, finish))
+                self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]), (8, 20, 28))
+
+        result["modelVersion"] = model
+        result["stats"]["models"][model]["api"]["totalRequests"] = 2
+        text, observed, usage = parse_gemini(json.dumps(result).encode(), model)
+        self.assertEqual((text, observed, usage["finish_reason"]), ("", model, "incomplete"))
+        for defect in ("tool", "warning", "empty"):
             with self.subTest(defect=defect):
                 bad = deepcopy(result)
-                if defect == "secondary-model":
-                    bad["stats"]["models"]["other"] = bad["stats"]["models"][model]
-                elif defect == "two-requests":
-                    bad["stats"]["models"][model]["api"]["totalRequests"] = 2
-                elif defect == "tool":
+                if defect == "tool":
                     bad["stats"]["tools"]["totalCalls"] = 1
                 elif defect == "warning":
                     bad["warnings"] = ["route interrupted"]
@@ -1226,6 +1238,30 @@ class NativeCliCodecTests(unittest.TestCase):
                 with self.assertRaises(QAError) as refusal:
                     parse_gemini(json.dumps(bad).encode(), model)
                 self.assertEqual(refusal.exception.code, "invalid_provider_response")
+
+    @unittest.skipUnless(os.name == "posix", "native CLI process profiles require POSIX")
+    def test_cli_model_and_expected_version_come_from_the_selected_profile(self):
+        from qasensei_v2.planner.native_cli import preflight
+
+        for provider in ("codex", "gemini-cli", "muse"):
+            for model, version in (("synthetic-a", "42.1-test"), ("synthetic-b", "52.2-fixture")):
+                with self.subTest(provider=provider, model=model):
+                    options = {"executable": sys.executable, "version": version}
+                    inv = {"provider": provider, "model": model, "provider_options": {provider: options}}
+                    route = resolve_stage_route(None, "verification", invocation=inv, env={},
+                                                require_credentials=False)
+                    self.assertEqual(route["model"], model)
+                    self.assertEqual(route["native_cli"]["expected_version"], version)
+                    if provider == "muse":
+                        with self.assertRaises(QAError) as hold:
+                            preflight(route["_native_cli"], 10)
+                        self.assertEqual(hold.exception.code, "unavailable_route")
+                    for invalid in ({"executable": sys.executable}, {**options, "version": "invalid version"}):
+                        with self.assertRaises(QAError) as missing:
+                            resolve_stage_route(None, "verification", invocation={**inv, "provider_options": {
+                                provider: invalid,
+                            }}, env={}, require_credentials=False)
+                        self.assertEqual(missing.exception.code, "invalid_routing_config")
 
     def test_muse_frame_complete_answer_does_not_attest_actual_model(self):
         from qasensei_v2.planner.native_cli import parse_muse

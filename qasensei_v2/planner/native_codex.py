@@ -8,23 +8,20 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import shutil
 from tempfile import TemporaryDirectory
 import time
 
 from ..common import QAError, loads_strict
-from .native_process import fingerprint_executable, reported_usage, run_bounded
+from .native_process import configured_version, fingerprint_executable, reported_usage, run_bounded
 
 
-VERSION = "0.163.0"
-MODELS = frozenset({"gpt-6.2-sol", "gpt-6.3-astra"})
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
 
-def resolve_profile(model, options, reasoning, env):
-    if os.name != "posix" or model not in MODELS:
-        raise QAError("Codex planner requires POSIX and an admitted exact GPT model",
+def resolve_profile(options, reasoning, env):
+    if os.name != "posix":
+        raise QAError("Codex planner requires POSIX",
                       code="unavailable_route")
     if set(options) - {"executable", "version", "account_home", "reasoning_effort"}:
         raise QAError("unsupported native Codex profile option", code="invalid_routing_config")
@@ -34,8 +31,7 @@ def resolve_profile(model, options, reasoning, env):
         or options.get("reasoning_effort", effort) != effort
     ):
         raise QAError("unsupported or conflicting Codex reasoning effort", code="unsupported_reasoning")
-    if options.get("version", VERSION) != VERSION:
-        raise QAError("requested Codex version is not admitted by this profile", code="unavailable_route")
+    version = configured_version(options, "Codex")
     path = options.get("executable")
     if path is None:
         path = shutil.which("codex", path=env.get("PATH", os.defpath))
@@ -52,7 +48,7 @@ def resolve_profile(model, options, reasoning, env):
         raise QAError("configure an absolute path for the existing dedicated Codex account home",
                       code="invalid_routing_config")
     return {"executable": str(program), "account_home": str(Path(home).resolve()) if home else None,
-            "executable_sha256": fingerprint_executable(program), "version": VERSION, "effort": effort}
+            "executable_sha256": fingerprint_executable(program), "version": version, "effort": effort}
 
 
 def public_profile(profile):
@@ -127,7 +123,8 @@ def preflight(profile, timeout):
         cmd = [profile["executable"]]
         raw, status, failure = run_bounded([*cmd, "--version"], cwd=cwd, env=env, payload=b"",
                                     deadline=deadline, cap=8192)
-        if status != 0 or failure or not re.fullmatch(rb"codex-cli 0\.163\.0\s*", raw):
+        expected = b"codex-cli " + profile["version"].encode("ascii")
+        if status != 0 or failure or raw.rstrip() != expected:
             raise QAError("the Codex executable did not prove the admitted version", code="unavailable_route")
         raw, status, failure = run_bounded([*cmd, "login", "status"], cwd=cwd, env=env, payload=b"",
                                     deadline=deadline, cap=8192, include_stderr=True)

@@ -229,10 +229,15 @@ independently and do not run in CI.
 
 ### External planner CLIs
 
-Use `codex` (`codex-cli 0.163.0`, `gpt-6.2-sol` or `gpt-6.3-astra`) for the
-pinned native account-backed interface. In trusted native JSON or stage YAML,
-set `provider_options.codex.executable` (absolute path, or find `codex` on PATH),
-`version: "0.163.0"`, and `account_home` (an absolute, already authenticated
+For each native CLI stage, configure the provider, model ID and
+`provider_options.<provider>.version` in trusted native JSON or stage YAML.
+Use the version reported by the executable qualified for that adapter's
+protocol. Before sending a prompt QA checks the executable identity and
+reported version. Changing the version or model changes the route identity.
+An operator-supplied model ID does not establish live qualification.
+
+The `codex` adapter takes `executable` (an absolute path, or find `codex` on PATH)
+and `account_home` (an absolute, already authenticated
 **dedicated** `CODEX_HOME`); `reasoning_effort` is optional and bound to the stage.
 QA does not read or copy credentials; it performs a local version/login probe,
 then passes only the projected request to an isolated one-turn subprocess.
@@ -240,15 +245,17 @@ A personal profile with global instructions/skills is refused, and the API key
 route is never substituted. `workflow-explain` does not launch any CLI and
 shows only its public adapter, requested version and binary digest.
 
-`gemini-cli` admits Gemini CLI `0.74.1` with `gemini-3.8-flash` and a dedicated
-`GEMINI_CLI_API_KEY`. This is not the `gemini` API key binding. QA generates
-a temporary single-model headless configuration, accepts exactly one
-reported native request with zero tools, and omits an independently observed
-model when the CLI reports only a configured label. Planner call counters on
-these routes count native CLI launches; they are not independent proof of the
-number or cost of the CLI's upstream requests. No CLI-specific token limit or explicit Gemini CLI reasoning setting is admitted by these profiles.
+`gemini-cli` uses the dedicated `GEMINI_CLI_API_KEY` and a temporary
+single-model headless configuration. QA requires a qualified executable that
+forwards the provider's terminal `modelVersion` with the answer, one
+successful request for that model and zero tool calls. The stock headless
+JSON format can omit that field. Missing or mismatched attribution holds the
+stage and retains aggregate token usage when available. Utility-model entries
+in the statistics are counted in usage without being treated as the answer's
+model. Planner call counters count native CLI launches. No CLI-specific
+token limit or explicit Gemini CLI reasoning setting is admitted by these profiles.
 
-`muse/muse-wonder-full-1.0` (1.4.10-R6427.1) is recognized for the offline
+`muse` is recognized for the offline
 terminal contract, but account-backed execution deliberately holds pending
 proof of native personal-context exclusion. Its observed model/usage must not
 be invented from the requested model. All native transport fixtures are

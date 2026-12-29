@@ -474,7 +474,7 @@ def resolve_stage_route(
             if effort is None and "reasoning" in layer:
                 effort = layer["reasoning"]
                 route_sources["reasoning"] = source
-        profile = resolve_profile(provider, model, selected_cli or {}, effort, environ)
+        profile = resolve_profile(provider, selected_cli or {}, effort, environ)
         options["_native_cli"] = profile
         options["native_cli"] = public_profile(profile)
     else:
