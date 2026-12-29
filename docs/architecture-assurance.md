@@ -44,6 +44,48 @@ come from checked-in v1 contracts. The [standalone fixture](../fixtures/architec
 approval covers only this local control. The run does not demonstrate a hosted
 merge or a live four-tool exchange.
 
+## Reproduce the pinned R6 retry probe
+
+Test #116 uses the approved synthetic probe, not a newly approved digest per run.
+The original approved archive is reproduced on macOS 26.5.1 arm64 with the
+python.org CPython 3.14.6 build (`c63aec69bd5`) and zlib 1.2.12; use the four
+versions in the [fixture builder lock](../fixtures/architecture/retry-amplification/builder-requirements.txt).
+Setuptools supplies the wheel command, so a separate `wheel` distribution is
+not needed. Setuptools 84.2.1 produced a different archive and is not this
+qualification environment. Other platforms or toolchains are unqualified unless
+they reproduce the exact approved bytes.
+
+From the QA checkout, using an absolute local wheelhouse with the locked build
+packages already staged, and a fresh disposable work directory:
+
+```sh
+REPO="$PWD"; WORK=$(mktemp -d)
+python3.14 -m venv "$WORK/builder"
+PY="$WORK/builder/bin/python"
+"$PY" -I -m pip install --no-index --no-deps --find-links "$WHEELHOUSE" \
+  -r "$REPO/fixtures/architecture/retry-amplification/builder-requirements.txt"
+"$PY" -I -m build --no-isolation --wheel --outdir "$WORK/wheels" "$REPO"
+"$PY" -I "$REPO/tests/qualify_retry_amplification.py" \
+  --wheel "$WORK"/wheels/qa_sensei-*.whl --out "$WORK/r6"
+```
+
+The harness builds two isolated, clean probe sources using `SOURCE_DATE_EPOCH=1766707200`.
+Its isolated interpreter (`-I`) ignores Python's `PYTHONHASHSEED` startup
+variable; the digest check, not reliance on that variable, proves the archive
+identity. Both wheels must match the unchanged mapping pin
+`b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0` before any
+probe executes. A mismatched archive holds rather than updating the pin. The
+native command must also refuse a changed-byte probe without an execution bundle.
+
+Read `r6/qualification.json`: the independent retry observations must be
+3 (passed), 9 (failed), 27 (failed), 9 (failed), 3 (passed), 1 (non-retryable,
+passed) and a missing-trace hold. Each retained index verifies twice after
+the candidate source and wheels are moved aside; mismatched stage and snapshot
+are rejected. Owner and jitter stay unverified. Retain the build logs, fixture
+and QA wheel digests and qualification receipt privately; remove the disposable
+workspace after retaining needed evidence. This is offline fixture qualification
+only, not a release or proof for a live provider.
+
 ## Approve the mapping before opening a candidate
 
 The [R1 baseline schema](../qasensei_v2/architecture/architecture-baseline-v1.schema.json)

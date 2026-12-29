@@ -53,6 +53,7 @@ prune fixtures/architecture/retry-amplification/candidate/build
 recursive-include qasensei_v2/architecture *.schema.json
 include tests/test_architecture.py tests/qualify_architecture.py
 include tests/test_retry_amplification.py tests/qualify_retry_amplification.py
+include fixtures/architecture/retry-amplification/builder-requirements.txt
 include tests/test_workspace_checkpoint.py
 include fixtures/workspace-v1/invalid/checkpoint-namespace-collision.json
 include tests/qualify_checkpoint_workspace.py

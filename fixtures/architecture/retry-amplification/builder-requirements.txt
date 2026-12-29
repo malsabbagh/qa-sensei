@@ -1,0 +1,6 @@
+# Reproduces the existing R6 probe wheel pin on the documented CPython build.
+# Stage these exact wheels in the local wheelhouse before the offline run.
+build==1.6.1
+packaging==26.3
+pyproject-hooks==1.2.0
+setuptools==84.0.0

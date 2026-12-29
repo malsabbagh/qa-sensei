@@ -3,12 +3,15 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import venv
+import zlib
+from importlib.metadata import version
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "fixtures/architecture/retry-amplification"
@@ -39,12 +42,18 @@ def git(repo, *args):
 
 
 def build_probe_wheel(root):
-    probe_dir = root / "probe-build"
-    probe_dir.mkdir(mode=0o700)
+    root.mkdir(mode=0o700)
+    source = root / "src"
+    source.mkdir()
+    shutil.copy2(PROBE_SRC / "pyproject.toml", source)
+    shutil.copytree(PROBE_SRC / "qa_r6_probe", source / "qa_r6_probe",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.py[cod]"))
+    probe_dir = root / "dist"
+    probe_dir.mkdir()
     env = {**os.environ, "SOURCE_DATE_EPOCH": SOURCE_DATE_EPOCH, "PYTHONHASHSEED": "0"}
     with (probe_dir / "build.log").open("wb") as log:
         subprocess.run([sys.executable, "-I", "-m", "build", "--wheel", "--no-isolation",
-                        "--outdir", probe_dir], check=True, cwd=PROBE_SRC, env=env,
+                        "--outdir", probe_dir], check=True, cwd=source, env=env,
                        stdout=log, stderr=log)
     wheel, = probe_dir.glob("*.whl")
     return wheel, sha(wheel.read_bytes())
@@ -167,6 +176,14 @@ def qualify(wheel, root):
     if not __debug__:
         raise RuntimeError("R6 qualification requires enabled assertions")
     root.mkdir(mode=0o700)
+    mapping_path = FIX / "mapping.json"
+    approved_probe_pins = {row["probe_wheel_sha256"] for row in json.loads(mapping_path.read_bytes())["mappings"]}
+    probe_wheel, probe_sha = build_probe_wheel(root / "probe-build")
+    _, repeat_sha = build_probe_wheel(root / "probe-repeat")
+    assert approved_probe_pins == {probe_sha} == {repeat_sha}, (
+        "Pinned probe wheel reproduction failed before execution; see the builder recipe in docs/architecture-assurance.md",
+        sorted(approved_probe_pins), probe_sha, repeat_sha,
+    )
     venv.create(root / "env", with_pip=True)
     bin_dir = root / "env/bin"
     cli = bin_dir / "qa-sensei"
@@ -181,7 +198,6 @@ def qualify(wheel, root):
         return json.loads(proc.stdout)
 
     base_path = FIX / "baseline.json"
-    mapping_path = FIX / "mapping.json"
     approval_path = FIX / "approval.json"
     approved_base = digest(json.loads(base_path.read_bytes()))
     approval_obj = json.loads(approval_path.read_bytes())
@@ -198,14 +214,17 @@ def qualify(wheel, root):
                       "--out", frozen)["frozen_sha256"]
     assert frozen_sha == sha(frozen.read_bytes())
 
-    probe_wheel, probe_sha = build_probe_wheel(root)
-    expected_probe_sha = json.loads(mapping_path.read_bytes())["mappings"][0]["probe_wheel_sha256"]
-    assert probe_sha == expected_probe_sha, (probe_sha, expected_probe_sha)
-
+    # Only the approved reproducible bytes may reach the native check.
     repo, base_commit = init_candidate_repo(root)
     results = {
         "qa_wheel_sha256": sha(wheel.read_bytes()),
         "probe_wheel_sha256": probe_sha,
+        "probe_repeat_sha256": repeat_sha,
+        "probe_builder": {"platform": platform.platform(), "python": sys.version,
+                          "compression_runtime": zlib.ZLIB_RUNTIME_VERSION,
+                          "source_date_epoch": SOURCE_DATE_EPOCH,
+                          "packages": {pkg: version(pkg) for pkg in
+                                       ("build", "setuptools", "packaging", "pyproject-hooks")}},
         "frozen_sha256": frozen_sha,
         "approved_baseline": approved_base,
         "python": sys.version,
@@ -224,6 +243,20 @@ def qualify(wheel, root):
                         "--subject", path, "--subject-sha256", sha(path.read_bytes()),
                         "--frozen", frozen, "--frozen-sha256", frozen_sha,
                         "--mode", run_mode, "--out", destination, code=code)
+
+        if label == "client-only":
+            bad_probe = build_root / "tampered" / probe_wheel.name
+            bad_probe.parent.mkdir()
+            bad_probe.write_bytes(probe_wheel.read_bytes() + b"not the approved archive")
+            bad_subject = save(build_root / "tampered-probe-subject.json", {
+                **subject, "probe": {**subject["probe"], "wheel": str(bad_probe)},
+            })
+            invalid_out = build_root / "tampered-probe-evidence"
+            refused = run(bad_subject, invalid_out, code=2)
+            # Native verification must reject the pin, not just fail for an unrelated reason.
+            assert refused["code"] == "architecture_refused" and refused["error"] == "unapproved probe wheel", refused
+            assert not any(invalid_out.glob("**/bundle")), refused
+            results["tampered_probe_refused"] = True
 
         if label == "client-service":
             # Borrowed pre-fix subject/receipt must be refused
@@ -353,7 +386,9 @@ def qualify(wheel, root):
 
     # Move candidate repo & all wheels offline before final replay
     repo.rename(root / "offline-repo")
-    probe_wheel.rename(probe_wheel.with_suffix(".offline"))
+    for source in (root / "probe-build", root / "probe-repeat"):
+        for candidate in source.glob("dist/*.whl"):
+            candidate.rename(candidate.with_suffix(".offline"))
     for label in results["runs"]:
         br = root / label
         for whl in br.glob("*.whl"):
