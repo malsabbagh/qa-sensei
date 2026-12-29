@@ -1460,5 +1460,148 @@ class RuntimeProfileObservationValidationTests(unittest.TestCase):
             self.assertEqual(r3["verdict"], "passed")
 
 
+class NativeCLIRegressionTests(unittest.TestCase):
+    def test_native_codex_env_drops_parent_secrets_and_emits_valid_toml_overrides(self):
+        from qasensei_v2.planner import native_codex
+        import tomllib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "codex-home"
+            home.mkdir()
+            secret_env = {
+                "PATH": os.defpath,
+                "OPENAI_API_KEY": "secret-openai",
+                "GEMINI_API_KEY": "secret-gemini",
+                "GEMINI_CLI_API_KEY": "secret-gemini-cli",
+                "OPENROUTER_API_KEY": "secret-openrouter",
+                "SENSEI_PLANNER_API_KEY": "secret-sensei",
+                "CODEX_API_KEY": "secret-codex",
+            }
+            with patch.dict(os.environ, secret_env, clear=True):
+                env = native_codex._environment(root / "cwd", home)
+            for key in ("OPENAI_API_KEY", "GEMINI_API_KEY", "GEMINI_CLI_API_KEY",
+                        "OPENROUTER_API_KEY", "SENSEI_PLANNER_API_KEY", "CODEX_API_KEY"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["CODEX_HOME"], str(home))
+
+            captured_argv: list[str] = []
+
+            def fake_run(argv, **_kwargs):
+                captured_argv.extend(argv)
+                return b"", 0, None
+
+            fake_bin = root / "codex"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)
+            profile = {
+                "executable": str(fake_bin),
+                "executable_sha256": native_codex.fingerprint_executable(fake_bin),
+                "account_home": str(home),
+                "version": "0.163.0",
+                "effort": "medium",
+            }
+            route = {
+                "model": "synthetic-codex-model",
+                "timeout_seconds": 5,
+                "budget": {"effective": {"max_response_bytes": 4096}},
+                "_native_codex": profile,
+            }
+            with patch("qasensei_v2.planner.native_codex.run_bounded", side_effect=fake_run), \
+                 patch("qasensei_v2.planner.native_codex.parse_reply",
+                       return_value=('{}', "synthetic-codex-model", {"finish_reason": "stop", "known": False})):
+                native_codex.native_call(route, [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
+            overrides = [captured_argv[i + 1] for i, tok in enumerate(captured_argv) if tok == "-c"]
+            self.assertTrue(overrides)
+            for expr in overrides:
+                parsed = tomllib.loads(expr)
+                self.assertIsInstance(parsed, dict)
+
+    def test_native_gemini_settings_idempotent_private_modes_and_symlink_refused(self):
+        from qasensei_v2.planner import native_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            native_cli._gemini_settings(root, "synthetic-gemini-model")
+            native_cli._gemini_settings(root, "synthetic-gemini-model")
+            cfg = root / ".gemini"
+            if os.name == "posix":
+                self.assertEqual(cfg.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((cfg / "settings.json").stat().st_mode & 0o777, 0o600)
+                self.assertEqual((cfg / "trustedFolders.json").stat().st_mode & 0o777, 0o600)
+            bad = root / "bad"
+            bad.mkdir()
+            target = root / "outside"
+            target.mkdir()
+            (bad / ".gemini").symlink_to(target)
+            with self.assertRaises(QAError) as caught:
+                native_cli._gemini_settings(bad, "synthetic-gemini-model")
+            self.assertEqual(caught.exception.code, "unavailable_route")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX bounded process runner")
+    def test_native_run_bounded_handles_broken_pipe_and_timeout_cleanly(self):
+        import time
+        from qasensei_v2.planner.native_process import run_bounded
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw, status, failure = run_bounded(
+                [sys.executable, "-c", "import os; os.close(0)"],
+                cwd=root, env={"PATH": os.defpath}, payload=b"x" * 262144,
+                deadline=time.monotonic() + 5, cap=1024,
+            )
+            self.assertEqual(failure, "cli_input_not_delivered")
+            self.assertEqual(status, 0)
+            self.assertEqual(raw, b"")
+
+            started = time.monotonic()
+            raw, status, failure = run_bounded(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                cwd=root, env={"PATH": os.defpath}, payload=b"",
+                deadline=time.monotonic() + 0.3, cap=1024,
+            )
+            self.assertEqual(failure, "interrupted_cli_output")
+            self.assertEqual(status, -1)
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_transport_holds_on_incomplete_finish_reason_even_with_nonempty_text(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "gemini"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o700)
+            cfg = {
+                "schema": "sensei.qa.planner-config/1.0",
+                "default_route": {
+                    "provider": "gemini-cli",
+                    "model": "synthetic-gemini",
+                    "max_retries": 0,
+                    "provider_options": {
+                        "gemini-cli": {"executable": str(fake_bin), "version": "1.0.0-fixture"},
+                    },
+                },
+            }
+            out_dir = root / "wf"
+
+            def fake_incomplete(_route, _messages):
+                return ('{"criteria":[]}', "synthetic-gemini",
+                        {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                         "cost_usd": None, "known": True, "finish_reason": "incomplete"})
+
+            res = run_planning_workflow(
+                request_id="r-inc",
+                operation_id="op-inc",
+                subject=_subject(),
+                story_input=_story(),
+                qualified_profiles=["installed-package/1"],
+                planner_config=cfg,
+                interface_contracts=_contracts(),
+                out_dir=out_dir,
+                transport_fn=fake_incomplete,
+            )
+            self.assertEqual(res["manifest"]["status"], "hold")
+            self.assertEqual(res["stage_manifests"]["acceptance"]["status"], "held")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -69,9 +69,15 @@ def _home(profile):
 
 
 def _environment(cwd, home):
-    return {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(cwd),
-            "CODEX_HOME": str(home), "TMPDIR": str(cwd), "TERM": "dumb", "CI": "1",
-            "NO_COLOR": "1"}
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(cwd),
+           "CODEX_HOME": str(home), "TMPDIR": str(cwd), "TERM": "dumb", "CI": "1",
+           "NO_COLOR": "1"}
+    forbidden_prefixes = ("SENSEI_", "OPENAI_", "GEMINI_", "OPENROUTER_", "CODEX_API_")
+    assert not any(
+        key.startswith(forbidden_prefixes) or key.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET"))
+        for key in env
+    ), "native Codex environment must not contain API or Sensei credentials"
+    return env
 
 
 def parse_reply(raw):

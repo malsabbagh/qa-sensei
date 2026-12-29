@@ -94,10 +94,27 @@ def preflight(profile, timeout):
             raise QAError("Gemini CLI did not prove the admitted version", code="unavailable_route")
 
 
+def _write_private_json(path: Path, data: dict) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise QAError("failed to write private Gemini CLI settings", code="unavailable_route") from exc
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(canon(data))
+    except OSError as exc:
+        raise QAError("failed to write private Gemini CLI settings", code="unavailable_route") from exc
+
+
 def _gemini_settings(cwd, model):
     """Same single-model, no-tool offline-tested contract as the Manager planner."""
     cfg = cwd / ".gemini"
-    cfg.mkdir(mode=0o700)
+    if cfg.is_symlink():
+        raise QAError("Gemini CLI settings directory must not be a symlink", code="unavailable_route")
+    cfg.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(cfg, 0o700)
     states = ("terminal", "transient", "not_found", "unknown")
     only_model = [{"model": model, "isLastResort": True, "maxAttempts": 1,
                    "actions": dict.fromkeys(states, "prompt"),
@@ -112,8 +129,8 @@ def _gemini_settings(cwd, model):
         "security": {"auth": {"selectedType": "gemini-api-key"}},
         "billing": {"overageStrategy": "never"}, "privacy": {"usageStatisticsEnabled": False},
     }
-    (cfg / "settings.json").write_bytes(canon(settings))
-    (cfg / "trustedFolders.json").write_bytes(canon({str(cwd): "TRUST_FOLDER"}))
+    _write_private_json(cfg / "settings.json", settings)
+    _write_private_json(cfg / "trustedFolders.json", {str(cwd): "TRUST_FOLDER"})
 
 
 def parse_gemini(raw, model):

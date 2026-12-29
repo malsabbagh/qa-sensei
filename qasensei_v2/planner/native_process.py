@@ -82,7 +82,7 @@ def run_bounded(
                             written = 0
                         pending = pending[written:]
                         if not pending or not written:
-                            selector.unregister(key.fd)
+                            selector.unregister(key.fileobj)
                             if proc.stdin is not None:
                                 proc.stdin.close()
             try:
@@ -93,7 +93,8 @@ def run_bounded(
     finally:
         # Only the fresh process group created above belongs to this runner.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         finally:
@@ -101,7 +102,10 @@ def run_bounded(
                 proc.stdin.close()
             if proc.stdout is not None:
                 proc.stdout.close()
-            proc.wait()
+            try:
+                proc.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
 
