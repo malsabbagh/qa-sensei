@@ -369,7 +369,11 @@ def resolve_stage_route(
     advisory_ids: tuple[str, ...] = (),
     require_credentials: bool = True,
 ) -> dict:
-    """Freeze a registered stage's explicit provider/model route before model dispatch."""
+    """Freeze a registered stage's explicit provider/model route before dispatch.
+
+    Selected compatibility-only resolution returns credential_present=None.
+    True and False are observations made by native credential lookup.
+    """
     advisory_stages = tuple(f"advice-{sid}" for sid in advisory_ids)
     registered = (*PLANNER_STAGES, *advisory_stages)
     check_stage_ids(registered, "registered QA planner stages")
@@ -504,7 +508,10 @@ def resolve_stage_route(
     if compatibility is not None:
         resolved["_compatibility_sha256"] = compatibility
     cred_env = resolved["credential_env"]
-    has_cred = bool(cred_env and environ.get(cred_env)) if require_credentials or not current_route_boundary() else None
+    # Selected compatibility-only resolution must not inspect credentials.
+    has_cred = None
+    if cred_env and (require_credentials or current_route_boundary() is None):
+        has_cred = bool(environ.get(cred_env))
     if require_credentials and cred_env and not has_cred:
         raise QAError(
             f"missing required credential env var '{cred_env}' for stage '{stage}' "
@@ -512,4 +519,4 @@ def resolve_stage_route(
             code="missing_credentials",
             details={"stage": stage, "provider": route["provider"], "model": route["model"], "credential_env": cred_env},
         )
-    return {**resolved, "credential_present": has_cred if cred_env else None}
+    return {**resolved, "credential_present": has_cred}

@@ -859,6 +859,10 @@ capabilities. It returns `sensei.qa.route-compatibility/1` with status
 approved `grant_sha256`. The host must issue that response only for the exact
 current grant and supported route. Unknown and changed bindings stop the
 operation before transmission. QA maintains credential lookup and dispatch.
+Compatibility-only resolution under the adapter returns
+`credential_present: null` because it skips credential lookup. When native
+resolution requires credentials, QA checks them after compatibility passes.
+A compatible route can still hold for missing credentials.
 
 This option requires a durable native workflow output directory. QA permits
 one request per selected stage and binds the exact filtered HTTP request or
@@ -868,13 +872,19 @@ process ownership. HTTP redirects and ambient proxy routing are disabled on
 this path. Post-dispatch uncertainty retains the unsettled original intent.
 An unsuccessful native process start is recorded as `not_sent`. The opt-in
 path suppresses automatic repair sends. The standalone path retains native
-repair behavior. The separate outbound privacy adapter admits its screened API
-path and continues to hold native CLI routes that cannot prove its boundary.
+repair behavior. Route compatibility alone supports native CLI routes under
+their existing native controls. It verifies the admitted stdin and executable
+profile. The separate outbound privacy adapter requires its screened API path
+and holds native CLI routes before launch because provider-side context and
+wire bytes are outside QA's inspection.
 
 Completed attempts retain a private, redacted `usage_record` keyed to the
-original QA request. `qasensei_v2.planner.usage_receipts.reconcile_usage`
-deduplicates those records, preserves unavailable units and applies optional
-versioned decimal USD rates as estimates. Unknown costs stay unknown.
+original QA request and native attempt. Replaying a receipt contributes once,
+and separate attempts can share the same logical request ID.
+`qasensei_v2.planner.usage_receipts.reconcile_usage` preserves unavailable
+units and applies optional versioned decimal USD rates as estimates. An HTTP
+rejection, including an authentication or permission denial, records the
+delivery outcome and leaves billing and token usage unknown.
 Inspect the original native attempt for unsettled delivery. Disable the route
 compatibility scope for new operations. Replay an admitted operation with
 its original grant and approved route.
