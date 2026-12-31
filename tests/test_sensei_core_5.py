@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from qasensei_v2.architecture import retry_checkpoint
+from qasensei_v2 import evidence
+from qasensei_v2.architecture import retry_checkpoint, retry_impact
 from qasensei_v2.common import canon, normalized_sha, sha256_bytes
 from qasensei_v2.core_snapshot import admit_snapshot
 from test_sensei_core_1 import cli_command
@@ -144,6 +145,94 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual((checkpoint / "retry-dispatch.json").exists(), after_intent)
                 self.assertFalse((checkpoint / "retry-completion.json").exists())
 
+    def test_failed_intent_publication_distinguishes_absence_from_uncertainty(self):
+        subject = candidate(self.root / "intent-fixture", (1, 1, 3), service_before=3)
+        pin = sha256_bytes(canon(subject))
+        publish = retry_checkpoint.write_exclusive
+        read = retry_checkpoint.read_planner_record
+
+        for phase, expected in (
+            ("before-publication", "retry_checkpoint_unavailable"),
+            ("after-publication", "retry_reconciliation_required"),
+            ("unreadable", "retry_reconciliation_required"),
+        ):
+            with self.subTest(phase=phase):
+                checkpoint = self.root / phase
+                intent_path = checkpoint / "retry-dispatch.json"
+
+                def fail_write(path, data, *, root):
+                    self.assertEqual(path, intent_path)
+                    if phase == "after-publication":
+                        publish(path, data, root=root)
+                    raise OSError("synthetic intent write failure")
+
+                def read_intent(path, *, root):
+                    if phase == "unreadable" and path == intent_path:
+                        raise OSError("synthetic intent read failure")
+                    return read(path, root=root)
+
+                with (
+                    patch.object(retry_checkpoint, "write_exclusive", side_effect=fail_write) as write,
+                    patch.object(retry_checkpoint, "read_planner_record", side_effect=read_intent),
+                    patch.object(evidence, "run_v2_plan") as run,
+                ):
+                    result = retry_checkpoint.checkpoint_retry_impact(checkpoint, subject, pin, max_checks=3)
+                write.assert_called_once()
+                run.assert_not_called()
+                self.assertEqual(result["reason"], expected)
+                self.assertEqual(intent_path.exists(), phase == "after-publication")
+                self.assertFalse((checkpoint / "retry-completion.json").exists())
+
+    def test_post_run_stale_wheel_keeps_native_receipt_digest_without_observations(self):
+        execute = evidence.run_v2_plan
+        for checkpointed in (False, True):
+            with self.subTest(checkpointed=checkpointed):
+                subject = candidate(self.root / f"runtime-{checkpointed}", (1, 1, 3), service_before=3)
+                pin = sha256_bytes(canon(subject))
+                wheel = Path(subject["runtime"]["service"]["wheel"])
+                receipts = []
+                checkpoint = self.root / "stale-checkpoint"
+
+                def remove_wheel_after_run(plan, plan_sha, bundle, **kwargs):
+                    if checkpointed:
+                        intent = json.loads((checkpoint / "retry-dispatch.json").read_bytes())
+                        native_plan = json.loads(Path(plan).read_bytes())
+                        self.assertEqual(intent["native_plan_sha256"], plan_sha)
+                        self.assertEqual(intent["frozen_oracle_sha256"], native_plan["oracle_sha256"])
+                        self.assertEqual(intent["request_sha256"],
+                                         [normalized_sha(check["actions"]) for check in native_plan["checks"]])
+                    receipt, status = execute(plan, plan_sha, bundle, **kwargs)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(receipt["verdict"], "passed")
+                    receipts.append(sha256_bytes((Path(bundle) / "receipt.json").read_bytes()))
+                    wheel.unlink()
+                    return receipt, status
+
+                with patch.object(evidence, "run_v2_plan", side_effect=remove_wheel_after_run) as run:
+                    if checkpointed:
+                        result = retry_checkpoint.checkpoint_retry_impact(checkpoint, subject, pin, max_checks=3)
+                    else:
+                        result = retry_impact.run_retry_impact(subject, pin, max_checks=3)
+                run.assert_called_once()
+                self.assertFalse(wheel.exists())
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["observations"], [])
+                self.assertEqual(result["native_receipt_sha256"], receipts[0])
+                self.assertEqual(result["reason"], "retry_reconciliation_required" if checkpointed
+                                 else "runtime_changed_during_execution")
+                if checkpointed:
+                    self.assertTrue((checkpoint / "retry-dispatch.json").is_file())
+                    self.assertFalse((checkpoint / "retry-completion.json").exists())
+                    before = interest(checkpoint)
+                    with patch.object(retry_checkpoint, "_run_prepared_impact") as run:
+                        for resume in (False, True):
+                            held = retry_checkpoint.checkpoint_retry_impact(
+                                checkpoint, subject, pin, max_checks=3, resume=resume,
+                            )
+                            self.assertEqual(held["reason"], "retry_reconciliation_required")
+                        run.assert_not_called()
+                    self.assertEqual(interest(checkpoint), before)
+
     def test_checkpoint_programming_errors_report_only_the_error_type(self):
         subject = {"runtime": {}}
         pin = sha256_bytes(canon(subject))
@@ -201,6 +290,26 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(self.cli_retry(options, checkpoint, 2, resume=True)["reason"],
                          "retry_checkpoint_unavailable")
         record.write_bytes(original_record)
+        self.assertEqual(self.cli_retry(options, checkpoint, 1, resume=True), original)
+
+        intent_path = checkpoint / "retry-dispatch.json"
+        for path in (intent_path, record):
+            with self.subTest(changed_record=path.name):
+                valid = path.read_bytes()
+                changed = json.loads(valid)
+                changed.pop("record_sha256")
+                if path == intent_path:
+                    changed["request_sha256"].reverse()
+                else:
+                    changed["observation"]["selection"]["selected"].reverse()
+                updated = retry_checkpoint._record_bytes(changed)
+                self.assertNotEqual(updated, valid)
+                path.write_bytes(updated)
+                try:
+                    held = self.cli_retry(options, checkpoint, 2, resume=True)
+                    self.assertEqual(held["reason"], "retry_checkpoint_binding_mismatch")
+                finally:
+                    path.write_bytes(valid)
         self.assertEqual(self.cli_retry(options, checkpoint, 1, resume=True), original)
 
         revoked = deepcopy(grant)
