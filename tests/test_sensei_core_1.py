@@ -141,7 +141,6 @@ class SnapshotTests(unittest.TestCase):
     def test_unavailable_snapshot_inputs_are_distinct_from_invalid_inputs(self):
         snapshot, grant, roots = [self.work / (name + ".json") for name in ("snapshot", "grant", "roots")]
         cases = (
-            (FileNotFoundError("private path"), "incomplete", "missing_snapshot_input"),
             (PermissionError("private path"), "incomplete", "unreadable_snapshot_input"),
             (QAError("private path", code="io_error"), "incomplete", "unreadable_snapshot_input"),
             (QAError("private path", code="unsafe_path"), "invalid", "unreadable_snapshot_input"),
@@ -153,6 +152,19 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(admit_knowledge(snapshot, grant, roots).summary(), {"status": status, "reason": reason})
         grant.write_bytes(b"{")
         self.assertEqual(admit_knowledge(snapshot, grant, roots).status, "invalid")
+
+    def test_snapshot_preview_identifies_the_missing_input_without_its_path(self):
+        for name in ("snapshot", "grant", "roots"):
+            with self.subTest(input=name):
+                flags = self.knowledge_flags()
+                (self.work / (name + ".json")).unlink()
+                preview = self.cli("snapshot-preview", *flags)
+                self.assertEqual(preview.returncode, 2)
+                self.assertEqual(preview.stderr, b"")
+                self.assertEqual(json.loads(preview.stdout), {
+                    "status": "incomplete",
+                    "reason": f"missing_{name}_input",
+                })
 
     def test_platform_without_safe_descriptor_reads_holds_before_git(self):
         flags = ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK", "supports_dir_fd")
@@ -198,9 +210,3 @@ class SnapshotTests(unittest.TestCase):
         refused = self.cli("preview", *args, *self.knowledge_flags())
         self.assertEqual(refused.returncode, 2)
         self.assertEqual(json.loads(refused.stdout)["status"], "incomplete")
-        (self.work / "snapshot.json").unlink()
-        missing = self.cli("snapshot-preview", "--knowledge-snapshot", self.work / "snapshot.json",
-                           "--knowledge-grant", self.work / "grant.json",
-                           "--knowledge-roots", self.work / "roots.json")
-        self.assertEqual(missing.returncode, 2)
-        self.assertEqual(json.loads(missing.stdout)["reason"], "missing_snapshot_input")
