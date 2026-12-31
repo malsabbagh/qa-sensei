@@ -846,3 +846,35 @@ environment (`standalone_manager_absent_during_qa: true`).
   - Distinct frozen oracle: `design_sha256: 5845ff059312aeb8925c6199256e7931319e37e5e8aa9a5a85dd1561b5fd205c`, `oracle_sha256: 6d4ff1e9c8349c3e2213e00849070c804c00842f2ac26d9cebfa6b7106f49788`, compiled integration checks `["INT-scenario-landed", "INT-scenario-pre-merge"]`
   - `installed-package/1`: faulty baseline `failed` (exit `1`, `export_sha256: a935f3890c23319e54f18a89c3e2c06f6924afd286b8efea149276f7381af05c`); good candidate `passed` (exit `0`, `export_sha256: dfafef7a3f533cb90439febce2bf2d5c473590fdc7f60584ce27cc4e561e5b4d`)
 - **Negative controls (all `true`):** `config_conflict_refused`, `forward_port_refused`, `invalid_feed_refused`, `invalid_role_refused`, `prompt_traversal_refused`, `stale_workflow_manifest_refused`, `unknown_stage_refused`.
+
+### Optional route compatibility and accounting
+
+A local host can scope a QA invocation with
+`qasensei_v2.planner.route_boundary.route_boundary(resolver, grant_sha256=...)`.
+The resolver is an explicitly supplied, side-effect-free callable. It receives
+a `sensei.qa.route-resolution/1` request for the native stage route, selected
+provider and model, transport, endpoint profile, origin, options and required
+capabilities. It returns `sensei.qa.route-compatibility/1` with status
+`verified`, `request_sha256` (the canonical request digest) and the separately
+approved `grant_sha256`. The host must issue that response only for the exact
+current grant and supported route. Unknown and changed bindings stop the
+operation before transmission. QA maintains credential lookup and dispatch.
+
+This option requires a durable native workflow output directory. QA permits
+one request per selected stage and binds the exact filtered HTTP request or
+native CLI stdin, route and grant to the native attempt before dispatch. The
+native supported adapters supply transport, deadlines, response limits and
+process ownership. HTTP redirects and ambient proxy routing are disabled on
+this path. Post-dispatch uncertainty retains the unsettled original intent.
+An unsuccessful native process start is recorded as `not_sent`. The opt-in
+path suppresses automatic repair sends. The standalone path retains native
+repair behavior. The separate outbound privacy adapter admits its screened API
+path and continues to hold native CLI routes that cannot prove its boundary.
+
+Completed attempts retain a private, redacted `usage_record` keyed to the
+original QA request. `qasensei_v2.planner.usage_receipts.reconcile_usage`
+deduplicates those records, preserves unavailable units and applies optional
+versioned decimal USD rates as estimates. Unknown costs stay unknown.
+Inspect the original native attempt for unsettled delivery. Disable the route
+compatibility scope for new operations. Replay an admitted operation with
+its original grant and approved route.

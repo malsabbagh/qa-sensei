@@ -486,22 +486,8 @@ def resolve_stage_route(
     if native_options_source:
         route_sources["provider_options"] = native_options_source
     route.update(options)
-    cred_env = route["credential_env"]
-    has_cred = bool(cred_env and environ.get(cred_env))
-    if require_credentials and cred_env and not has_cred:
-        raise QAError(
-            f"missing required credential env var '{cred_env}' for stage '{stage}' "
-            f"(provider={route['provider']}, model={route['model']}); no fallback permitted",
-            code="missing_credentials",
-            details={
-                "stage": stage,
-                "provider": route["provider"],
-                "model": route["model"],
-                "credential_env": cred_env,
-            },
-        )
     parsed = urlsplit(route["base_url"] or "")
-    return {
+    resolved = {
         **route,
         "budget": budget,
         "timeout_seconds": controls["timeout_seconds"],
@@ -510,6 +496,20 @@ def resolve_stage_route(
         "stage": stage,
         "override_applied": any(source != "native.tool" for source in route_sources.values()),
         "base_url_host": parsed.hostname or "",
-        "credential_present": has_cred if cred_env else None,
         "route_sources": route_sources,
     }
+    from .route_boundary import current_route_boundary, validate_selected_route
+
+    compatibility = validate_selected_route(resolved)
+    if compatibility is not None:
+        resolved["_compatibility_sha256"] = compatibility
+    cred_env = resolved["credential_env"]
+    has_cred = bool(cred_env and environ.get(cred_env)) if require_credentials or not current_route_boundary() else None
+    if require_credentials and cred_env and not has_cred:
+        raise QAError(
+            f"missing required credential env var '{cred_env}' for stage '{stage}' "
+            f"(provider={route['provider']}, model={route['model']}); no fallback permitted",
+            code="missing_credentials",
+            details={"stage": stage, "provider": route["provider"], "model": route["model"], "credential_env": cred_env},
+        )
+    return {**resolved, "credential_present": has_cred if cred_env else None}

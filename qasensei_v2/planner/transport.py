@@ -20,10 +20,13 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, unquote, urlsplit
 
-from ..common import CAP, QAError, canon_no_lf, loads_strict, normalized_sha, read_regular
+from ..common import CAP, QAError, canon_no_lf, loads_strict, normalized_sha, read_regular, sha256_bytes
 from ..api_profiles import NATIVE_API_PROFILES
 from ..outbound_privacy import PrivacyRefusal, check_model_input, current_privacy, screen_artifact
+from .attempts import reconciliation_required
 from .batches import BatchPolicy, partition_input
+from .route_boundary import current_route_boundary, validate_selected_route
+from .usage_receipts import usage_record
 from .budgets import resolve_budget
 from .envelope import (
     build_stage_output,
@@ -114,6 +117,15 @@ def _extract_openai_response(body: dict, requested_model: str) -> tuple[str, str
         "cost_usd": None,
         "known": known,
     }
+    if current_route_boundary() is not None and isinstance(raw_usage, dict):
+        for details, key, name, overlap in (
+            ("prompt_tokens_details", "cached_tokens", "cached_input_tokens", "cached_in_input"),
+            ("completion_tokens_details", "reasoning_tokens", "reasoning_tokens", "reasoning_in_output"),
+        ):
+            counts = raw_usage.get(details)
+            value = counts.get(key) if isinstance(counts, dict) else None
+            if type(value) is int and value >= 0:
+                usage.update({name: value, overlap: True})
     usage["finish_reason"] = _finish_reason(choices[0], "finish_reason")
     if msg.get("refusal") or msg.get("tool_calls") or body.get("status") in ("failed", "incomplete"):
         usage["finish_reason"] = "incomplete"
@@ -177,7 +189,7 @@ def _http_post_json(
     raw_body = canon_no_lf(payload)
     req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
     privacy = current_privacy()
-    if privacy is None:
+    if privacy is None and current_route_boundary() is None:
         if wire_binding is not None:
             raise PrivacyRefusal("HTTP privacy task binding is no longer active")
         opener = urllib.request.build_opener(_NoRedirectHandler)
@@ -187,7 +199,10 @@ def _http_post_json(
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
         if wire_binding != _wire_binding(req.full_url, req.data) or before_send is None or wire_limit is None:
             raise PrivacyRefusal("HTTP request changed after privacy filtering")
-        _check_http_request(privacy, req.full_url, req.data, model=model, limit=wire_limit)
+        if len(req.data) > wire_limit:
+            raise QAError("sealed HTTP request exceeds capacity", code="input_capacity_exceeded")
+        if privacy is not None:
+            _check_http_request(privacy, req.full_url, req.data, model=model, limit=wire_limit)
         if wire_binding != _wire_binding(req.full_url, req.data):
             raise PrivacyRefusal("HTTP request changed during privacy verification")
         if time.monotonic() >= request_deadline:
@@ -308,6 +323,12 @@ class _PrivacyHTTPStageSender:
     before_send: Callable[[], None]
 
 
+@dataclass(frozen=True)
+class _BoundStageSender:
+    bind: Callable[[dict], None]
+    finish: Callable[[dict], None]
+
+
 def _default_transport_call(
     route: dict,
     messages: list[dict[str, str]],
@@ -326,7 +347,7 @@ def _default_transport_call(
         from .native_cli import call
 
         qualified_request_options(route)
-        return call(route, messages)
+        return call(route, messages, **({"before_launch": before_send} if before_send else {}))
 
     url, body = _http_payload(route, messages)
     headers = dict(_HTTP_HEADERS)
@@ -345,7 +366,7 @@ def _default_transport_call(
             headers["Authorization"] = f"Bearer {token}"
 
     privacy_kwargs = {}
-    if privacy is not None:
+    if privacy is not None or current_route_boundary() is not None:
         privacy_kwargs = {
             "wire_binding": wire_binding, "wire_limit": wire_limit, "before_send": before_send, "model": route["model"],
         }
@@ -509,10 +530,15 @@ def call_stage_model(
             details={"stage": stage},
         )
     privacy = current_privacy()
+    selected = current_route_boundary()
+    if selected is not None:
+        if not isinstance(transport_fn, _BoundStageSender) or not require_sanitizer:
+            raise QAError("selected route requires one sealed native reservation", code="route_boundary_hold")
+        validate_selected_route(route)
     if privacy is not None:
         if "_native_cli" in route or route["provider"] in {"codex", "gemini-cli", "muse"}:
             raise PrivacyRefusal("native CLI workspace and provider wire are not verifiable")
-        if transport_fn not in (None, _default_transport_call) and not isinstance(transport_fn, _PrivacyHTTPStageSender):
+        if transport_fn not in (None, _default_transport_call) and not isinstance(transport_fn, (_PrivacyHTTPStageSender, _BoundStageSender)):
             raise PrivacyRefusal("custom planner transport has no verified outbound boundary")
         if not require_sanitizer:
             raise PrivacyRefusal("outbound privacy requires QA native sanitization")
@@ -621,6 +647,8 @@ def call_stage_model(
     except QAError as exc:
         return receipt(reason=f"{exc.code}: {exc}")
     execution["batch_digests"] = [normalized_sha(part) for part in parts]
+    if selected is not None and len(parts) != 1:
+        return receipt(reason="selected_route_requires_one_request")
     # A legacy repair allowance is never consent to extra initial requests.
     initial_limit = available if "max_calls" in budget["requested"] else min(1, available)
     if len(parts) > initial_limit:
@@ -649,18 +677,29 @@ def call_stage_model(
             clean, _ = BuiltinLocalSanitizer().sanitize_packet(sanitized)
             if clean != sanitized:
                 raise PrivacyRefusal("privacy projection violates QA native sanitization")
+        if selected is not None and BuiltinLocalSanitizer().sanitize_packet(sanitized)[0] != sanitized:
+            raise QAError("sealed request violates native sanitization", code="route_boundary_hold")
         messages = _messages(sanitized, payload_schema)
         limit = effective["max_input_bytes"]
         reserve = 0 if repair else effective["planning_headroom_bytes"]
         if limit is not None and len(canon_no_lf(messages)) > limit - reserve:
             return None
         binding, wire_limit, url = None, None, None
-        if privacy is not None:
-            url, body = _http_payload(route, messages)
+        if privacy is not None or selected is not None:
             wire_limit = min(CAP, limit - reserve) if limit is not None else CAP
-            raw_body = canon_no_lf(body)
-            _check_http_request(privacy, url, raw_body, model=route["model"], limit=wire_limit)
-            binding = _wire_binding(url, raw_body)
+            if "_native_cli" in route:
+                from .native_cli import stdin_payload
+
+                raw_body = stdin_payload(route, messages)
+                binding = sha256_bytes(raw_body)
+            else:
+                url, body = _http_payload(route, messages)
+                raw_body = canon_no_lf(body)
+                if privacy is not None:
+                    _check_http_request(privacy, url, raw_body, model=route["model"], limit=wire_limit)
+                binding = _wire_binding(url, raw_body)
+            if len(raw_body) > wire_limit:
+                return None
         return messages, summary, normalized_sha(sanitized), binding, wire_limit, url
 
     # Check *every* sanitized initial request before the first paid effect.
@@ -742,7 +781,18 @@ def call_stage_model(
 
             def record_send():
                 nonlocal dispatched, calls, repairs
-                if isinstance(transport_fn, _PrivacyHTTPStageSender):
+                if selected is not None:
+                    if current_route_boundary() is not selected:
+                        raise QAError("selected route grant changed", code="route_boundary_hold")
+                    validate_selected_route(route)
+                    if "_native_cli" in route:
+                        from .native_cli import stdin_payload
+
+                        if wire_binding != sha256_bytes(stdin_payload(admitted, messages)):
+                            raise QAError("native stdin changed after admission", code="route_boundary_hold")
+                    transport_fn.bind({"request_sha256": wire_binding, "route_sha256": normalized_sha(route_identity(route)),
+                                       "grant_sha256": selected.grant_sha256})
+                elif isinstance(transport_fn, _PrivacyHTTPStageSender):
                     transport_fn.before_send()
                 if attempt:
                     repairs += 1
@@ -750,8 +800,22 @@ def call_stage_model(
                 execution["packet_digests"].append(packet_digest)
                 dispatched = True
 
+            def finish_dispatch(outcome, usage=None):
+                transport_fn.finish(usage_record(
+                    subject=subject, operation=operation_id, stage=stage, attempt=attempt_id,
+                    request=request_id, route=route, usage=usage, outcome=outcome,
+                ))
+
             try:
-                if privacy is None:
+                if selected is not None:
+                    validate_selected_route(route)
+                    raw_content, obs_model, call_usage = _default_transport_call(
+                        admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit, before_send=record_send,
+                    )
+                    if not dispatched:
+                        raise QAError("native delivery hook was not reached", code="route_boundary_hold")
+                    finish_dispatch("acknowledged", call_usage)
+                elif privacy is None:
                     record_send()
                     raw_content, obs_model, call_usage = sender(admitted, messages)
                 else:
@@ -762,6 +826,17 @@ def call_stage_model(
                         before_send=record_send,
                     )
             except QAError as exc:
+                if selected is not None and dispatched:
+                    http_status = exc.details.get("http_status")
+                    if exc.code == "native_launch_not_started":
+                        calls -= 1
+                        execution["packet_digests"].pop()
+                        finish_dispatch("not_sent")
+                        return receipt(reason="native_launch_not_started")
+                    if type(http_status) is int and 400 <= http_status < 500 and http_status != 408:
+                        finish_dispatch("rejected")
+                    else:
+                        raise reconciliation_required(stage, "selected_dispatch_unsettled", attempt_id=attempt_id) from None
                 if isinstance(exc, PrivacyRefusal):
                     if not dispatched:
                         raise
@@ -812,7 +887,7 @@ def call_stage_model(
                               if privacy is not None else f"{exc.code}: {exc}")
                 # Repairs share the stage allowance and cannot consume calls
                 # needed for subsequent complete batches.
-                if (repairs >= effective["max_retries"] or calls + len(parts) - index > available
+                if (selected is not None or repairs >= effective["max_retries"] or calls + len(parts) - index > available
                         or exc.code == "plan_capacity_exceeded"):
                     return receipt(reason=last_error)
                 attempt += 1

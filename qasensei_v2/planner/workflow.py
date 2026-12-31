@@ -41,6 +41,7 @@ from .acceptance import (
     SYSTEM_PROMPT as ACCEPTANCE_SYSTEM_PROMPT,
     run_acceptance_stage,
 )
+from .route_boundary import current_route_boundary
 from .attempts import (
     RUN_FILE, StageAttempt, is_native_run, latest_attempt, outcome_matches_attempt, planner_writer,
     reconciliation_required,
@@ -68,7 +69,7 @@ from .routing import (
     resolve_stage_route,
     validate_planner_config,
 )
-from .transport import _PrivacyHTTPStageSender, _default_transport_call, call_stage_model
+from .transport import _BoundStageSender, _PrivacyHTTPStageSender, _default_transport_call, call_stage_model
 from .verification import (
     VERIFICATION_PROMPT_VERSION,
     SYSTEM_PROMPT as VERIFICATION_SYSTEM_PROMPT,
@@ -373,6 +374,9 @@ def _route_admission(resolved: dict, subject: dict, operation_id: str) -> dict:
     privacy = current_privacy()
     if privacy is not None:
         record["outbound_privacy_sha256"] = privacy.binding_sha256
+    boundary = current_route_boundary()
+    if boundary is not None:
+        record["route_grant_sha256"] = boundary.grant_sha256
     record["admission_sha256"] = normalized_sha(record)
     return record
 
@@ -1035,7 +1039,7 @@ def _ensure_route_credentials(route: dict, stage_id: str) -> None:
     import os
 
     cred_env = route.get("credential_env")
-    if cred_env and not os.environ.get(cred_env):
+    if current_route_boundary() is None and cred_env and not os.environ.get(cred_env):
         raise QAError(
             f"missing required credential env var '{cred_env}' for stage '{stage_id}'",
             code="missing_credentials",
@@ -1569,18 +1573,36 @@ def _stage_dispatch(
     if not allow_dispatch:
         raise reconciliation_required(sid, "resume_original_native_run")
     if root is None:
+        if current_route_boundary() is not None:
+            raise QAError("selected route requires a durable native writer", code="route_boundary_hold")
         return None, f"att-{sid}", transport_fn
     prior = checkpoints.get(sid, {}) if source_is_writer else {}
     attempt = StageAttempt(root, binding, latest_path=prior.get("attempt_path"),
                            prior_projection=prior.get("projections"))
     sender = transport_fn or _default_transport_call
 
-    def before_send():
+    def preflight_writer():
         if not attempt.started and workspace_root is not None:
             from .. import workspace as _ws
 
             _ws.preflight_planner_stage_writer(workspace_root, workspace_run_namespace, sid)
+
+    def before_send():
+        preflight_writer()
         attempt.before_send()
+
+    if current_route_boundary() is not None:
+        if transport_fn not in (None, _default_transport_call):
+            raise QAError("selected route requires QA native transport", code="route_boundary_hold")
+
+        def bind_dispatch(seal):
+            preflight_writer()
+            attempt.bind_dispatch(seal)
+
+        def record_usage(usage):
+            attempt.usage_record = usage
+
+        return attempt, attempt.attempt_id, _BoundStageSender(bind_dispatch, record_usage)
 
     if current_privacy() is not None and transport_fn in (None, _default_transport_call):
         return attempt, attempt.attempt_id, _PrivacyHTTPStageSender(before_send)
@@ -2318,6 +2340,9 @@ def run_planning_workflow(
     mode: str = "live",
 ) -> dict:
     """Execute `qa-default/1` + optional overlay with provenance, per-stage manifests & resume."""
+    if current_route_boundary() is not None and (out_dir is None or mode != "live"
+                                                or transport_fn not in (None, _default_transport_call)):
+        raise QAError("selected route requires a durable native workflow", code="route_boundary_hold")
     if (
         out_dir is not None
         and not resume

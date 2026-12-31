@@ -252,13 +252,22 @@ def parse_muse(raw):
     return answer, "unknown", {**reported_usage(), "finish_reason": "stop"}
 
 
-def call(route, messages):
+def stdin_payload(route, messages):
+    if route["provider"] == "codex":
+        return native_codex.stdin_payload(messages)
+    return (messages[0]["content"] + "\n\n" + messages[1]["content"] + "\n").encode("utf-8")
+
+
+def call(route, messages, *, before_launch=None):
     if current_privacy() is not None:
         raise PrivacyRefusal("native CLI workspace and provider wire are not verifiable")
     profile = route["_native_cli"]
     provider = profile["provider"]
     if provider == "codex":
-        return native_codex.native_call({**route, "_native_codex": profile}, messages)
+        return native_codex.native_call(
+            {**route, "_native_codex": profile}, messages,
+            **({"before_launch": before_launch} if before_launch else {}),
+        )
     if provider == "muse":
         raise QAError("Muse native personal-context qualification required", code="unavailable_route")
     _assert_binary(profile)
@@ -269,13 +278,13 @@ def call(route, messages):
     with TemporaryDirectory(prefix="qa-gemini-cli-turn-") as tmp:
         cwd = Path(tmp).resolve()
         _gemini_settings(cwd, route["model"])
-        packet = (messages[0]["content"] + "\n\n" + messages[1]["content"] + "\n").encode("utf-8")
         argv = [profile["executable"], "--output-format", "json", "--model", route["model"],
                 "--prompt", "Use only the supplied input. Return one JSON object without tools."]
         # Gemini uses stderr for CLI diagnostics, including on successful runs.
         # The machine contract is exit status plus the complete stdout envelope.
-        raw, status, failure = run_bounded(argv, cwd=cwd, env=_env(cwd, key), payload=packet,
-                 deadline=deadline, cap=route["budget"]["effective"]["max_response_bytes"])
+        raw, status, failure = run_bounded(argv, cwd=cwd, env=_env(cwd, key), payload=stdin_payload(route, messages),
+                 deadline=deadline, cap=route["budget"]["effective"]["max_response_bytes"],
+                 **({"before_launch": before_launch} if before_launch else {}))
     if failure == "response_byte_limit":
         raise QAError("Gemini CLI output exceeded the admitted response size", code="response_too_large")
     if status or failure:

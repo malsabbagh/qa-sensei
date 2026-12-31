@@ -1,0 +1,207 @@
+"""Synthetic route compatibility through the native QA planner and ledger."""
+
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from qasensei_v2.common import QAError, normalized_sha
+from qasensei_v2.planner import native_process, transport
+from qasensei_v2.planner.route_boundary import route_boundary
+from qasensei_v2.planner.routing import resolve_stage_route
+from qasensei_v2.planner.usage_receipts import reconcile_usage, usage_record
+from test_planner_attempt_recovery import _run
+from test_planner_stage_manifests_profiles import _fake_transport, _planner_config
+from test_sensei_core_3 import binding as privacy_binding, http_sink, ollama
+
+GRANT = normalized_sha("synthetic QA route grant")
+
+
+def agree(request):
+    return {"schema": "sensei.qa.route-compatibility/1", "status": "verified",
+            "request_sha256": normalized_sha(request), "grant_sha256": GRANT}
+
+
+def plan_response():
+    make = _fake_transport([])
+
+    def response(request):
+        data = json.loads(request.data)
+        content, model, _ = make({"model": data["model"]}, data["messages"])
+        return {**ollama(content), "model": model}
+
+    return response
+
+
+@contextmanager
+def workspace():
+    with TemporaryDirectory() as td:
+        yield Path(td)
+
+
+def receipts(root):
+    return [json.loads(path.read_bytes()) for path in sorted(root.glob("stages/*/attempts/*.json"))]
+
+
+class RouteBoundaryTests(unittest.TestCase):
+    def test_equivalent_api_and_replay_do_not_repeat_usage(self):
+        with workspace() as root, http_sink(plan_response()) as sent:
+            ordinary = _run(root / "ordinary", None)
+            ordinary_bytes = [body for _, _, body in sent]
+            sent.clear()
+            with route_boundary(agree, grant_sha256=GRANT), privacy_binding():
+                opt = _run(root / "opt", None)
+                self.assertEqual(sent[0][2], ordinary_bytes[0])
+                def projection(body):
+                    user = json.loads(json.loads(body)["messages"][1]["content"])
+                    projected = user["input"]
+                    projected.pop("parent_artifact_digest", None)
+                    projected.pop("verification_artifact_digest", None)
+                    return user["payload_schema"], projected
+                self.assertEqual([projection(body) for _, _, body in sent],
+                                 [projection(body) for body in ordinary_bytes])
+                self.assertEqual(opt["manifest"]["status"], ordinary["manifest"]["status"])
+                recorded = [row for row in receipts(root / "opt") if "usage_record" in row]
+                self.assertEqual(len(recorded), len(sent))
+                first = [row["usage_record"] for row in recorded]
+                self.assertEqual(reconcile_usage(first + first), reconcile_usage(first))
+                self.assertIsNone(reconcile_usage(first)["estimated_cost_usd"])
+                self.assertTrue(all(row["dispatch"]["grant_sha256"] == GRANT for row in recorded))
+                replay = _run(root / "opt", None, resume=True)
+                self.assertEqual(replay["manifest"]["total_model_calls"], 0)
+                self.assertEqual([row for row in receipts(root / "opt") if "usage_record" in row], recorded)
+            with privacy_binding(), self.assertRaisesRegex(QAError, "live route changed"):
+                _run(root / "opt", None, resume=True)
+            self.assertEqual(len(sent), len(ordinary_bytes))
+
+    def test_route_refusal_zero_budget_and_changed_endpoint_are_pre_effect(self):
+        config = _planner_config()
+        deny = lambda _: {"status": "incompatible"}
+
+        class NoCredentials(dict):
+            def get(self, name, *args):
+                if name == "OPENAI_API_KEY":
+                    raise AssertionError("credential lookup before compatibility")
+                return super().get(name, *args)
+
+        with route_boundary(deny, grant_sha256=GRANT), self.assertRaisesRegex(QAError, "compatibility"):
+            resolve_stage_route({"schema": config["schema"],
+                                 "default_route": {"provider": "openai", "model": "gpt-5"}},
+                                "acceptance", env=NoCredentials())
+        with workspace() as root, http_sink(plan_response()) as sent:
+            limited = {"schema": config["schema"], "default_route": {
+                "provider": "local-ollama", "model": "synthetic", "max_total_calls": 0}}
+            with route_boundary(agree, grant_sha256=GRANT), self.assertRaises(QAError) as budget:
+                _run(root / "zero", None, planner_config=limited)
+            self.assertEqual(budget.exception.code, "insufficient_call_budget")
+            self.assertFalse((root / "zero").exists())
+
+            def original_only(request):
+                return agree(request) if request["origin"] == "http://127.0.0.1:11434" else deny(request)
+
+            drift = {"schema": config["schema"], "default_route": {
+                "provider": "local-ollama", "model": "synthetic", "base_url": "http://127.0.0.1:12435"}}
+            with route_boundary(original_only, grant_sha256=GRANT), self.assertRaises(QAError):
+                _run(root / "drift", None, planner_config=drift)
+            self.assertFalse((root / "drift").exists())
+            self.assertEqual(sent, [])
+
+    def test_unknown_send_remains_with_original_attempt_and_unconsumed_is_safe(self):
+        with workspace() as root, route_boundary(agree, grant_sha256=GRANT):
+            with patch.object(transport.urllib.request, "build_opener") as opener:
+                opener.return_value.open.side_effect = TimeoutError()
+                with self.assertRaises(QAError) as lost:
+                    _run(root / "lost", None)
+                self.assertEqual(lost.exception.details["reason"], "selected_dispatch_unsettled")
+                self.assertEqual(opener.return_value.open.call_count, 1)
+                intent, = receipts(root / "lost")
+                self.assertEqual(intent["status"], "dispatch_intent")
+                self.assertIn("request_sha256", intent["dispatch"])
+                with self.assertRaises(QAError) as replay:
+                    _run(root / "lost", None, resume=True)
+                self.assertEqual(replay.exception.code, "planner_reconciliation_required")
+                self.assertEqual(opener.return_value.open.call_count, 1)
+
+            with http_sink(lambda _: ollama("invalid-json")) as attempts:
+                result = _run(root / "unusable", None)
+                self.assertEqual(result["manifest"]["status"], "hold")
+                self.assertEqual(len(attempts), 1)
+
+    def test_duplicate_dispatch_hook_cannot_consume_the_grant_twice(self):
+        sends = []
+
+        def duplicate(*args, before_send, **kwargs):
+            before_send()
+            sends.append("first")
+            before_send()
+            sends.append("duplicate")
+
+        with workspace() as root, route_boundary(agree, grant_sha256=GRANT):
+            with patch.object(transport, "_http_post_json", side_effect=duplicate):
+                with self.assertRaises(QAError) as held:
+                    _run(root / "duplicated", None)
+            self.assertEqual(held.exception.code, "planner_reconciliation_required")
+            self.assertEqual(sends, ["first"])
+            intent, = receipts(root / "duplicated")
+            self.assertEqual(intent["status"], "dispatch_intent")
+
+    @unittest.skipUnless(os.name == "posix", "native CLI fixture requires POSIX")
+    def test_native_cli_parity_and_failed_process_start(self):
+        with workspace() as root, patch.dict(os.environ, {"GEMINI_CLI_API_KEY": "fixture-only"}):
+            binary = root / "gemini"
+            wire = {"response": "{}", "session_id": "local-fixture", "modelVersion": "fixture",
+                    "stats": {"models": {"fixture": {"api": {"totalRequests": 1, "totalErrors": 0},
+                                                     "tokens": {"prompt": 2, "candidates": 1, "total": 3}}},
+                              "tools": {"totalCalls": 0}}}
+            binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                              "if '--version' in sys.argv:\n    print('1.2.3')\n"
+                              f"else:\n    sys.stdin.read()\n    print({json.dumps(wire)!r})\n")
+            binary.chmod(0o700)
+            cfg = {"schema": _planner_config()["schema"], "default_route": {
+                "provider": "gemini-cli", "model": "fixture", "max_retries": 0,
+                "provider_options": {"gemini-cli": {"executable": str(binary), "version": "1.2.3"}}}}
+            plain = _run(root / "plain", None, planner_config=cfg)
+            with route_boundary(agree, grant_sha256=GRANT):
+                opted = _run(root / "selected", None, planner_config=cfg)
+                self.assertEqual(opted["manifest"]["status"], plain["manifest"]["status"])
+                self.assertEqual(opted["manifest"]["total_model_calls"], 1)
+                first, = receipts(root / "selected")
+                self.assertEqual(first["usage_record"]["outcome"], "acknowledged")
+
+                launch = native_process.subprocess.Popen
+
+                def fail_turn(argv, **kwargs):
+                    if "--prompt" in argv:
+                        raise FileNotFoundError()
+                    return launch(argv, **kwargs)
+
+                with patch.object(native_process.subprocess, "Popen", side_effect=fail_turn):
+                    failed = _run(root / "failed", None, planner_config=cfg)
+                self.assertEqual(failed["manifest"]["total_model_calls"], 0)
+                original, = receipts(root / "failed")
+                self.assertEqual(original["usage_record"]["outcome"], "not_sent")
+
+    def test_decimal_overlap_and_distinct_paid_attempt(self):
+        def record(request, attempt):
+            return usage_record(subject={"source_id": "synthetic"}, operation="op", stage="verification",
+                                attempt=attempt, request=request, outcome="acknowledged",
+                                route={"provider": "fixture", "model": "demo"},
+                                usage={"input_tokens": 100, "cached_input_tokens": 20, "cached_in_input": True,
+                                       "output_tokens": 50, "reasoning_tokens": 10, "reasoning_in_output": True})
+
+        first = record("paid-first", "attempt-1")
+        retry = record("paid-next", "attempt-2")
+        rates = {("fixture", first["model"]): {
+            "version": "synthetic-usd-v1", "input": "0.00001", "cached_input": "0.000002",
+            "output": "0.00002", "reasoning": "0.00003",
+        }}
+        totals = reconcile_usage([first, first, retry], rates=rates)
+        self.assertEqual(totals["confirmed"], 2)
+        self.assertEqual(totals["estimated_cost_usd"], "0.003880")
+        self.assertEqual(totals["rate_versions"], ["synthetic-usd-v1"])
+        with self.assertRaises(QAError):
+            reconcile_usage([first, {**first, "attempt": retry["attempt"]}])
