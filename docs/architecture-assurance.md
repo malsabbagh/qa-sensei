@@ -243,3 +243,33 @@ peer fixture stay unsupported even with both repositories present. The index
 never declares whole-project alignment. For a repair compare both exact vectors
 under the same frozen SHA and matching per-rule oracle. Rerun with a fresh landed
 receipt, subject and actual landed revision to obtain post-merge evidence.
+
+## Preview an offline knowledge snapshot
+
+Give QA a snapshot and a separately trusted grant and local checkout map.
+The grant supplies `producer`, `extractor`, `scope_digest`, `policy_digest`,
+`repositories` (ordered `id`, `commit` and `tree` records), `paths` (a list of
+allowed relative files per repository) and `snapshot_digest`. The checkout
+map associates those repository IDs with checkout paths. Both files are caller
+inputs. The wire schema is `sensei.knowledge/1`. The public
+`tests/test_sensei_core_1.py` fixture generates an example using two local
+synthetic Git repositories.
+
+```sh
+qa-sensei architecture snapshot-preview --knowledge-snapshot snapshot.json \
+  --knowledge-grant grant.json --knowledge-roots roots.json
+```
+
+The preview emits a redacted JSON status. `verified` exits 0. `incomplete`,
+`stale`, `incompatible`, `denied` and `invalid` exit 2. QA validates the
+schema, detached digest, grant, pinned Git state, allowed regular source
+bytes and line spans without fetching, writing or importing source. Local
+verification allows up to 1 MiB per source file and 32 MiB total. Observed
+facts are inputs to advisory planning. Declared rules and generated hints
+carry no authority.
+
+The same three flags can be given to `qa-sensei architecture preview`. The
+grant's policy digest must match the approved baseline digest. A refused or
+incomplete snapshot stops that preview. Omit all three flags for new jobs to
+use the standalone flow. Native approvals, previously frozen oracles and
+workspace v1 receipts retain their own inputs and identities.

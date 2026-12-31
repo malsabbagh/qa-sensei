@@ -5,7 +5,7 @@ from ..common import (CAP, QAError, canon, emit, loads_strict, normalized_sha, r
                       sha256_bytes, write_exclusive)
 from .design import freeze, preview
 from .execution import run, verify
-from .intake import inventory, pinned, require
+from .intake import admit_knowledge, inventory, pinned, require
 from .retry import freeze_retry, preview_retry, run_retry, verify_retry
 
 
@@ -24,9 +24,14 @@ def _audit(args):
 def dispatch(argv, parser_class):
     parser = parser_class(prog="qa-sensei architecture", allow_abbrev=False)
     commands = parser.add_subparsers(dest="operation", required=True)
-    for op in ("inventory", "preview", "freeze", "run", "verify",
+    for op in ("inventory", "preview", "snapshot-preview", "freeze", "run", "verify",
                "retry-preview", "retry-freeze", "retry-run", "retry-verify"):
         sub = commands.add_parser(op, allow_abbrev=False)
+        if op in ("snapshot-preview", "preview"):
+            required = op == "snapshot-preview"
+            sub.add_argument("--knowledge-snapshot", required=required)
+            sub.add_argument("--knowledge-grant", required=required)
+            sub.add_argument("--knowledge-roots", required=required)
         if op in ("inventory", "run", "retry-run"):
             for flag in ("request", "report", "manager"):
                 sub.add_argument("--" + flag)
@@ -60,6 +65,18 @@ def dispatch(argv, parser_class):
     flags = [arg.partition("=")[0] for arg in argv if arg.startswith("--")]
     require(len(flags) == len(set(flags)), "duplicate architecture option")
     args = parser.parse_args(argv)
+    if args.operation in ("snapshot-preview", "preview"):
+        paths = (args.knowledge_snapshot, args.knowledge_grant, args.knowledge_roots)
+        if any(path is not None for path in paths):
+            require(all(path is not None for path in paths), "all knowledge inputs are required")
+            admission = admit_knowledge(*paths)
+            if args.operation == "snapshot-preview" or admission.status != "verified":
+                emit(admission.summary())
+                return 0 if admission.status == "verified" else 2
+            if args.approved_baseline != admission.policy_digest:
+                emit({"status": "denied", "reason": "approved_baseline_mismatch"})
+                return 2
+            args.knowledge = admission.summary()
     try:
         emit(_invoke(args))
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
@@ -106,7 +123,10 @@ def _invoke(args):
     mapping = loads_strict(read_regular(args.mapping))
     if args.operation == "preview":
         plan = preview(base, args.approved_baseline, mapping)
-        return {"preview": plan, "preview_sha256": normalized_sha(plan)}
+        result = {"preview": plan, "preview_sha256": normalized_sha(plan)}
+        if hasattr(args, "knowledge"):
+            result["knowledge"] = args.knowledge
+        return result
     approval = pinned(args.approval, args.approval_sha256)
     raw = canon(freeze(base, args.approved_baseline, mapping, approval))
     require(len(raw) <= CAP, "frozen design exceeds handoff limit")
