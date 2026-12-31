@@ -13,6 +13,7 @@ from __future__ import annotations
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
+import http.client
 import json
 import os
 import time
@@ -183,6 +184,7 @@ def _http_post_json(
     wire_binding=None,
     wire_limit=None,
     before_send=None,
+    on_acknowledged=None,
     model=None,
 ) -> dict:
     request_deadline = time.monotonic() + timeout_seconds
@@ -230,6 +232,9 @@ def _http_post_json(
                     f"model response exceeded {max_response_bytes} bytes",
                     code="response_too_large",
                 )
+            if on_acknowledged is not None and getattr(resp, "length", None) not in (None, 0):
+                # HTTPResponse.read1 can return EOF before Content-Length.
+                raise QAError("model endpoint closed before finishing the body", code="unavailable_route")
     except QAError:
         raise
     except urllib.error.HTTPError as exc:
@@ -240,11 +245,19 @@ def _http_post_json(
             code="unavailable_route",
             details={"http_status": exc.code},
         ) from exc
+    except http.client.HTTPException as exc:
+        if on_acknowledged is None:
+            raise
+        raise QAError("model endpoint did not complete its HTTP response", code="unavailable_route") from exc
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         raise QAError(
             f"model endpoint unreachable: {exc}",
             code="unavailable_route",
         ) from exc
+    # Delivery is settled once the bounded HTTP response is complete.
+    # Envelope screening and decoding can still withhold the result.
+    if on_acknowledged is not None:
+        on_acknowledged()
     if privacy is not None:
         screen_artifact("provider-envelope", bytes(data), destination=url)
     return loads_strict(bytes(data))
@@ -339,6 +352,7 @@ def _default_transport_call(
     wire_binding=None,
     wire_limit=None,
     before_send=None,
+    on_acknowledged=None,
 ) -> tuple[str, str, dict]:
     # The wire tuple can carry provider usage even when not complete. Callers
     # must inspect finish_reason before treating its text as a planner result.
@@ -373,6 +387,8 @@ def _default_transport_call(
         privacy_kwargs = {
             "wire_binding": wire_binding, "wire_limit": wire_limit, "before_send": before_send, "model": route["model"],
         }
+    if on_acknowledged is not None:
+        privacy_kwargs["on_acknowledged"] = on_acknowledged
     resp = _http_post_json(
         url, body, headers=headers, timeout_seconds=route["timeout_seconds"],
         max_response_bytes=route.get("budget", {}).get("effective", {}).get("max_response_bytes", MAX_RESPONSE_BYTES),
@@ -782,6 +798,7 @@ def call_stage_model(
             admitted = deepcopy(route)
             admitted["timeout_seconds"] = min(remaining, effective["timeout_seconds"])
             dispatched = False
+            http_acknowledged = False
 
             def record_send():
                 nonlocal dispatched, calls, repairs
@@ -804,6 +821,10 @@ def call_stage_model(
                 execution["packet_digests"].append(packet_digest)
                 dispatched = True
 
+            def acknowledge_http():
+                nonlocal http_acknowledged
+                http_acknowledged = True
+
             def finish_dispatch(outcome, usage=None):
                 transport_fn.finish(usage_record(
                     subject=subject, operation=operation_id, stage=stage, attempt=attempt_id,
@@ -814,11 +835,11 @@ def call_stage_model(
                 if selected is not None:
                     validate_selected_route(route)
                     raw_content, obs_model, call_usage = _default_transport_call(
-                        admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit, before_send=record_send,
+                        admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit,
+                        before_send=record_send, on_acknowledged=acknowledge_http,
                     )
                     if not dispatched:
                         raise QAError("native delivery hook was not reached", code="route_boundary_hold")
-                    finish_dispatch("acknowledged", call_usage)
                 elif privacy is None:
                     record_send()
                     raw_content, obs_model, call_usage = sender(admitted, messages)
@@ -837,7 +858,9 @@ def call_stage_model(
                         execution["packet_digests"].pop()
                         finish_dispatch("not_sent")
                         return receipt(reason="native_launch_not_started")
-                    if type(http_status) is int and 400 <= http_status < 500 and http_status != 408:
+                    if http_acknowledged:
+                        finish_dispatch("acknowledged")
+                    elif type(http_status) is int and 400 <= http_status < 500 and http_status != 408:
                         # The response establishes rejection, including auth errors.
                         # The status alone cannot attest invoice or token usage.
                         finish_dispatch("rejected")
@@ -864,6 +887,10 @@ def call_stage_model(
                 status = exc.details.get("http_status")
                 suffix = f" (HTTP {status})" if type(status) is int else ""
                 return receipt(reason=f"{exc.code}{suffix}: provider response unavailable, no replay")
+            if selected is not None:
+                # The transport returned an observation. Stage validation below
+                # decides usability independently of delivery and usage.
+                finish_dispatch("acknowledged", call_usage)
             observed_model = obs_model if (isinstance(obs_model, str) and obs_model) else "unknown"
             usage_acc = _merge_usage(usage_acc, call_usage)
             reason = call_usage.get("finish_reason", "unspecified")
