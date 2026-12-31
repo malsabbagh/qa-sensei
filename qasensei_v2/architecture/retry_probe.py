@@ -62,8 +62,8 @@ def _exercise(invoke, check, *, entropy=None):
             "error_status": error_status, "error_preserved": preserved, "success_preserved": success}
 
 
-def main():
-    check, limit, request_id, *sources = sys.argv[1:]
+def _run_probe(args):
+    check, limit, request_id, *sources = args
     if len(sources) != (4 if check == "RetryJitter" else 3):
         return 2
     invoke = []
@@ -109,3 +109,12 @@ def main():
     print(json.dumps({"satisfied": passed}))
     print(json.dumps({"request_id": request_id, "trace": trace, "jitter": jitter}), file=sys.stderr)
     return 0
+
+
+def main():
+    try:
+        return _run_probe(sys.argv[1:])
+    except Exception:
+        # The caller records probe failures as incomplete observations. Keep
+        # candidate exception text and tracebacks out of the evidence bundle.
+        return 2

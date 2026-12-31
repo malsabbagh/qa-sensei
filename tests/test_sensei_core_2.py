@@ -13,7 +13,7 @@ from unittest.mock import patch
 import zipfile
 
 from qasensei_v2.architecture.retry import CLIENT_RETRY_POLICY
-from qasensei_v2.architecture.retry_impact import run_retry_impact
+from qasensei_v2.architecture.retry_impact import _check_receipt, run_retry_impact
 from qasensei_v2.common import canon, normalized_sha, sha256_bytes
 from qasensei_v2.core_snapshot import admit_snapshot
 from qasensei_v2.oracle import verify_source_candidate
@@ -44,7 +44,7 @@ def write_wheel(path, name, module, source, *, probe=False):
 
 def layer(attempts, *, jitter=None):
     signature = "call, sleep" if jitter is None else "call, sleep, *, randbelow=lambda bound: 0"
-    delay = "10 + randbelow(5)" if jitter == "controlled" else "10"
+    delay = {"controlled": "10 + randbelow(5)", "invalid-bound": "10 + randbelow(0)"}.get(jitter, "10")
     return f"""def invoke({signature}):
     for attempt in range({attempts}):
         try:
@@ -204,6 +204,27 @@ class RetryImpactTests(unittest.TestCase):
                 if jitter != "unverified":
                     delays = [[10, 10], [14, 14] if jitter == "passed" else [10, 10]]
                     self.assertEqual(result["observations"][-1]["client_virtual_delays_ms"], delays)
+
+    def test_invalid_jitter_bound_exits_cleanly_with_no_observation(self):
+        subject = candidate(self.work / "invalid-jitter-bound", (1, 1, 3), client_jitter="invalid-bound")
+        failures = []
+
+        def inspect(bundle, spec, receipt):
+            if spec["id"] == "RetryJitter":
+                failures.append((receipt["exit_code"],
+                                 (bundle / receipt["stdout"]["path"]).stat().st_size,
+                                 (bundle / receipt["stderr"]["path"]).stat().st_size))
+            return _check_receipt(bundle, spec, receipt)
+
+        with patch("qasensei_v2.architecture.retry_impact._check_receipt", side_effect=inspect):
+            result = self.run_pilot(subject, max_checks=6)
+
+        self.assertEqual(failures, [(2, 0, 0)])
+        self.assertEqual(result["observations"][-1], {
+            "check_id": "RetryJitter", "required": False, "status": "incomplete",
+        })
+        self.assertEqual(result["runtime_jitter"], "incomplete")
+        self.assertIn("jitter_unverified", result["limitations"])
 
     def test_incomplete_preflight_has_no_dispatch(self):
         subject = candidate(self.work / "case", (1, 1, 3), service_before=3)
