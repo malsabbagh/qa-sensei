@@ -302,6 +302,7 @@ def _wire_binding(url, raw_body):
 
 
 def _check_http_request(privacy, url, raw_body, *, model, limit):
+    """Apply the same native policy to the assembled body at preflight and send."""
     target = urlsplit(url)
     if (target.scheme not in ("http", "https") or not target.hostname
             or target.username is not None or target.password is not None or target.query or target.fragment):

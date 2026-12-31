@@ -1,4 +1,5 @@
 """Public planner routing conformance for independent config and env scopes."""
+import io
 import json
 import os
 from pathlib import Path
@@ -6,10 +7,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
-from qasensei_v2.common import QAError
+from qasensei_v2.common import QAError, canon_no_lf, normalized_sha
+from qasensei_v2.outbound_privacy import PrivacyRefusal, outbound_privacy
+from qasensei_v2.planner import transport
+from qasensei_v2.planner.route_boundary import route_boundary, validate_selected_route
 from qasensei_v2.planner.routing import resolve_stage_route
-from qasensei_v2.planner.workflow import explain_workflow_recipe
+from qasensei_v2.planner.workflow import _ensure_route_credentials, explain_workflow_recipe
 
 
 NATIVE = {
@@ -1303,3 +1308,129 @@ class NativeCliCodecTests(unittest.TestCase):
             with self.subTest(malformed=malformed), self.assertRaises(QAError) as exc:
                 parse_reply(malformed)
             self.assertEqual(exc.exception.code, "invalid_provider_response")
+
+
+class SelectedRouteBoundaryControls(unittest.TestCase):
+    grant = normalized_sha("QA routing fixture grant")
+
+    def _agree(self, request):
+        return {"schema": "sensei.qa.route-compatibility/1", "status": "verified",
+                "request_sha256": normalized_sha(request), "grant_sha256": self.grant}
+
+    def _resolve(self, provider, **options):
+        model = "example/fixture" if provider == "openrouter" else "fixture"
+        return resolve_stage_route(None, "acceptance", env={}, require_credentials=False,
+                                   invocation={"provider": provider, "model": model, **options})
+
+    def _call(self, route, sender):
+        return transport.call_stage_model(
+            stage="acceptance", request_id="request-1", operation_id="operation-1", attempt_id="attempt-1",
+            subject={"repo": "example/qa", "base": "a" * 40, "head": None, "source_id": "story-1",
+                     "content_sha256": "b" * 64},
+            route=route, system_prompt="Plan executable observations.", projected_input={"fixture": "safe"},
+            payload_schema="qa-fixture/1", prompt_version="fixture/1", validator=lambda data: data,
+            transport_fn=sender,
+        )
+
+    def test_selected_route_rejects_invalid_endpoints_before_compatibility_callback(self):
+        resolver = Mock(side_effect=self._agree)
+        route = self._resolve("openrouter")
+        with route_boundary(resolver, grant_sha256=self.grant):
+            for endpoint in ("http:foo", "https:///path", "https://[incomplete", "https://example.invalid:nope",
+                             None, "file:///tmp/no-host", "https://@example.invalid/v1"):
+                with self.subTest(endpoint=endpoint), self.assertRaises(QAError) as refused:
+                    validate_selected_route({**route, "base_url": endpoint})
+                self.assertEqual(refused.exception.code, "route_boundary_hold")
+            resolver.assert_not_called()
+            validate_selected_route(route)
+            request = resolver.call_args.args[0]
+            self.assertEqual(request["origin"], "https://openrouter.ai")
+            self.assertEqual(request["endpoint_profile"], route["base_url"])
+
+    def test_missing_selected_http_credential_stops_before_native_effect(self):
+        resolver = Mock(side_effect=self._agree)
+        bind, finish = Mock(), Mock()
+        with (route_boundary(resolver, grant_sha256=self.grant),
+              patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}),
+              patch.object(transport, "_http_post_json") as send):
+            route = self._resolve("openrouter")
+            self.assertIsNone(route["credential_present"])
+            _ensure_route_credentials(route, "acceptance")
+            with self.assertRaises(QAError) as missing:
+                self._call(route, transport._BoundStageSender(bind, finish))
+            self.assertEqual(missing.exception.code, "missing_credentials")
+        resolver.assert_called()
+        self.assertNotIn("credential_env", resolver.call_args.args[0])
+        send.assert_not_called()
+        bind.assert_not_called()
+        finish.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "native CLI process profiles require POSIX")
+    def test_missing_selected_cli_credential_stops_before_native_effect(self):
+        resolver = Mock(side_effect=self._agree)
+        bind, finish = Mock(), Mock()
+        with (route_boundary(resolver, grant_sha256=self.grant),
+              patch.dict(os.environ, {"GEMINI_CLI_API_KEY": ""}),
+              patch("qasensei_v2.planner.native_cli.run_bounded") as launch):
+            route = self._resolve("gemini-cli", provider_options={"gemini-cli": {
+                "executable": sys.executable, "version": "1.2.3-fixture",
+            }})
+            _ensure_route_credentials(route, "acceptance")
+            receipt = self._call(route, transport._BoundStageSender(bind, finish))
+        request = resolver.call_args.args[0]
+        self.assertEqual(request["transport"], "cli")
+        self.assertIsNone(request["origin"])
+        self.assertEqual(receipt["status"], "hold")
+        self.assertEqual(receipt["route"]["calls"], 0)
+        self.assertTrue(receipt["hold_reasons"][0].startswith("missing_credentials:"))
+        launch.assert_not_called()
+        bind.assert_not_called()
+        finish.assert_not_called()
+
+    def test_openrouter_preflight_and_send_screen_the_same_canonical_body(self):
+        class IdentitySession:
+            def sanitize(self, packet, *, native_action):
+                return packet
+
+        route = self._resolve("openrouter")
+        response = {"model": route["model"], "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+        secret = "synthetic-fixture-auth"
+        verify, dispatch = Mock(return_value=None), Mock()
+        with (outbound_privacy(IdentitySession(), verify, authorize=lambda *_: True, binding_sha256=self.grant),
+              patch.dict(os.environ, {"OPENROUTER_API_KEY": secret}),
+              patch.object(transport.urllib.request, "build_opener") as opener,
+              patch.object(transport, "_check_http_request", wraps=transport._check_http_request) as check):
+            send = opener.return_value.open
+            send.return_value = io.BytesIO(canon_no_lf(response))
+            receipt = self._call(route, transport._PrivacyHTTPStageSender(dispatch))
+            self.assertEqual(receipt["status"], "completed")
+            dispatch.assert_called_once_with()
+            send.assert_called_once()
+            request = send.call_args.args[0]
+            self.assertEqual([call.args[1:3] for call in check.call_args_list],
+                             [(request.full_url, request.data)] * 2)
+            screened = [call.args[0] for call in verify.call_args_list if call.args[0]["surface"] == "model-request"]
+            self.assertEqual(len(screened), 2)
+            for packet in screened:
+                body = packet["payload"]["body"]
+                self.assertEqual(canon_no_lf(body), request.data)
+                self.assertEqual(body["response_format"], {"type": "json_object"})
+                self.assertEqual(body["provider"], {"allow_fallbacks": False, "require_parameters": True})
+                self.assertNotIn(secret, json.dumps(packet))
+
+            send.reset_mock()
+            dispatch.reset_mock()
+            check.reset_mock()
+            original_payload = transport._http_payload
+
+            def change_after_preflight(*args):
+                url, body = original_payload(*args)
+                if check.called:
+                    body["provider"]["allow_fallbacks"] = True
+                return url, body
+
+            with (patch.object(transport, "_http_payload", side_effect=change_after_preflight),
+                  self.assertRaisesRegex(PrivacyRefusal, "changed after privacy filtering")):
+                self._call(route, transport._PrivacyHTTPStageSender(dispatch))
+            send.assert_not_called()
+            dispatch.assert_not_called()
