@@ -118,7 +118,7 @@ def _extract_openai_response(body: dict, requested_model: str) -> tuple[str, str
         "cost_usd": None,
         "known": known,
     }
-    if current_route_boundary() is not None and isinstance(raw_usage, dict):
+    if known and current_route_boundary() is not None and isinstance(raw_usage, dict):
         for details, key, name, overlap in (
             ("prompt_tokens_details", "cached_tokens", "cached_input_tokens", "cached_in_input"),
             ("completion_tokens_details", "reasoning_tokens", "reasoning_tokens", "reasoning_in_output"),

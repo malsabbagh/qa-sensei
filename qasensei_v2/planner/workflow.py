@@ -34,7 +34,7 @@ from ..common import (
     safe_rel,
     sha256_bytes,
 )
-from ..outbound_privacy import current_privacy, screen_artifact
+from ..outbound_privacy import authorize_artifact, current_privacy, screen_artifact
 from .record_io import read_planner_record, write_atomic, write_exclusive
 from .acceptance import (
     ACCEPTANCE_PROMPT_VERSION,
@@ -1425,6 +1425,7 @@ def _persist_stage_manifest_and_artifact(
         for name, path in _stage_projections(out_path, sid).items():
             content = canon(mf_obj) if name == "manifest" else art_bytes
             if existing.get(name) != content:
+                authorize_artifact("planner-cache-manifest" if name == "manifest" else "planner-cache")
                 write_atomic(str(path), content, root=out_path)
     except (OSError, QAError) as exc:
         # Publication trouble cannot revoke the already committed provider

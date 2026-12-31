@@ -29,7 +29,7 @@ def usage_record(*, subject, operation, stage, attempt, request, route, usage, o
         "operation": normalized_sha(operation), "attempt": normalized_sha(attempt),
         "request": normalized_sha([operation, stage, request]),
         "provider": route["provider"], "model": normalized_sha(route["model"]),
-        "outcome": outcome, "unit_basis": unit_basis if units else "unavailable", "units": units,
+        "outcome": outcome, "unit_basis": unit_basis if any(k in units for k in _UNITS) else "unavailable", "units": units,
     }
 
 

@@ -365,6 +365,20 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(result["reason"], "missing_runtime_peer")
         self.assertFalse(checkpoint.exists())
 
+    def test_checkpoint_rejects_relative_and_invalid_path_names(self):
+        subject = {"runtime": {}}
+        pin = sha256_bytes(canon(subject))
+        cases = (Path("relative/checkpoint"), Path(""), Path("."), Path(".."), Path("/"), self.root / "..")
+        with patch.object(retry_checkpoint, "_run_prepared_impact",
+                          side_effect=AssertionError("invalid path reached execution")) as execution:
+            for invalid in cases:
+                with self.subTest(path=str(invalid)):
+                    result = retry_checkpoint.checkpoint_retry_impact(invalid, subject, pin, max_checks=3)
+                    self.assertEqual((result["status"], result["reason"], result["observations"]),
+                                     ("incomplete", "invalid_private_checkpoint_path", []))
+            execution.assert_not_called()
+        self.assertFalse((Path.cwd() / "relative").exists())
+
     @unittest.skipUnless(os.environ.get("QA_TEST_KNOWLEDGE_PRODUCER"), "explicit installed producer unavailable")
     def test_installed_producer_cold_warm_cache_purge_and_stale_tree(self):
         producer = str(Path(os.environ["QA_TEST_KNOWLEDGE_PRODUCER"]).resolve(strict=True))

@@ -16,7 +16,7 @@ from qasensei_v2.common import QAError, canon, sha256_bytes
 from qasensei_v2.evidence import export_v2, run_v2_plan, verify_export_v2
 from qasensei_v2.oracle import bind_plan, oracle_freeze
 from qasensei_v2.outbound_privacy import PrivacyRefusal, current_privacy, outbound_privacy, screen_artifact
-from qasensei_v2.planner import attempts, native_cli, transport
+from qasensei_v2.planner import attempts, native_cli, transport, workflow
 from qasensei_v2.planner.attempts import StageAttempt
 from qasensei_v2.planner.routing import PLANNER_CONFIG_SCHEMA, resolve_stage_route
 from qasensei_v2.planner.sanitizer import register_outbound_evaluator, unregister_outbound_evaluator
@@ -757,3 +757,40 @@ class OutboundPrivacyTests(unittest.TestCase):
                         for role, path in paths.items():
                             path.write_bytes(original[role])
                     self.assertEqual(verify_export_v2(export_path, export_sha, str(bundle))[1], baseline[1])
+
+    def test_stage_projection_rechecks_grants_at_each_write(self):
+        plan_response = _fake_transport([])
+
+        def response(request):
+            body = json.loads(request.data)
+            content, _, _ = plan_response({"model": body["model"]}, body["messages"])
+            return {**ollama(content), "model": body["model"]}
+
+        with TemporaryDirectory() as directory, http_sink(response):
+            root = Path(directory) / "planner"
+            mf_path, art_path, _ = workflow.stage_manifest_paths(root, "acceptance")
+            flat_path = root / "stage-acceptance.json"
+            original_write = workflow.write_atomic
+            authorized = []
+            revoked = set()
+
+            def record_authorize(surface, _):
+                authorized.append(surface)
+                return surface not in revoked
+
+            def write_and_revoke(path, data, **kwargs):
+                original_write(path, data, **kwargs)
+                if Path(path).resolve() == flat_path.resolve():
+                    revoked.add("planner-cache-manifest")
+
+            with (binding(authorize=record_authorize),
+                  patch.object(workflow, "write_atomic", side_effect=write_and_revoke)):
+                with self.assertRaises(QAError) as refusal:
+                    run_workflow(root, None)
+            self.assertEqual(refusal.exception.code, "planner_reconciliation_required")
+            self.assertEqual(refusal.exception.details["reason"], "projection_publication_incomplete")
+            self.assertIsInstance(refusal.exception.__cause__, PrivacyRefusal)
+            self.assertEqual(authorized[-3:], ["planner-cache", "planner-cache", "planner-cache-manifest"])
+            self.assertTrue(art_path.is_file())
+            self.assertTrue(flat_path.is_file())
+            self.assertFalse(mf_path.exists())

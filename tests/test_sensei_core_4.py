@@ -453,3 +453,50 @@ class RouteBoundaryTests(unittest.TestCase):
         self.assertEqual(totals["rate_versions"], ["synthetic-usd-v1"])
         with self.assertRaisesRegex(QAError, "conflicting usage for one request attempt"):
             reconcile_usage([first, {**first, "units": {**first["units"], "input": 101}}])
+
+    def test_malformed_openai_usage_omits_subset_token_counts(self):
+        details = {
+            "prompt_tokens_details": {"cached_tokens": 7},
+            "completion_tokens_details": {"reasoning_tokens": 4},
+        }
+        for bad_usage in (
+            details,
+            {"prompt_tokens": "10", "completion_tokens": 5, **details},
+            {"prompt_tokens": True, "completion_tokens": 5, **details},
+            {"prompt_tokens": 10, "completion_tokens": -1, **details},
+        ):
+            body = {"model": "demo", "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+                    "usage": bad_usage}
+            with self.subTest(bad_usage=bad_usage), route_boundary(agree, grant_sha256=GRANT):
+                _, _, usage = transport._extract_openai_response(body, "demo")
+                self.assertFalse(usage["known"])
+                for key in ("cached_input_tokens", "cached_in_input", "reasoning_tokens", "reasoning_in_output"):
+                    self.assertNotIn(key, usage)
+                record = usage_record(subject={}, operation="op", stage="acceptance", attempt="a1",
+                                      request="r1", route={"provider": "fixture", "model": "demo"},
+                                      usage=usage, outcome="acknowledged")
+                self.assertEqual((record["unit_basis"], record["units"]), ("unavailable", {}))
+
+        valid_body = {"model": "demo", "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+                      "usage": {"prompt_tokens": 10, "completion_tokens": 5, **details}}
+        with route_boundary(agree, grant_sha256=GRANT):
+            _, _, usage = transport._extract_openai_response(valid_body, "demo")
+        self.assertTrue(usage["known"])
+        self.assertEqual(usage["cached_input_tokens"], 7)
+        self.assertIs(usage["cached_in_input"], True)
+        self.assertEqual(usage["reasoning_tokens"], 4)
+        self.assertIs(usage["reasoning_in_output"], True)
+
+    def test_overlap_booleans_alone_stay_unavailable(self):
+        record = usage_record(
+            subject={}, operation="fixture", stage="acceptance", attempt="bool-only",
+            request="bool-only", route={"provider": "fixture", "model": "demo"},
+            usage={"cached_in_input": True, "reasoning_in_output": False},
+            outcome="acknowledged",
+        )
+        self.assertEqual(record["unit_basis"], "unavailable")
+        self.assertEqual(record["units"], {"cached_in_input": True, "reasoning_in_output": False})
+        result = reconcile_usage([record])
+        self.assertEqual(result["measured_units"],
+                         {"input": 0, "cached_input": 0, "output": 0, "reasoning": 0})
+        self.assertIsNone(result["estimated_cost_usd"])

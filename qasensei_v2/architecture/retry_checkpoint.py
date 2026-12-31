@@ -153,7 +153,7 @@ def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowled
         binding = _binding(subject_sha, max_checks, knowledge)
         operation = "retry-" + normalized_sha(binding)
         given = Path(root)
-        if given.is_symlink():
+        if not given.is_absolute() or given.name in ("", ".", "..") or given.is_symlink():
             return _hold("invalid_private_checkpoint_path")
         root = given.parent.resolve() / given.name
         runtime = subject.get("runtime") or {}
