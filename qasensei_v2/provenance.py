@@ -10,6 +10,7 @@ from .common import (
     sha256_bytes,
     write_exclusive,
 )
+from .outbound_privacy import screen_artifact
 
 VERIFICATION_SCHEMA = "sensei.qa.verification/2.0"
 BUILD_RECEIPT_SCHEMA = "sensei.code.build-receipt/1.0"
@@ -390,6 +391,7 @@ def create_linked_verification(
     data = canon(verification)
     if len(data) > CAP:
         raise QAError("verification exceeds byte limit", code="byte_limit_exceeded")
+    screen_artifact("export-verification", data)
     write_exclusive(out_path, data, mode=0o600)
     return data, verification
 

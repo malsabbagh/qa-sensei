@@ -19,6 +19,7 @@ from copy import deepcopy
 import importlib
 import importlib.util
 import re
+import secrets
 from typing import Any, Callable, Protocol
 
 from ..common import QAError
@@ -113,8 +114,13 @@ class LocalPseudonymVault:
     exposed through `__repr__`, serialization, or summary helpers.
     """
 
-    def __init__(self, task_id: str = "default") -> None:
+    def __init__(self, task_id: str = "default", *, unlinkable: bool = False) -> None:
         self._task_id = task_id
+        # A letter-only scope cannot be read as a phone or card number
+        # when the final request is independently screened.
+        self._scope = ""
+        if unlinkable:
+            self._scope = "_" + secrets.token_hex(8).translate(str.maketrans("0123456789", "ghijklmnop"))
         self._map: dict[tuple[str, str], str] = {}
         self._counters: dict[str, int] = {}
 
@@ -125,7 +131,7 @@ class LocalPseudonymVault:
             return existing
         count = self._counters.get(category, 0) + 1
         self._counters[category] = count
-        token = f"[{category.upper()}_{count}]"
+        token = f"[{category.upper()}_{count}{self._scope}]"
         self._map[key] = token
         return token
 
@@ -133,7 +139,7 @@ class LocalPseudonymVault:
         key_cat = f"FIELD_{category.upper()}"
         count = self._counters.get(key_cat, 0) + 1
         self._counters[key_cat] = count
-        return f"[REDACTED_FIELD:{category.upper()}_{count}]"
+        return f"[REDACTED_FIELD:{category.upper()}_{count}{self._scope}]"
 
     def mapping_count(self) -> int:
         """Return only the count of distinct pseudonymized entries."""

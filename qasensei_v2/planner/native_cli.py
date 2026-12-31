@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from ..common import QAError, canon, loads_strict
+from ..outbound_privacy import PrivacyRefusal, current_privacy
 from . import native_codex
 from .native_process import configured_version, fingerprint_executable, reported_usage, run_bounded
 
@@ -74,6 +75,8 @@ def _assert_binary(profile):
 
 
 def preflight(profile, timeout):
+    if current_privacy() is not None:
+        raise PrivacyRefusal("native CLI workspace and provider wire are not verifiable")
     provider = profile["provider"]
     if timeout <= 0:
         raise QAError("planner deadline expired before executable preflight", code="deadline_exceeded")
@@ -250,6 +253,8 @@ def parse_muse(raw):
 
 
 def call(route, messages):
+    if current_privacy() is not None:
+        raise PrivacyRefusal("native CLI workspace and provider wire are not verifiable")
     profile = route["_native_cli"]
     provider = profile["provider"]
     if provider == "codex":

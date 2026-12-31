@@ -34,6 +34,7 @@ from ..common import (
     safe_rel,
     sha256_bytes,
 )
+from ..outbound_privacy import current_privacy, screen_artifact
 from .record_io import read_planner_record, write_atomic, write_exclusive
 from .acceptance import (
     ACCEPTANCE_PROMPT_VERSION,
@@ -67,7 +68,7 @@ from .routing import (
     resolve_stage_route,
     validate_planner_config,
 )
-from .transport import _default_transport_call, call_stage_model
+from .transport import _PrivacyHTTPStageSender, _default_transport_call, call_stage_model
 from .verification import (
     VERIFICATION_PROMPT_VERSION,
     SYSTEM_PROMPT as VERIFICATION_SYSTEM_PROMPT,
@@ -369,6 +370,9 @@ def _route_admission(resolved: dict, subject: dict, operation_id: str) -> dict:
             for spec in resolved["stages"]
         },
     }
+    privacy = current_privacy()
+    if privacy is not None:
+        record["outbound_privacy_sha256"] = privacy.binding_sha256
     record["admission_sha256"] = normalized_sha(record)
     return record
 
@@ -1394,6 +1398,8 @@ def _persist_stage_manifest_and_artifact(
             status=_stage_manifest_status(stage_spec, art["status"]),
             recorded_at=recorded_at,
         )
+    screen_artifact("planner-cache", art_bytes)
+    screen_artifact("planner-cache-manifest", canon(mf_obj))
     if attempt is not None:
         if (
             not outcome_matches_attempt(attempt.intent, art)
@@ -1569,12 +1575,18 @@ def _stage_dispatch(
                            prior_projection=prior.get("projections"))
     sender = transport_fn or _default_transport_call
 
-    def guarded_sender(route, messages):
+    def before_send():
         if not attempt.started and workspace_root is not None:
             from .. import workspace as _ws
 
             _ws.preflight_planner_stage_writer(workspace_root, workspace_run_namespace, sid)
         attempt.before_send()
+
+    if current_privacy() is not None and transport_fn in (None, _default_transport_call):
+        return attempt, attempt.attempt_id, _PrivacyHTTPStageSender(before_send)
+
+    def guarded_sender(route, messages):
+        before_send()
         return sender(route, messages)
 
     return attempt, attempt.attempt_id, guarded_sender
@@ -2260,7 +2272,12 @@ def _run_planning_workflow_locked(
             raise QAError("workflow manifest exceeds replay capacity", code="artifact_too_large")
         # The rooted writer already flushes the pinned parent on POSIX and
         # uses write-through publication on Windows.
+        screen_artifact("planner-workflow-manifest", manifest_bytes)
         write_atomic(str(out_path / "workflow-manifest.json"), manifest_bytes, root=out_path)
+    if out_path is None and current_privacy() is not None:
+        screen_artifact("planner-workflow-manifest", canon(manifest))
+        for artifact in stage_outputs.values():
+            screen_artifact("planner-cache", canon(artifact))
     return {
         "manifest": manifest,
         "stage_outputs": stage_outputs,

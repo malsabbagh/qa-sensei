@@ -2,6 +2,15 @@
 
 This is an alpha source component.
 
+## Opt-in outbound planner privacy (#125)
+
+The in-process [privacy binding](docs/staged-qa-planning.md#opt-in-outbound-privacy-for-embedded-qa)
+composes QA's native checks with a local projector and verifier. It screens the
+assembled HTTP request, provider responses, planner artifacts and v2 export
+handoffs. Synthetic offline controls exercise the production HTTP adapters and
+export paths. Native CLI model routes hold under the opt-in binding pending
+verification of their context and wire bytes.
+
 ## Planner budgets and completion
 
 [Planner budget controls](docs/staged-qa-planning.md#planner-budgets-and-completion)

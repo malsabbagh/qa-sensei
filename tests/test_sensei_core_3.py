@@ -1,0 +1,462 @@
+"""Opt-in privacy through the production planner, HTTP sink and v2 evidence export."""
+from contextlib import contextmanager
+from copy import deepcopy
+import io
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from qasensei_v2.cli import dispatch_v2
+from qasensei_v2.common import QAError, canon, sha256_bytes
+from qasensei_v2.evidence import export_v2, run_v2_plan, verify_export_v2
+from qasensei_v2.oracle import bind_plan, oracle_freeze
+from qasensei_v2.outbound_privacy import PrivacyRefusal, outbound_privacy
+from qasensei_v2.planner import native_cli, transport
+from qasensei_v2.planner.attempts import StageAttempt
+from qasensei_v2.planner.routing import PLANNER_CONFIG_SCHEMA, resolve_stage_route
+from qasensei_v2.planner.sanitizer import register_outbound_evaluator, unregister_outbound_evaluator
+from test_planner_attempt_recovery import _run as run_workflow
+from test_planner_stage_manifests_profiles import _fake_transport, _story
+
+
+EMAIL = "rhea.fixture@example.invalid"
+PHONE = "415-555-0199"
+CREDENTIAL = "ghp_" + "OfflineFixture" * 3
+PEM = "-----BEGIN PRIVATE KEY-----\nfixture-pem-body\n-----END PRIVATE KEY-----"
+IDENTIFIER = "demo-participant-73912"
+FRAGMENTS = ["demo-fragment-left-", "secret-right-92"]
+CANARIES = (EMAIL, PHONE, CREDENTIAL, "fixture-pem-body", IDENTIFIER, *FRAGMENTS)
+CODE = "def count_checks(observations):\n    return len(observations)"
+POLICY = ("fixture-policy",)
+BINDING = sha256_bytes(b"fixture-policy and grant one")
+
+
+class OfflineSession:
+    """The installed session protocol, implemented with synthetic fixture rules."""
+
+    def __init__(self, label):
+        self.label = label
+
+    def sanitize(self, packet, *, native_action):
+        if native_action != "continue":
+            raise AssertionError("unexpected native action")
+        return self._replace(packet)
+
+    def _replace(self, value):
+        if isinstance(value, str):
+            return value.replace(IDENTIFIER, self.label)
+        if isinstance(value, list):
+            if value == FRAGMENTS:
+                return ["[REMOVED]", "[REMOVED]"]
+            return [self._replace(item) for item in value]
+        if isinstance(value, dict):
+            return {self._replace(key): self._replace(item) for key, item in value.items()}
+        return value
+
+
+def verify_clean(packet, *, policy, native_action):
+    if policy != POLICY or native_action != "continue":
+        raise AssertionError("verification did not receive the admitted policy")
+    if any(value.encode() in canon(packet) for value in CANARIES):
+        raise RuntimeError(f"private diagnostic for {IDENTIFIER}")
+
+
+@contextmanager
+def binding(session=None, *, verify=verify_clean, authorize=lambda *_: True, digest=BINDING):
+    with outbound_privacy(session or OfflineSession("[FIXTURE_CLIENT_ONE]"), verify,
+                          authorize=authorize, binding_sha256=digest, policy=POLICY):
+        yield
+
+
+@contextmanager
+def http_sink(response):
+    requests = []
+    with patch.object(transport.urllib.request, "build_opener") as builder:
+        def open_request(request, *, timeout):
+            requests.append((request.full_url, request.headers, request.data))
+            return io.BytesIO(canon(response(request)))
+
+        builder.return_value.open.side_effect = open_request
+        yield requests
+
+
+def ollama(text='{"ok":true}'):
+    return {"model": "fixture", "message": {"content": text}, "done": True,
+            "prompt_eval_count": 3, "eval_count": 2}
+
+
+def route(**overrides):
+    return resolve_stage_route({
+        "schema": PLANNER_CONFIG_SCHEMA,
+        "default_route": {"provider": "local-ollama", "model": "fixture", "max_retries": 1, **overrides},
+    }, "acceptance", env={}, require_credentials=False)
+
+
+def stage(*, input=None, admitted=None, validator=lambda value: value, **overrides):
+    inputs = {
+        "stage": "acceptance", "request_id": "request-1", "operation_id": "operation-1",
+        "attempt_id": "attempt-1", "subject": {
+            "repo": "example/qa", "base": "a" * 40, "head": None,
+            "source_id": "story-1", "content_sha256": "b" * 64,
+        },
+        "route": admitted if admitted is not None else route(),
+        "system_prompt": "Plan executable observations.",
+        "projected_input": input if input is not None else {"fixture": CODE},
+        "payload_schema": "qa-fixture/1", "prompt_version": "fixture/1",
+        "validator": validator,
+    }
+    return transport.call_stage_model(**{**inputs, **overrides})
+
+
+class OutboundPrivacyTests(unittest.TestCase):
+    def assert_clean(self, raw):
+        for value in CANARIES:
+            self.assertNotIn(value.encode(), raw)
+
+    def test_native_and_optional_projection_on_real_http_and_repair(self):
+        original = {
+            "diagnostics": [{"trace": f"{EMAIL} {PHONE}", "fixture": PEM}],
+            "api_sample": {"credential": CREDENTIAL, "participant": IDENTIFIER},
+            "tool_output": {"fragments": FRAGMENTS, "label": IDENTIFIER},
+            "code": CODE,
+        }
+        snapshot = deepcopy(original)
+        responses = iter([ollama('{"wrong":true}'), ollama()])
+
+        def validate(obj):
+            if obj.get("ok") is not True:
+                raise QAError(f"raw validator diagnostic {IDENTIFIER}", code="missing_ok")
+            return obj
+
+        with http_sink(lambda _: next(responses)) as first, binding():
+            receipt = stage(input=original, qualified_skill_texts=[EMAIL], validator=validate)
+        self.assertEqual(original, snapshot)
+        self.assertEqual(receipt["route"]["calls"], 2)
+        self.assertEqual(receipt["route"]["repair_attempts"], 1)
+        self.assertGreater(receipt["sanitization"]["replacements_count"], 0)
+        self.assert_clean(canon(receipt))
+        projections = []
+        for url, headers, raw in first:
+            self.assertEqual(url, "http://127.0.0.1:11434/api/chat")
+            self.assert_clean(raw)
+            self.assert_clean(canon(headers))
+            user = json.loads(json.loads(raw)["messages"][1]["content"])
+            projections.append(user)
+            self.assertEqual(user["input"]["code"], CODE)
+            self.assertEqual(user["input"]["api_sample"]["participant"], "[FIXTURE_CLIENT_ONE]")
+            self.assertEqual(user["input"]["tool_output"]["label"], "[FIXTURE_CLIENT_ONE]")
+        self.assertNotIn("repair_diagnostic", projections[0])
+        self.assertIn("did not satisfy", projections[1]["repair_diagnostic"]["validation_error"])
+        self.assertEqual(projections[0]["qualified_skills"], projections[1]["qualified_skills"])
+
+        with http_sink(lambda _: ollama()) as second, binding(OfflineSession("[FIXTURE_CLIENT_TWO]")):
+            stage(input=original, qualified_skill_texts=[EMAIL])
+        first_label = re.search(rb"\[EMAIL_1_[a-z]+\]", first[0][2]).group()
+        self.assertNotIn(first_label, second[0][2])
+        self.assertNotIn(b"[FIXTURE_CLIENT_ONE]", second[0][2])
+
+    def test_all_http_adapters_screen_real_bodies_and_keep_credentials_out_of_policy(self):
+        scenarios = (
+            ("cloud-ollama", "fixture:cloud", "OLLAMA_API_KEY", "/api/chat"),
+            ("openai", "gpt-4.1-mini", "OPENAI_API_KEY", "/chat/completions"),
+            ("openai-compatible", "fixture", "OPENAI_API_KEY", "/chat/completions"),
+            ("openrouter", "example/fixture", "OPENROUTER_API_KEY", "/chat/completions"),
+            ("gemini", "gemini-2.5-flash", "GEMINI_API_KEY", ":generateContent"),
+        )
+        key = "fixture-intended-provider-credential"
+        for provider, model, env_name, suffix in scenarios:
+            with self.subTest(provider=provider):
+                native = {"provider": provider, "model": model}
+                if provider == "openai-compatible":
+                    native["base_url"] = "https://compatible.example.invalid/v1"
+                if provider == "cloud-ollama":
+                    envelope = {**ollama(), "model": model}
+                elif provider == "gemini":
+                    envelope = {"modelVersion": model, "candidates": [
+                        {"finishReason": "STOP", "content": {"parts": [{"text": '{"ok":true}'}]}},
+                    ]}
+                else:
+                    envelope = {"model": model, "choices": [
+                        {"finish_reason": "stop", "message": {"content": '{"ok":true}'}},
+                    ]}
+                verified = []
+
+                def verify(packet, **kwargs):
+                    self.assertNotIn(key.encode(), canon(packet))
+                    if packet["surface"] == "model-request":
+                        verified.append(packet)
+                    verify_clean(packet, **kwargs)
+
+                with patch.dict(os.environ, {env_name: key}), http_sink(lambda _: envelope) as sent:
+                    with binding(verify=verify):
+                        result = stage(input={"participant": IDENTIFIER}, admitted=route(**native))
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(len(sent), 1)
+                url, headers, data = sent[0]
+                self.assertTrue(url.endswith(suffix))
+                self.assertEqual(verified[-1]["destination"], url)
+                self.assertEqual(canon(verified[-1]["payload"]["body"]).rstrip(b"\n"), data)
+                if provider == "gemini":
+                    self.assertEqual(headers["X-goog-api-key"], key)
+                else:
+                    self.assertEqual(headers["Authorization"], f"Bearer {key}")
+                self.assert_clean(data)
+
+    def test_recognizer_and_verifier_failures_do_not_disclose_or_transmit(self):
+        class FailedSession(OfflineSession):
+            def sanitize(self, packet, *, native_action):
+                raise RuntimeError(IDENTIFIER)
+
+        class MalformedSession(OfflineSession):
+            def sanitize(self, packet, *, native_action):
+                return None
+
+        def fail_verification(*args, **kwargs):
+            raise RuntimeError(CREDENTIAL)
+
+        for session, verifier in ((FailedSession(""), verify_clean),
+                                  (MalformedSession(""), verify_clean),
+                                  (None, fail_verification),
+                                  (None, lambda *_args, **_kwargs: {"allowed": True})):
+            with self.subTest(session=type(session), verifier=verifier):
+                with http_sink(lambda _: ollama()) as sent, binding(session, verify=verifier):
+                    with self.assertRaises(PrivacyRefusal) as refused:
+                        stage()
+                self.assert_clean(str(refused.exception).encode())
+                self.assertEqual(sent, [])
+
+    def test_projected_expansion_checks_actual_wire_limit_and_headroom(self):
+        class Expanded(OfflineSession):
+            def sanitize(self, packet, *, native_action):
+                packet["projected_input"]["padding"] = "界" * 150
+                return packet
+
+        with http_sink(lambda _: ollama()) as sent, binding(Expanded("")):
+            output = stage(admitted=route(max_input_bytes=500))
+        self.assertEqual(output["status"], "hold")
+        self.assertEqual(output["route"]["calls"], 0)
+        self.assertEqual(sent, [])
+
+        # The structured messages fit, but adapter metadata pushes over the cap.
+        with http_sink(lambda _: ollama()) as sent, binding():
+            with self.assertRaisesRegex(PrivacyRefusal, "HTTP body exceeds"):
+                stage(admitted=route(max_input_bytes=225))
+        self.assertEqual(sent, [])
+
+    def test_attachment_and_native_routes_hold_before_a_process_or_socket(self):
+        with TemporaryDirectory() as directory:
+            original = Path(directory) / "private-fixture"
+            original.write_text(IDENTIFIER, encoding="utf-8")
+            with http_sink(lambda _: ollama()) as sent, binding():
+                with self.assertRaisesRegex(PrivacyRefusal, "attachments"):
+                    stage(input={"fixture": {"attachments": [str(original) + ".missing"]}})
+                with self.assertRaisesRegex(PrivacyRefusal, "bounded, UTF-8 JSON"):
+                    stage(input={"fixture": b"opaque"})
+                with self.assertRaisesRegex(PrivacyRefusal, "custom planner transport"):
+                    stage(transport_fn=lambda *_: self.fail("opaque route ran"))
+            self.assertEqual(sent, [])
+            self.assertEqual(original.read_bytes(), IDENTIFIER.encode())
+
+        with binding(), patch.object(native_cli, "run_bounded") as launch:
+            for provider in ("codex", "gemini-cli", "muse"):
+                with self.subTest(provider=provider):
+                    admitted = {**route(), "provider": provider, "_native_cli": {"provider": provider}}
+                    with self.assertRaisesRegex(PrivacyRefusal, "native CLI workspace"):
+                        stage(admitted=admitted)
+                    with self.assertRaises(PrivacyRefusal):
+                        native_cli.preflight(admitted["_native_cli"], 5)
+                    with self.assertRaises(PrivacyRefusal):
+                        native_cli.call(admitted, [])
+            launch.assert_not_called()
+
+    def test_post_filter_edits_and_revocation_hold_before_a_socket(self):
+        assemble = transport._http_payload
+        calls = 0
+
+        def mutate_wire(route, messages):
+            nonlocal calls
+            calls += 1
+            url, body = assemble(route, messages)
+            if calls == 2:
+                body["injected"] = "benign but different"
+            return url, body
+
+        def mutate_verifier(packet, **kwargs):
+            verify_clean(packet, **kwargs)
+            packet["injected"] = "benign but different"
+
+        with http_sink(lambda _: ollama()) as sent, binding():
+            with patch.object(transport, "_http_payload", side_effect=mutate_wire):
+                with self.assertRaisesRegex(PrivacyRefusal, "changed after privacy filtering"):
+                    stage()
+        self.assertEqual(sent, [])
+        with http_sink(lambda _: ollama()) as sent, binding(verify=mutate_verifier):
+            with self.assertRaisesRegex(PrivacyRefusal, "changed during final"):
+                stage()
+        self.assertEqual(sent, [])
+
+        approved = True
+
+        def evaluator(_):
+            nonlocal approved
+            approved = False
+            return {"allowed": True}
+
+        register_outbound_evaluator("fixture-revoke", evaluator)
+        self.addCleanup(unregister_outbound_evaluator, "fixture-revoke")
+        with http_sink(lambda _: ollama()) as sent, binding(authorize=lambda *_: approved):
+            with self.assertRaisesRegex(PrivacyRefusal, "no longer authorized"):
+                stage()
+        self.assertEqual(sent, [])
+
+    def test_native_block_wins_and_incoming_refusal_does_not_repair(self):
+        register_outbound_evaluator("fixture-deny", lambda _: {"allowed": False, "reason": IDENTIFIER})
+        try:
+            with http_sink(lambda _: ollama()) as sent, binding():
+                with self.assertRaisesRegex(PrivacyRefusal, "native outbound evaluator") as refusal:
+                    stage()
+                self.assert_clean(str(refusal.exception).encode())
+            self.assertEqual(sent, [])
+        finally:
+            unregister_outbound_evaluator("fixture-deny")
+
+        with http_sink(lambda _: ollama(json.dumps({"raw": IDENTIFIER}))) as sent, binding():
+            result = stage()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(result["route"]["calls"], 1)
+        self.assertEqual(result["route"]["repair_attempts"], 0)
+        self.assertEqual(result["status"], "hold")
+        self.assertIsNone(result["payload"])
+        self.assert_clean(canon(result))
+
+    def test_durable_workflow_pins_privacy_and_records_only_admitted_sends(self):
+        plan_response = _fake_transport([])
+
+        def response(request):
+            body = json.loads(request.data)
+            content, _, _ = plan_response({"model": body["model"]}, body["messages"])
+            return {**ollama(content), "model": body["model"]}
+
+        # The fixture tester uses local projections for all three mandatory paths.
+        with TemporaryDirectory() as directory, http_sink(response) as sent:
+            root = Path(directory) / "planner"
+            with binding():
+                result = run_workflow(root, None)
+                self.assertEqual(result["manifest"]["status"], "completed")
+                self.assertGreater(result["manifest"]["total_model_calls"], 0)
+                calls = len(sent)
+                reused = run_workflow(root, None, resume=True)
+                self.assertEqual(reused["manifest"]["total_model_calls"], 0)
+                self.assertEqual(len(sent), calls)
+            for disabled_or_changed in (binding(digest=sha256_bytes(b"changed")), None):
+                with self.assertRaisesRegex(QAError, "live route changed"):
+                    if disabled_or_changed is None:
+                        run_workflow(root, None, resume=True)
+                    else:
+                        with disabled_or_changed:
+                            run_workflow(root, None, resume=True)
+                self.assertEqual(len(sent), calls)
+            for artifact in root.rglob("*.json"):
+                self.assert_clean(artifact.read_bytes())
+
+    def test_final_verifier_refusal_writes_no_durable_dispatch_intent(self):
+        seen = 0
+
+        def fail_final(packet, **kwargs):
+            nonlocal seen
+            if packet["surface"] == "model-request":
+                seen += 1
+                if seen == 2:
+                    raise RuntimeError(IDENTIFIER)
+            verify_clean(packet, **kwargs)
+
+        with TemporaryDirectory() as directory, http_sink(lambda _: ollama()) as sent:
+            root = Path(directory) / "planner"
+            with binding(verify=fail_final), patch.object(StageAttempt, "before_send") as unused:
+                # Inspect generated records too. An intent must be created
+                # only after the final verification succeeds.
+                with self.assertRaises(PrivacyRefusal):
+                    run_workflow(root, None)
+                unused.assert_not_called()
+            self.assertEqual(seen, 2)
+            self.assertEqual(sent, [])
+            for path in root.rglob("*.json"):
+                self.assertNotIn(b"dispatch_intent", path.read_bytes())
+            self.assertFalse((root / "workflow-manifest.json").exists())
+
+    def test_cli_refusal_emits_safe_json_without_file_or_wire(self):
+        class FailingSession(OfflineSession):
+            def sanitize(self, packet, *, native_action):
+                raise RuntimeError(IDENTIFIER)
+
+        with TemporaryDirectory() as directory, http_sink(lambda _: ollama()) as sent:
+            root = Path(directory)
+            (root / "story.json").write_bytes(canon(_story()))
+            (root / "subject.json").write_bytes(canon({
+                "repo": "example/qa", "base": "a" * 40, "head": None, "source_id": "story-1",
+                "content_sha256": "b" * 64,
+            }))
+            def run_cli():
+                return dispatch_v2([
+                    "plan-acceptance", "--story", str(root / "story.json"),
+                    "--subject", str(root / "subject.json"), "--out", str(root / "shared.json"),
+                    "--provider", "local-ollama", "--model", "fixture",
+                ])
+            with binding(FailingSession("")), patch("qasensei_v2.common.write_all") as stdout:
+                self.assertEqual(run_cli(), 2)
+            self.assertEqual(stdout.call_count, 1)
+            raw = stdout.call_args.args[1]
+            self.assertEqual(json.loads(raw)["code"], "outbound_privacy_refused")
+            self.assert_clean(raw)
+            self.assertFalse((root / "shared.json").exists())
+            self.assertEqual(sent, [])
+
+    def test_export_rechecks_originals_and_withholds_both_outputs(self):
+        root_fixture = Path(__file__).resolve().parents[1] / "fixtures" / "notes-v2"
+        oracle, _ = oracle_freeze(*(json.loads((root_fixture / name).read_bytes()) for name in (
+            "inventory.json", "draft.json", "approval.json", "policy.json", "catalog.json",
+        )))
+        plan, _, _ = bind_plan(
+            oracle, sha256_bytes(oracle), "OBL-INT-B", "integrated_feature", "pre_merge", "run-1",
+            {"kind": "service", "label": "fixture", "source_qualified": False, "candidate_ref": "fixture",
+             "artifact": {"kind": "container_image", "os_arch": "linux/amd64", "digest_algorithm": "sha256",
+                          "digest_scope": "image_config", "expected_sha256": "a" * 64}},
+            "fixture-double/1",
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan_path = root / "plan.json"
+            plan_path.write_bytes(plan)
+            bundle = root / "bundle"
+            run_v2_plan(str(plan_path), sha256_bytes(plan), str(bundle))
+            snapshots = {p: p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
+            surfaces = []
+
+            def record(packet, **kwargs):
+                surfaces.append(packet["surface"])
+                verify_clean(packet, **kwargs)
+
+            blocked = root / "blocked"
+            with binding(verify=record):
+                with self.assertRaises(PrivacyRefusal):
+                    export_v2(str(bundle), str(blocked), task_id=IDENTIFIER)
+            self.assertFalse(blocked.exists())
+            self.assertIn("export-receipt", surfaces)
+            self.assertIn("export-report", surfaces)
+
+            exported = root / "exported"
+            with binding(verify=record):
+                raw, obj, report, _ = export_v2(str(bundle), str(exported))
+            self.assertIn("export-handoff", surfaces)
+            self.assert_clean(raw)
+            self.assert_clean(report)
+            _, verified, _ = verify_export_v2(
+                str(exported / "export.json"), sha256_bytes(raw), str(bundle),
+            )
+            self.assertEqual(obj, verified)
+            for path, previous in snapshots.items():
+                self.assertEqual(path.read_bytes(), previous)

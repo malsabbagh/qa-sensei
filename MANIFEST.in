@@ -27,7 +27,7 @@ include tests/test_container_service.py
 include tests/test_browser_journey.py
 include tests/test_epic18_matrix.py
 include tests/test_planner_foundation.py
-include tests/test_local_sanitization.py
+include tests/test_local_sanitization.py tests/test_sensei_core_3.py
 include tests/test_acceptance_stage.py
 include tests/test_verification_stage.py
 include tests/test_risk_selection.py
