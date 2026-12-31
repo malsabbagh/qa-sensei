@@ -25,7 +25,7 @@ from .common import (
 )
 from . import evidence
 from .local_sanitizer import privacy_task
-from .outbound_privacy import PrivacyRefusal, current_privacy, screen_artifact
+from .outbound_privacy import PrivacyRefusal, authorize_artifact, current_privacy, screen_artifact
 
 
 _PRIVACY_COMMANDS = frozenset({
@@ -126,7 +126,10 @@ def _blocked(message, code="blocked", details=None):
     }
     if details:
         payload["details"] = details
-    _emit_unchecked(payload)
+    try:
+        emit(payload)
+    except (PrivacyRefusal, BrokenPipeError):
+        pass
     return 2
 
 
@@ -348,10 +351,12 @@ def _cmd_report(rest):
         expected_operation=args.operation_id or handoff.get("operation_id"),
         verification_obj=_load_optional_json(args.verification),
     )
-    screen_artifact("cli-stdout", canon(report))
+    raw = canon(report)
+    screen_artifact("cli-stdout", raw)
     if args.markdown is not None:
         evidence.render_markdown_v2(report, out_path=args.markdown, bundle_dir=args.bundle)
-    emit(report)
+        authorize_artifact("cli-stdout")
+    write_all(sys.stdout.fileno(), raw)
     return 0
 
 
@@ -465,6 +470,7 @@ def _cmd_verify_export(rest):
             expected_operation=expected_pins.get("operation_id"),
             out_path=args.verification_out,
         )
+        authorize_artifact("verified-export-stdout")
     write_all(sys.stdout.fileno(), raw_export)
     return 0
 

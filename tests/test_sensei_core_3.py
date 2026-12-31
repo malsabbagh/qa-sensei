@@ -14,7 +14,7 @@ from qasensei_v2.cli import dispatch_v2
 from qasensei_v2.common import QAError, canon, sha256_bytes
 from qasensei_v2.evidence import export_v2, run_v2_plan, verify_export_v2
 from qasensei_v2.oracle import bind_plan, oracle_freeze
-from qasensei_v2.outbound_privacy import PrivacyRefusal, outbound_privacy
+from qasensei_v2.outbound_privacy import PrivacyRefusal, current_privacy, outbound_privacy, screen_artifact
 from qasensei_v2.planner import native_cli, transport
 from qasensei_v2.planner.attempts import StageAttempt
 from qasensei_v2.planner.routing import PLANNER_CONFIG_SCHEMA, resolve_stage_route
@@ -299,6 +299,40 @@ class OutboundPrivacyTests(unittest.TestCase):
                 stage()
         self.assertEqual(sent, [])
 
+    def test_artifact_verification_pins_rendering_and_checks_authorizer_mutations(self):
+        verified = []
+
+        def record(packet, **kwargs):
+            verify_clean(packet, **kwargs)
+            verified.append(packet["payload"])
+
+        with binding(verify=record):
+            screen_artifact("cli-stdout", b'{ "n": 1, "flag": false }\n')
+            screen_artifact("report-markdown", b"  # Evidence\r\n", text=True)
+            with self.assertRaisesRegex(PrivacyRefusal, "immutable artifact bytes"):
+                screen_artifact("cli-stdout", bytearray(b"{}"))
+            with self.assertRaisesRegex(PrivacyRefusal, "not verifiable UTF-8"):
+                screen_artifact("cli-stdout", b'{"flag":false,"flag":true}')
+        self.assertEqual(verified, [{"flag": False, "n": 1}, "  # Evidence\r\n"])
+        self.assertIs(verified[0]["flag"], False)
+        self.assertIs(type(verified[0]["n"]), int)
+
+        for mutate_on in (1, 2):
+            with self.subTest(mutate_on=mutate_on):
+                attempt = 0
+                payload = {"flag": False}
+
+                def change_original(*_):
+                    nonlocal attempt
+                    attempt += 1
+                    if attempt == mutate_on:
+                        payload["flag"] = 0
+                    return True
+
+                with binding(authorize=change_original):
+                    with self.assertRaisesRegex(PrivacyRefusal, "changed during final"):
+                        current_privacy().verify("cli-stdout", "qa-shared-artifact", payload)
+
         approved = True
 
         def evaluator(_):
@@ -388,7 +422,7 @@ class OutboundPrivacyTests(unittest.TestCase):
                 self.assertNotIn(b"dispatch_intent", path.read_bytes())
             self.assertFalse((root / "workflow-manifest.json").exists())
 
-    def test_cli_refusal_emits_safe_json_without_file_or_wire(self):
+    def test_cli_planner_writes_one_screened_result_or_refusal(self):
         class FailingSession(OfflineSession):
             def sanitize(self, packet, *, native_action):
                 raise RuntimeError(IDENTIFIER)
@@ -406,14 +440,71 @@ class OutboundPrivacyTests(unittest.TestCase):
                     "--subject", str(root / "subject.json"), "--out", str(root / "shared.json"),
                     "--provider", "local-ollama", "--model", "fixture",
                 ])
-            with binding(FailingSession("")), patch("qasensei_v2.common.write_all") as stdout:
+            surfaces = []
+
+            def record(packet, **kwargs):
+                verify_clean(packet, **kwargs)
+                surfaces.append(packet["surface"])
+
+            with binding(FailingSession(""), verify=record), patch("qasensei_v2.cli.write_all") as stdout:
                 self.assertEqual(run_cli(), 2)
             self.assertEqual(stdout.call_count, 1)
+            self.assertEqual(surfaces, ["cli-stdout"])
             raw = stdout.call_args.args[1]
             self.assertEqual(json.loads(raw)["code"], "outbound_privacy_refused")
             self.assert_clean(raw)
             self.assertFalse((root / "shared.json").exists())
             self.assertEqual(sent, [])
+
+            with (binding(FailingSession(""), authorize=lambda *_: False),
+                  patch("qasensei_v2.cli.write_all") as stdout,
+                  patch("qasensei_v2.common.write_all") as unchecked):
+                self.assertEqual(run_cli(), 2)
+            stdout.assert_not_called()
+            unchecked.assert_not_called()
+
+            result = {"status": "completed"}
+            surfaces.clear()
+            with (binding(verify=record), patch("qasensei_v2.cli.write_all") as stdout,
+                  patch("qasensei_v2.planner.acceptance.run_acceptance_stage", return_value=result)):
+                self.assertEqual(run_cli(), 0)
+            self.assertEqual(stdout.call_count, 1)
+            self.assertEqual(stdout.call_args.args[1], canon(result))
+            self.assertEqual(surfaces, ["cli-file", "cli-stdout"])
+            self.assertEqual((root / "shared.json").read_bytes(), canon(result))
+
+    def test_cli_report_writes_the_once_screened_bytes_and_rechecks_after_markdown(self):
+        for revoke in (False, True):
+            with self.subTest(revoke=revoke):
+                report = {"status": "completed"}
+                expected = canon(report)
+                denied = False
+                screened = []
+
+                def record(packet, **kwargs):
+                    verify_clean(packet, **kwargs)
+                    screened.append(packet["surface"])
+
+                def render(*_, **_kwargs):
+                    nonlocal denied
+                    screen_artifact("report-markdown", b"# Evidence\n", text=True)
+                    report["late_edit"] = IDENTIFIER
+                    denied = revoke
+
+                with (binding(verify=record, authorize=lambda *_: not denied),
+                      patch("qasensei_v2.cli.evidence.build_report_v2", return_value=report),
+                      patch("qasensei_v2.cli.evidence.render_markdown_v2", side_effect=render),
+                      patch("qasensei_v2.cli.write_all") as stdout):
+                    status = dispatch_v2(["report", "--format", "2", "--bundle", "fixture",
+                                          "--markdown", "fixture.md"])
+                self.assertEqual(screened, ["cli-stdout", "report-markdown"])
+                if revoke:
+                    self.assertEqual(status, 2)
+                    stdout.assert_not_called()
+                else:
+                    self.assertEqual(status, 0)
+                    self.assertEqual(stdout.call_count, 1)
+                    self.assertEqual(stdout.call_args.args[1], expected)
 
     def test_export_rechecks_originals_and_withholds_both_outputs(self):
         root_fixture = Path(__file__).resolve().parents[1] / "fixtures" / "notes-v2"
@@ -441,6 +532,14 @@ class OutboundPrivacyTests(unittest.TestCase):
                 verify_clean(packet, **kwargs)
 
             blocked = root / "blocked"
+            with binding(verify=record):
+                with self.assertRaises(QAError) as invalid:
+                    export_v2(str(bundle), str(blocked), report_out=str(root / "invalid") + os.sep)
+            self.assertEqual(invalid.exception.code, "unsafe_path")
+            self.assertEqual(surfaces, [])
+            self.assertFalse(blocked.exists())
+            self.assertFalse((root / "invalid").exists())
+
             with binding(verify=record):
                 with self.assertRaises(PrivacyRefusal):
                     export_v2(str(bundle), str(blocked), task_id=IDENTIFIER)
