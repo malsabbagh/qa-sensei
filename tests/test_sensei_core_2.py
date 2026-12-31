@@ -185,6 +185,26 @@ class RetryImpactTests(unittest.TestCase):
                 self.assertEqual(result["limitations"], ["jitter_unverified"])
                 self.assertEqual(result["runtime_owner"], "passed" if status == "passed" else "failed")
 
+    def test_retry_request_id_survives_native_evidence_sanitization(self):
+        subject = candidate(self.work / "service-only-negative", (3, 1, 3), service_before=3)
+
+        def digest_with_digit_run(value):
+            if isinstance(value, list) and len(value) == 2 and value[1] == "FinalError":
+                # The native sanitizer recognizes this synthetic 13-digit run.
+                return "0" * 13 + "a" * 51
+            return normalized_sha(value)
+
+        with patch("qasensei_v2.architecture.retry_impact.normalized_sha", side_effect=digest_with_digit_run):
+            result = self.run_pilot(subject, max_checks=3)
+
+        self.assertEqual(result["status"], "failed", result)
+        self.assertEqual(
+            [(row["check_id"], row["status"]) for row in result["observations"]],
+            [("RetryBound", "failed"), ("FinalError", "passed"), ("SuccessfulCall", "passed")],
+            result,
+        )
+        self.assertTrue(result["observations"][1]["error_preserved"], result)
+
     def test_equal_attempt_counts_discriminate_owner_and_controlled_jitter(self):
         cases = (
             ("client-jitter", (1, 1, 3), "controlled", 6, "passed", "passed", "passed"),

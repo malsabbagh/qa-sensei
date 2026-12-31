@@ -249,10 +249,13 @@ def _native_plan(oracle, subject, candidates, source_digests):
     oracle_sha = sha256_bytes(canon(oracle))
     probe = subject["probe"]
     limit = oracle["policy"]["max_total_attempts"]
+    # Digit runs in a hex digest can be redacted from the native evidence.
+    digest_letters = str.maketrans("0123456789", "ghijklmnop")
     checks = []
     for item in oracle["checks"]:
         check_id = item["id"]
-        request_id = "req-" + normalized_sha([oracle_sha, check_id])[:24]
+        request_digest = normalized_sha([oracle_sha, check_id])[:24]
+        request_id = "req-" + request_digest.translate(digest_letters)
         args = [check_id, str(limit), request_id, *source_digests]
         if check_id == "RetryJitter":
             args.append(canon(oracle["jitter"]).decode().strip())
