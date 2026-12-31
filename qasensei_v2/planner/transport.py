@@ -23,7 +23,6 @@ from urllib.parse import quote, unquote, urlsplit
 from ..common import CAP, QAError, canon_no_lf, loads_strict, normalized_sha, read_regular, sha256_bytes
 from ..api_profiles import NATIVE_API_PROFILES
 from ..outbound_privacy import PrivacyRefusal, check_model_input, current_privacy, screen_artifact
-from .attempts import reconciliation_required
 from .batches import BatchPolicy, partition_input
 from .route_boundary import current_route_boundary, validate_selected_route
 from .usage_receipts import usage_record
@@ -836,7 +835,12 @@ def call_stage_model(
                     if type(http_status) is int and 400 <= http_status < 500 and http_status != 408:
                         finish_dispatch("rejected")
                     else:
-                        raise reconciliation_required(stage, "selected_dispatch_unsettled", attempt_id=attempt_id) from None
+                        raise QAError(
+                            "The selected request may have been sent. Reconcile the original native attempt.",
+                            code="planner_reconciliation_required",
+                            details={"stage_id": stage, "attempt_id": attempt_id,
+                                     "reason": "selected_dispatch_unsettled"},
+                        ) from None
                 if isinstance(exc, PrivacyRefusal):
                     if not dispatched:
                         raise

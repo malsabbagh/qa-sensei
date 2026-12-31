@@ -54,7 +54,7 @@ def layer(attempts):
 """.encode()
 
 
-def candidate(work, attempts, service_before=None):
+def candidate(work, attempts, service_before=None, *, with_declarations=False):
     work.mkdir()
     runtime = {}
     all_wheels = {}
@@ -63,7 +63,10 @@ def candidate(work, attempts, service_before=None):
         name = "retry-" + role
         root = work / role
         initial = service_before if role == "service" and service_before is not None else count
-        pin = checkout(root, {module + ".py": layer(initial)})
+        sources = {module + ".py": layer(initial)}
+        if with_declarations:
+            sources["retry_contract.py"] = b"def checkout_read_contract():\n    return 'synthetic inventory read'\n"
+        pin = checkout(root, sources)
         base_commit = pin["commit"]
         if initial != count:
             (root / (module + ".py")).write_bytes(layer(count))

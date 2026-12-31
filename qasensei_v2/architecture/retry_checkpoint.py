@@ -6,7 +6,7 @@ from ..common import QAError, S64, canon, loads_strict, normalized_sha, sha256_b
 from ..planner.attempts import _sync_run_ancestry, planner_writer
 from ..planner.record_io import read_planner_record, write_exclusive
 from ..workspace import verify_private_native_run
-from .retry_impact import _POLICY_SHA, _REPORT, _local_path, run_retry_impact
+from .retry_impact import _POLICY_SHA, _REPORT, _Hold, _local_path, _run_prepared_impact, prepare_retry_impact
 
 _INTENT = "retry-dispatch.json"
 _OUTCOME = "retry-completion.json"
@@ -57,7 +57,7 @@ def _matches_observation(intent, outcome):
 
 
 @planner_writer
-def _execute(*, out_dir, operation_id, subject, binding, knowledge):
+def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
     intent = None
 
     def before_execute(oracle, plan_sha, oracle_sha, requests):
@@ -69,8 +69,10 @@ def _execute(*, out_dir, operation_id, subject, binding, knowledge):
         }
         _write_record(out_dir, _INTENT, intent)
 
-    outcome = run_retry_impact(subject, binding["subject_sha256"], max_checks=binding["max_checks"],
-                               knowledge=knowledge, before_execute=before_execute)
+    outcome = _run_prepared_impact(
+        subject, binding["subject_sha256"], max_checks=binding["max_checks"], knowledge=knowledge,
+        before_execute=before_execute, prepared=prepared,
+    )
     if intent is None:
         return outcome
     if not _matches_observation(intent, outcome):
@@ -103,7 +105,11 @@ def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowled
             if not _local_path(path) or root.is_relative_to(Path(path).resolve()):
                 return _hold("invalid_private_checkpoint_path")
         if not resume:
-            return _execute(out_dir=root, operation_id=operation, subject=subject, binding=binding, knowledge=knowledge)
+            if root.exists():
+                return _hold("retry_checkpoint_unavailable")
+            prepared = prepare_retry_impact(subject, subject_sha, max_checks, knowledge)
+            return _execute(out_dir=root, operation_id=operation, subject=subject, binding=binding,
+                            knowledge=knowledge, prepared=prepared)
         verify_private_native_run(root, operation)
         intent = _read_record(root, _INTENT)
         saved = _read_record(root, _OUTCOME)
@@ -112,6 +118,8 @@ def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowled
                 or not _matches_observation(intent, saved.get("observation"))):
             return _hold("retry_checkpoint_binding_mismatch")
         return saved["observation"]
+    except _Hold as exc:
+        return _hold(str(exc))
     except FileNotFoundError:
         return _hold("retry_reconciliation_required" if resume else "missing_checkpoint_parent")
     except (QAError, OSError, TypeError, ValueError, KeyError):

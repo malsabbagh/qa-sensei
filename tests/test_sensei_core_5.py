@@ -114,7 +114,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertTrue((checkpoint / "retry-dispatch.json").is_file())
         self.assertFalse((checkpoint / "retry-completion.json").exists())
         before = interest(checkpoint)
-        with patch.object(retry_checkpoint, "run_retry_impact") as execution:
+        with patch.object(retry_checkpoint, "_run_prepared_impact") as execution:
             for resume in (True, False, True):
                 result = retry_checkpoint.checkpoint_retry_impact(checkpoint, subject, pin,
                                                                  max_checks=3, resume=resume)
@@ -122,13 +122,26 @@ class CheckpointTests(unittest.TestCase):
             execution.assert_not_called()
         self.assertEqual(interest(checkpoint), before)
 
+    def test_missing_peer_and_budget_do_not_create_a_checkpoint(self):
+        subject = candidate(self.root / "preflight", (1, 1, 3))
+        checkpoint = self.root / "admission"
+        pin = sha256_bytes(canon(subject))
+        result = retry_checkpoint.checkpoint_retry_impact(checkpoint, subject, pin, max_checks=2)
+        self.assertEqual(result["reason"], "mandatory_check_budget_exhausted")
+        self.assertFalse(checkpoint.exists())
+        subject["runtime"].pop("client")
+        pin = sha256_bytes(canon(subject))
+        result = retry_checkpoint.checkpoint_retry_impact(checkpoint, subject, pin, max_checks=3)
+        self.assertEqual(result["reason"], "missing_runtime_peer")
+        self.assertFalse(checkpoint.exists())
+
     @unittest.skipUnless(os.environ.get("QA_TEST_KNOWLEDGE_PRODUCER"), "explicit installed producer unavailable")
     def test_installed_producer_cold_warm_cache_purge_and_stale_tree(self):
         producer = str(Path(os.environ["QA_TEST_KNOWLEDGE_PRODUCER"]).resolve(strict=True))
         version = subprocess.run([producer, "--version"], check=True, capture_output=True, timeout=10)
         self.assertTrue(version.stdout.strip())
 
-        subject = candidate(self.root / "feasible", (1, 1, 3), service_before=3)
+        subject = candidate(self.root / "feasible", (1, 1, 3), service_before=3, with_declarations=True)
         _, reader, roots = knowledge(subject)
         reader.update(producer="sensei-core", scope_digest=normalized_sha(reader["paths"]))
         del reader["snapshot_digest"]
@@ -141,6 +154,22 @@ class CheckpointTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
         base = [producer, "knowledge", "export", "--json", "--grant", str(producer_grant), "--roots",
                 str(checkout_map), "--cache-parent", str(cache), "--trust-domain", "qa-fixture"]
+        # Real extraction reports unresolved dynamic dispatch in the fixture
+        # implementations. Its partial result must never be accepted.
+        broad = self.root / "broad"
+        broad.mkdir(mode=0o700)
+        partial = run_command([*base, "--directory", str(broad)], 1)
+        self.assertEqual(partial["status"], "incomplete")
+        self.assertEqual(admit_snapshot(
+            (broad / partial["digest"]).read_bytes(), grant={**reader, "snapshot_digest": partial["digest"]},
+            roots=roots,
+        ).status, "incomplete")
+
+        # Issue a separate, deliberately scoped declaration-only projection.
+        # QA executes its independently pinned runtime wheels in both cases.
+        reader["paths"] = {repo: ["retry_contract.py"] for repo in roots}
+        reader["scope_digest"] = normalized_sha(reader["paths"])
+        producer_grant.write_bytes(canon(reader))
         first = run_command([*base, "--directory", str(cold)], 0)
         second = run_command([*base, "--directory", str(warm)], 0)
         self.assertEqual(first["digest"], second["digest"])
@@ -162,7 +191,7 @@ class CheckpointTests(unittest.TestCase):
         snapshot.write_bytes((warm / second["digest"]).read_bytes())
         self.assertEqual(self.cli_retry(options, checkpoint, 0, resume=True), original)
 
-        source = Path(roots["gateway"]) / "retry_gateway.py"
+        source = Path(roots["gateway"]) / "retry_contract.py"
         source.write_bytes(source.read_bytes() + b"# changed source\n")
         self.assertEqual(self.cli_retry(options, checkpoint, 2, resume=True)["status"], "stale")
         self.assertEqual(admit_snapshot(raw, grant=reader, roots=roots).status, "stale")

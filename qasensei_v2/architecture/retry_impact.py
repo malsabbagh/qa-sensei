@@ -198,43 +198,53 @@ def _native_plan(oracle, subject, candidates, source_digests):
     }
 
 
-def run_retry_impact(subject, subject_sha, *, max_checks=5, knowledge=None, before_execute=None):
+def prepare_retry_impact(subject, subject_sha, max_checks, knowledge):
+    require(sha256_bytes(canon(subject)) == subject_sha, "independent canonical subject pin required")
+    _validate_subject(subject)
+    components = {(row["repo"], CLIENT_RETRY_MODULES[role] + ".py"):
+                  (role, CLIENT_RETRY_MODULES[role] + ".invoke") for role, row in subject["runtime"].items()}
+    if knowledge is not None:
+        _check(knowledge.status == "verified", "knowledge_" + knowledge.status)
+        expected = tuple(sorted((row["repo"], row["commit"], row["tree"]) for row in subject["runtime"].values()))
+        _check(knowledge.policy_digest == _POLICY_SHA and knowledge.repositories == expected,
+               "knowledge_runtime_binding_mismatch")
+    layers = CLIENT_RETRY_POLICY["layer_order"]
+    selection = plan_test_impact(
+        CLIENT_RETRY_REQUIRED, CLIENT_RETRY_OPTIONAL, components, subject["changed"], max_checks,
+        knowledge=knowledge, mandatory_edges=zip(layers[:-1], layers[1:], strict=True),
+    )
+    _check(selection["reason"] is None, selection["reason"])
+    candidates, source_digests, staged = _runtime_inputs(subject)
+    oracle = {
+        "schema": "sensei.qa.client-retry-frozen/1.0", "policy": CLIENT_RETRY_POLICY,
+        "subject_sha256": subject_sha, "source_sha256": source_digests,
+        "knowledge_sha256": knowledge.digest if knowledge else None,
+        "knowledge_grant_sha256": knowledge.grant_digest if knowledge else None,
+        "selection_sha256": normalized_sha(selection),
+        "runtime_vector_sha256": normalized_sha([
+            (role, subject["runtime"][role]["commit"], subject["runtime"][role]["tree"])
+            for role in CLIENT_RETRY_MODULES
+        ]),
+        "checks": [{"id": check_id, "required": check_id in CLIENT_RETRY_REQUIRED,
+                    "expected": {"satisfied": True}, "comparator": "exact_json"}
+                   for check_id in selection["selected"]],
+    }
+    plan = _native_plan(oracle, subject, candidates, source_digests)
+    return selection, candidates, source_digests, staged, oracle, plan
+
+
+def run_retry_impact(subject, subject_sha, *, max_checks=5, knowledge=None):
     """Run an explicitly pinned client-owner pilot through the native installed profile."""
+    return _run_prepared_impact(subject, subject_sha, max_checks=max_checks, knowledge=knowledge)
+
+
+def _run_prepared_impact(subject, subject_sha, *, max_checks, knowledge, before_execute=None, prepared=None):
     result = {"schema": _REPORT, "status": "incomplete", "observations": []}
     try:
-        require(sha256_bytes(canon(subject)) == subject_sha, "independent canonical subject pin required")
-        _validate_subject(subject)
-        components = {(row["repo"], CLIENT_RETRY_MODULES[role] + ".py"):
-                      (role, CLIENT_RETRY_MODULES[role] + ".invoke") for role, row in subject["runtime"].items()}
-        if knowledge is not None:
-            _check(knowledge.status == "verified", "knowledge_" + knowledge.status)
-            expected = tuple(sorted((row["repo"], row["commit"], row["tree"]) for row in subject["runtime"].values()))
-            _check(knowledge.policy_digest == _POLICY_SHA and knowledge.repositories == expected,
-                   "knowledge_runtime_binding_mismatch")
-        layers = CLIENT_RETRY_POLICY["layer_order"]
-        selection = plan_test_impact(
-            CLIENT_RETRY_REQUIRED, CLIENT_RETRY_OPTIONAL, components, subject["changed"], max_checks,
-            knowledge=knowledge, mandatory_edges=zip(layers[:-1], layers[1:], strict=True),
+        selection, candidates, source_digests, staged, oracle, plan = (
+            prepared if prepared is not None else prepare_retry_impact(subject, subject_sha, max_checks, knowledge)
         )
         result["selection"] = selection
-        _check(selection["reason"] is None, selection["reason"])
-
-        candidates, source_digests, staged = _runtime_inputs(subject)
-        oracle = {
-            "schema": "sensei.qa.client-retry-frozen/1.0", "policy": CLIENT_RETRY_POLICY,
-            "subject_sha256": subject_sha, "source_sha256": source_digests,
-            "knowledge_sha256": knowledge.digest if knowledge else None,
-            "knowledge_grant_sha256": knowledge.grant_digest if knowledge else None,
-            "selection_sha256": normalized_sha(selection),
-            "runtime_vector_sha256": normalized_sha([
-                (role, subject["runtime"][role]["commit"], subject["runtime"][role]["tree"])
-                for role in CLIENT_RETRY_MODULES
-            ]),
-            "checks": [{"id": check_id, "required": check_id in CLIENT_RETRY_REQUIRED,
-                        "expected": {"satisfied": True}, "comparator": "exact_json"}
-                       for check_id in selection["selected"]],
-        }
-        plan = _native_plan(oracle, subject, candidates, source_digests)
         observations, native = collect_redacted_checks(
             plan, oracle, _check_receipt, staged=staged,
             before_execute=(
