@@ -67,15 +67,19 @@ def reconcile_usage(records, *, rates=None):
             basis = record["unit_basis"]
             if basis not in ("measured", "estimated", "unavailable"):
                 raise QAError("invalid usage basis", code="invalid_usage")
+            if any(count is not None and (type(count) is not int or not 0 <= count <= 10**12)
+                   for count in units.values()):
+                raise QAError("invalid usage count", code="invalid_usage")
+            if basis == "unavailable":
+                cost_unknown = True
+                continue
             rate = rates.get((record["provider"], record["model"]))
             if rate is not None:
                 if not isinstance(rate.get("version"), str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", rate["version"]):
                     raise QAError("invalid decimal price version", code="invalid_usage")
                 rate_versions.add(rate["version"])
+            bucket = totals[basis]
             for unit, count in units.items():
-                if count is not None and (type(count) is not int or not 0 <= count <= 10**12):
-                    raise QAError("invalid usage count", code="invalid_usage")
-                bucket = totals[basis if basis != "unavailable" else "measured"]
                 bucket[unit] = None if count is None or bucket[unit] is None else bucket[unit] + count
             for base, subset, flag in (("input", "cached_input", "cached_in_input"),
                                         ("output", "reasoning", "reasoning_in_output")):

@@ -102,6 +102,22 @@ class RouteBoundaryTests(unittest.TestCase):
             self.assertEqual(refused.exception.details["reason"], "invalid_attempt_record")
             self.assertEqual(len(sent), baseline_sends)
 
+    def test_completed_attempt_rejects_a_stale_record_checksum(self):
+        with workspace() as root, http_sink(plan_response()), route_boundary(agree, grant_sha256=GRANT):
+            run = root / "record-checksum"
+            output = _run(run, None)
+            self.assertEqual(output["manifest"]["status"], "completed")
+            attempt_path, complete = latest_attempt(run, "acceptance")
+            self.assertEqual(complete["status"], "completed")
+            # Keep the valid route pin and original checksum. The changed attempt
+            # identifier still has a valid type and shape.
+            changed = {**complete, "attempt_id": complete["attempt_id"] + "-changed"}
+            attempt_path.write_bytes(canon(changed))
+            with self.assertRaises(QAError) as refused:
+                latest_attempt(run, "acceptance")
+            self.assertEqual(refused.exception.code, "planner_reconciliation_required")
+            self.assertEqual(refused.exception.details["reason"], "invalid_attempt_record")
+
     def test_compatibility_only_resolution_skips_native_credential_lookup(self):
         config = {"schema": _planner_config()["schema"],
                   "default_route": {"provider": "openai", "model": "gpt-5"}}
@@ -170,7 +186,7 @@ class RouteBoundaryTests(unittest.TestCase):
             self.assertFalse((root / "drift").exists())
             self.assertEqual(sent, [])
 
-    def test_unknown_send_remains_with_original_attempt_and_unconsumed_is_safe(self):
+    def test_unknown_send_and_unusable_response_hold_the_original_attempt(self):
         with workspace() as root, route_boundary(agree, grant_sha256=GRANT):
             with patch.object(transport.urllib.request, "build_opener") as opener:
                 opener.return_value.open.side_effect = TimeoutError()
@@ -185,10 +201,19 @@ class RouteBoundaryTests(unittest.TestCase):
                     _run(root / "lost", None, resume=True)
                 self.assertEqual(replay.exception.code, "planner_reconciliation_required")
                 self.assertEqual(opener.return_value.open.call_count, 1)
+                self.assertEqual(receipts(root / "lost"), [intent])
 
+            run = root / "unusable"
             with http_sink(lambda _: ollama("invalid-json")) as attempts:
-                result = _run(root / "unusable", None)
+                result = _run(run, None)
                 self.assertEqual(result["manifest"]["status"], "hold")
+                self.assertEqual(len(attempts), 1)
+                unusable, = receipts(run)
+                self.assertEqual(unusable["usage_record"]["outcome"], "acknowledged")
+                replay = _run(run, None, resume=True)
+                self.assertEqual(replay["manifest"]["status"], "hold")
+                self.assertEqual(replay["manifest"]["total_model_calls"], 0)
+                self.assertEqual(receipts(run), [unusable])
                 self.assertEqual(len(attempts), 1)
 
     def test_http_auth_rejection_consumes_one_attempt_with_unknown_cost(self):
@@ -288,6 +313,34 @@ class RouteBoundaryTests(unittest.TestCase):
                 self.assertEqual(failed["manifest"]["total_model_calls"], 0)
                 original, = receipts(root / "failed")
                 self.assertEqual(original["usage_record"]["outcome"], "not_sent")
+
+    def test_unavailable_usage_preserves_known_units_and_leaves_cost_unknown(self):
+        def record(label, usage):
+            return usage_record(subject={}, operation="fixture", stage="acceptance", attempt=label,
+                                request=label, route={"provider": "fixture", "model": "demo"},
+                                usage=usage, outcome="acknowledged")
+
+        measured = record("measured", {
+            "input_tokens": 12, "output_tokens": 3, "cached_input_tokens": 0, "reasoning_tokens": 0,
+        })
+        estimated = record("estimated", {
+            "input_tokens": 4, "output_tokens": 1, "cached_input_tokens": 0,
+            "reasoning_tokens": 0, "unit_basis": "estimated",
+        })
+        unavailable = record("unavailable", {})
+        self.assertEqual(unavailable["unit_basis"], "unavailable")
+        rates = {("fixture", measured["model"]): {
+            "version": "fixture-v1", "input": "0", "output": "0",
+            "cached_input": "0", "reasoning": "0",
+        }}
+        for missing in (unavailable, {**unavailable, "units": {"input": 99}}):
+            with self.subTest(unavailable_units=missing["units"]):
+                result = reconcile_usage([measured, estimated, missing, missing], rates=rates)
+                self.assertEqual((result["confirmed"], result["unsettled"]), (3, 0))
+                self.assertEqual(result["measured_units"], measured["units"])
+                self.assertEqual(result["estimated_units"], estimated["units"])
+                self.assertIsNone(result["estimated_cost_usd"])
+                self.assertEqual(result["rate_versions"], ["fixture-v1"])
 
     def test_decimal_overlap_and_distinct_paid_attempt(self):
         def record(request, attempt):
