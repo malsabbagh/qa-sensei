@@ -1,11 +1,14 @@
 """Synthetic route compatibility through the native QA planner and ledger."""
 
 from contextlib import contextmanager
+from http.client import HTTPResponse
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -19,7 +22,7 @@ from qasensei_v2.planner.routing import resolve_stage_route
 from qasensei_v2.planner.usage_receipts import reconcile_usage, usage_record
 from test_planner_attempt_recovery import _run
 from test_planner_stage_manifests_profiles import _fake_transport, _planner_config
-from test_sensei_core_3 import binding as privacy_binding, http_sink, ollama
+from test_sensei_core_3 import binding as privacy_binding, http_sink, ollama, verify_clean
 
 GRANT = normalized_sha("synthetic QA route grant")
 
@@ -48,6 +51,17 @@ def workspace():
 
 def receipts(root):
     return [json.loads(path.read_bytes()) for path in sorted(root.glob("stages/*/attempts/*.json"))]
+
+
+def http_response(wire):
+    reply = HTTPResponse(SimpleNamespace(makefile=lambda *_: BytesIO(wire)))
+    reply.begin()
+    return reply
+
+
+def http_reply(body, *, declared_size=None):
+    size = len(body) if declared_size is None else declared_size
+    return http_response(f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n".encode() + body)
 
 
 class RouteBoundaryTests(unittest.TestCase):
@@ -215,6 +229,80 @@ class RouteBoundaryTests(unittest.TestCase):
                 self.assertEqual(replay["manifest"]["total_model_calls"], 0)
                 self.assertEqual(receipts(run), [unusable])
                 self.assertEqual(len(attempts), 1)
+
+    def test_complete_http_response_with_unusable_envelope_retains_acknowledgment(self):
+        cases = (
+            ("invalid-json", b'{"response":', "invalid_json"),
+            ("invalid-shape", canon({"unexpected": "synthetic-unused-wire"}), "invalid_provider_response"),
+        )
+        with workspace() as root, route_boundary(agree, grant_sha256=GRANT):
+            for label, raw, code in cases:
+                with self.subTest(label=label), patch.object(transport.urllib.request, "build_opener") as opener:
+                    opened = opener.return_value.open
+                    opened.side_effect = lambda *_args, **_kwargs: http_reply(raw)
+                    run = root / label
+                    result = _run(run, None)
+                    self.assertEqual(result["manifest"]["status"], "hold")
+                    self.assertEqual(result["manifest"]["total_model_calls"], 1)
+                    record, = receipts(run)
+                    self.assertEqual(record["status"], "completed")
+                    self.assertEqual(record["artifact"]["route"]["execution"]["finish_reasons"], [code])
+                    self.assertIsNone(record["artifact"]["payload"])
+                    usage = record["usage_record"]
+                    self.assertEqual((usage["outcome"], usage["unit_basis"], usage["units"]),
+                                     ("acknowledged", "unavailable", {}))
+                    totals = reconcile_usage([usage, usage])
+                    self.assertEqual((totals["confirmed"], totals["unsettled"]), (1, 0))
+                    self.assertIsNone(totals["estimated_cost_usd"])
+                    with self.assertRaises(QAError) as replay:
+                        _run(run, None, resume=True)
+                    self.assertEqual(replay.exception.code, "incomplete_stage_requires_review")
+                    self.assertEqual(receipts(run), [record])
+                    opened.assert_called_once()
+
+    def test_withheld_envelope_retains_http_acknowledgment_without_usage(self):
+        def refuse_envelope(packet, **policy):
+            if packet["surface"] == "provider-envelope":
+                raise ValueError("synthetic-restricted-envelope")
+            verify_clean(packet, **policy)
+
+        with (workspace() as root, route_boundary(agree, grant_sha256=GRANT),
+              privacy_binding(verify=refuse_envelope), http_sink(lambda _: ollama("synthetic-restricted-envelope"))
+              as sent):
+            result = _run(root / "withheld", None)
+            record, = receipts(root / "withheld")
+        self.assertEqual(result["manifest"]["status"], "hold")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(result["manifest"]["total_model_calls"], 1)
+        self.assertEqual(record["artifact"]["hold_reasons"], ["outbound_privacy_refused: provider response withheld"])
+        self.assertEqual(record["usage_record"]["outcome"], "acknowledged")
+        self.assertEqual(record["usage_record"]["units"], {})
+        self.assertIsNone(record["artifact"]["payload"])
+        self.assertNotIn("synthetic-restricted-envelope", json.dumps(record))
+
+    def test_truncated_http_response_keeps_original_intent_unsettled(self):
+        body = canon(ollama("invalid-json"))
+        replies = {
+            "content-length": lambda: http_reply(body, declared_size=len(body) + 5),
+            "chunked": lambda: http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{}"),
+        }
+        with workspace() as root, route_boundary(agree, grant_sha256=GRANT):
+            for label, reply in replies.items():
+                with self.subTest(label=label), patch.object(transport.urllib.request, "build_opener") as opener:
+                    opened = opener.return_value.open
+                    opened.side_effect = lambda *_args, **_kwargs: reply()
+                    run = root / label
+                    with self.assertRaises(QAError) as held:
+                        _run(run, None)
+                    self.assertEqual(held.exception.details["reason"], "selected_dispatch_unsettled")
+                    intent, = receipts(run)
+                    self.assertEqual(intent["status"], "dispatch_intent")
+                    self.assertNotIn("usage_record", intent)
+                    with self.assertRaises(QAError) as replay:
+                        _run(run, None, resume=True)
+                    self.assertEqual(replay.exception.code, "planner_reconciliation_required")
+                    self.assertEqual(receipts(run), [intent])
+                    opened.assert_called_once()
 
     def test_http_auth_rejection_consumes_one_attempt_with_unknown_cost(self):
         with workspace() as root, route_boundary(agree, grant_sha256=GRANT):
