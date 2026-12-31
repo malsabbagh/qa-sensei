@@ -6,11 +6,17 @@ from ..common import QAError, S64, canon, loads_strict, normalized_sha, sha256_b
 from ..planner.attempts import _sync_run_ancestry, planner_writer
 from ..planner.record_io import read_planner_record, write_exclusive
 from ..workspace import verify_private_native_run
-from .retry_impact import _POLICY_SHA, _REPORT, _Hold, _local_path, _run_prepared_impact, prepare_retry_impact
+from .retry_impact import (
+    _POLICY_SHA, _REPORT, _RUNTIME_CHANGED, _Hold, _local_path, _run_prepared_impact, prepare_retry_impact,
+)
 
 _INTENT = "retry-dispatch.json"
 _OUTCOME = "retry-completion.json"
 _SCHEMA = "sensei.qa.retry-checkpoint/1"
+
+
+class _IntentWriteError(Exception):
+    """Stop the native runner when the original intent cannot be confirmed durable."""
 
 
 def _hold(reason, *, error=None):
@@ -49,8 +55,33 @@ def _write_record(root, name, record):
     _sync_run_ancestry(root, root)
 
 
+def _intent_write_failure_reason(root, operation_id):
+    try:
+        try:
+            read_planner_record(root / _INTENT, root=root)
+        except FileNotFoundError:
+            # The missing record must belong to the still-original locked run.
+            verify_private_native_run(root, operation_id)
+            return "retry_checkpoint_unavailable"
+    except (QAError, OSError):
+        pass
+    return "retry_reconciliation_required"
+
+
+def _matches_intent_receipt(intent, outcome):
+    digest_fields = ("native_receipt_sha256", "native_plan_sha256", "frozen_oracle_sha256")
+    return (isinstance(outcome, dict) and outcome.get("schema") == _REPORT
+            and all(isinstance(outcome.get(key), str) and S64.fullmatch(outcome[key]) for key in digest_fields)
+            and outcome.get("native_plan_sha256") == intent.get("native_plan_sha256")
+            and outcome.get("frozen_oracle_sha256") == intent.get("frozen_oracle_sha256")
+            and outcome.get("subject_sha256") == intent["binding"]["subject_sha256"]
+            and outcome.get("policy_digest") == intent["binding"]["policy_digest"]
+            and isinstance(outcome.get("selection"), dict)
+            and normalized_sha(outcome["selection"]) == intent.get("selection_sha256"))
+
+
 def _matches_observation(intent, outcome):
-    if not isinstance(outcome, dict) or outcome.get("schema") != _REPORT:
+    if not _matches_intent_receipt(intent, outcome):
         return False
     status = outcome.get("status")
     if status == "incomplete":
@@ -60,14 +91,7 @@ def _matches_observation(intent, outcome):
         if (outcome.get("reason") != "missing_required_observation"
                 or not isinstance(observations, list) or not observations):
             return False
-    return (status in ("passed", "failed", "incomplete")
-            and isinstance(outcome.get("native_receipt_sha256"), str)
-            and S64.fullmatch(outcome["native_receipt_sha256"])
-            and outcome.get("native_plan_sha256") == intent.get("native_plan_sha256")
-            and outcome.get("frozen_oracle_sha256") == intent.get("frozen_oracle_sha256")
-            and outcome.get("subject_sha256") == intent["binding"]["subject_sha256"]
-            and outcome.get("policy_digest") == intent["binding"]["policy_digest"]
-            and normalized_sha(outcome.get("selection")) == intent.get("selection_sha256"))
+    return status in ("passed", "failed", "incomplete")
 
 
 @planner_writer
@@ -79,18 +103,24 @@ def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
 
     def before_execute(oracle, plan_sha, oracle_sha, requests):
         nonlocal intent
-        intent = {
+        record = {
             "schema": _SCHEMA, "kind": "dispatch_intent", "binding": binding,
             "selection_sha256": oracle["selection_sha256"], "runtime_vector_sha256": oracle["runtime_vector_sha256"],
             "frozen_oracle_sha256": oracle_sha, "native_plan_sha256": plan_sha, "request_sha256": requests,
         }
-        _write_record(out_dir, _INTENT, intent)
+        try:
+            _write_record(out_dir, _INTENT, record)
+        except (QAError, OSError, TypeError, ValueError, KeyError) as exc:
+            raise _IntentWriteError from exc
+        intent = record
 
     try:
         outcome = _run_prepared_impact(
             subject, binding["subject_sha256"], max_checks=binding["max_checks"], knowledge=knowledge,
             before_execute=before_execute, prepared=prepared,
         )
+    except _IntentWriteError as exc:
+        return _hold(_intent_write_failure_reason(out_dir, operation_id), error=exc.__cause__)
     except (QAError, OSError, TypeError, ValueError, KeyError) as exc:
         if intent is None:
             raise
@@ -98,7 +128,11 @@ def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
     if intent is None:
         return outcome
     if not _matches_observation(intent, outcome):
-        return _hold("retry_reconciliation_required")
+        held = _hold("retry_reconciliation_required")
+        if (_matches_intent_receipt(intent, outcome) and outcome.get("status") == "incomplete"
+                and outcome.get("reason") == _RUNTIME_CHANGED):
+            held["native_receipt_sha256"] = outcome["native_receipt_sha256"]
+        return held
     try:
         _write_record(out_dir, _OUTCOME, {
             "schema": _SCHEMA, "kind": "completed", "intent_sha256": sha256_bytes(_record_bytes(intent)),

@@ -25,6 +25,7 @@ from .retry import (
 _POLICY_SHA = normalized_sha(CLIENT_RETRY_POLICY)
 _SUBJECT = "sensei.qa.client-retry-subject/1.0"
 _REPORT = "sensei.qa.client-retry-observations/1.0"
+_RUNTIME_CHANGED = "runtime_changed_during_execution"
 _PROBE = "qa_retry_impact_probe"
 
 
@@ -332,11 +333,19 @@ def _run_prepared_impact(subject, subject_sha, *, max_checks, knowledge, before_
                 lambda plan_sha, oracle_sha, requests: before_execute(oracle, plan_sha, oracle_sha, requests)
             ) if before_execute is not None else None,
         )
-        _check(_runtime_inputs(subject)[:2] == (candidates, source_digests), "runtime_changed_during_execution")
     except _Hold as exc:
         return {**result, "reason": str(exc)}
     except (QAError, ValueError, TypeError, OSError):
         return {**result, "reason": "invalid_or_unavailable_pinned_input"}
+    native_evidence = {"policy_digest": _POLICY_SHA, "subject_sha256": subject_sha, **native}
+    try:
+        unchanged = _runtime_inputs(subject)[:2] == (candidates, source_digests)
+    except (_Hold, QAError, ValueError, TypeError, KeyError, OSError):
+        unchanged = False
+    if not unchanged:
+        # Keep the receipt identity for reconciliation, without promoting the collected rows.
+        return {**result, **{key: value for key, value in native_evidence.items() if _sha(value)},
+                "reason": _RUNTIME_CHANGED}
     required = [row for row in observations if row["required"]]
     owner = next((row.get("retry_owner") for row in observations if row["check_id"] == "RetryBound"), None)
     if owner == "failed" or any(row["status"] == "failed" for row in observations):
@@ -347,7 +356,7 @@ def _run_prepared_impact(subject, subject_sha, *, max_checks, knowledge, before_
         status, reason = "passed", None
     jitter = next((row["status"] for row in observations if row["check_id"] == "RetryJitter"), None)
     return {**result, "status": status, "reason": reason, "observations": observations,
-            "policy_digest": _POLICY_SHA, "subject_sha256": subject_sha, **native,
+            **native_evidence,
             "candidate_wheel_sha256": subject["runtime"]["service"]["receipt"]["output_sha256"],
             "candidate_receipt_sha256": normalized_sha(subject["runtime"]["service"]["receipt"]),
             "runtime_receipt_sha256": {role: normalized_sha(row["receipt"])
