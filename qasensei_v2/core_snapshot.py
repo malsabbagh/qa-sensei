@@ -42,6 +42,8 @@ class SnapshotAdmission:
     repositories: tuple = ()
     observed: tuple = ()
     omissions: int = 0
+    scope_digest: str | None = None
+    grant_digest: str | None = None
 
     def summary(self):
         result = {"status": self.status, "reason": self.reason}
@@ -256,6 +258,7 @@ def admit_snapshot(raw: bytes, *, grant: dict, roots: dict) -> SnapshotAdmission
             doc["digest"], doc["policy_digest"],
             tuple((row["id"], row["commit"], row["tree"]) for row in pins.values()),
             tuple(fact for fact in facts if fact["kind"] in _OBSERVED), omissions,
+            doc["scope_digest"], _digest_without(grant, ""),
         )
     except _Refusal as exc:
         return SnapshotAdmission(exc.status, exc.reason)

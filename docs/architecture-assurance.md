@@ -314,3 +314,34 @@ check and a nonretryable error check use remaining slots. Budget below three,
 absent peers and stale pins hold execution. The command exits 0 for
 passed, 1 for a witnessed mismatch and 2 for incomplete evidence. The
 count and propagation probes leave ownership and jitter unverified.
+
+### Durable local retry replay
+
+Add `--checkpoint-dir /absolute/new-run-directory` to retain the private QA
+intent and terminal observation. Before starting the installed test runner,
+QA records the role, subject, policy, selection, repository vector, sanitized
+probe arguments and native plan and oracle digests. When knowledge is selected,
+the same record binds the snapshot and current scope and grant digests. The
+native workspace v1 schema stays closed. These private records contain no
+source, prompts, credentials or external database references.
+
+Repeat the original command with `--checkpoint-dir` and `--resume` to emit the
+same terminal observation to stdout. Supply the original subject, selection
+limit and any snapshot, grant and pin inputs. A missing or altered required
+record holds. Restore the original immutable bytes to the original directory
+to replay a completed run. An intent without a verified terminal observation
+requires native reconciliation. A copied checkpoint cannot act as the writer.
+Keep the original directory and its records until reconciliation is complete.
+
+Delete only disposable index data when purging the producer cache. A retained
+verified exchange remains readable after cache removal. Use a new run without
+the knowledge options to roll back to standalone behavior. The pilot leaves
+retry ownership and jitter unverified. Hosted routes, provider billing,
+and other operating systems require independent qualification.
+
+Public tests use an offline fixture projection. To test a compatible local
+producer as well, set `QA_TEST_KNOWLEDGE_PRODUCER` to its explicitly installed
+absolute CLI path when running `test_sensei_core_5.py`. The optional tests
+exercise cold and warm export, cache removal, stale source, and a read-only
+workspace v1 checkpoint comparison. QA requires no producer on its default
+installation path.

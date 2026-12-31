@@ -286,7 +286,7 @@ def verify(path, index_sha, frozen_sha, vector, stage):
     return rebuilt
 
 
-def collect_redacted_checks(plan, oracle, observe, *, staged):
+def collect_redacted_checks(plan, oracle, observe, *, staged, before_execute=None):
     """Run a native plan and project only validated observations and binding hashes."""
     from tempfile import TemporaryDirectory
 
@@ -308,6 +308,9 @@ def collect_redacted_checks(plan, oracle, observe, *, staged):
         plan_file = root / "plan.json"
         write_exclusive(plan_file, raw)
         _validate_and_extract_config(plan, str(bundle))
+        if before_execute is not None:
+            before_execute(plan_sha, plan["oracle_sha256"],
+                           [digest(check["actions"]) for check in plan["checks"]])
         receipt, _ = evidence.run_v2_plan(str(plan_file), plan_sha, str(bundle))
         receipt_sha = sha256_bytes(read_regular(bundle / "receipt.json"))
         consistent = (

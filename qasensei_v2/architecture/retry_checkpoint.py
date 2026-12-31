@@ -1,0 +1,118 @@
+"""Private QA retry intent and terminal replay on the native writer boundary."""
+
+from pathlib import Path
+
+from ..common import QAError, S64, canon, loads_strict, normalized_sha, sha256_bytes
+from ..planner.attempts import _sync_run_ancestry, planner_writer
+from ..planner.record_io import read_planner_record, write_exclusive
+from ..workspace import verify_private_native_run
+from .retry_impact import _POLICY_SHA, _REPORT, _local_path, run_retry_impact
+
+_INTENT = "retry-dispatch.json"
+_OUTCOME = "retry-completion.json"
+_SCHEMA = "sensei.qa.retry-checkpoint/1"
+
+
+def _hold(reason):
+    return {"schema": _REPORT, "status": "incomplete", "reason": reason, "observations": []}
+
+
+def _binding(subject_sha, max_checks, knowledge):
+    return {"role": "qa", "subject_sha256": subject_sha, "policy_digest": _POLICY_SHA, "max_checks": max_checks,
+            "snapshot_sha256": knowledge.digest if knowledge else None,
+            "scope_digest": knowledge.scope_digest if knowledge else None,
+            "grant_sha256": knowledge.grant_digest if knowledge else None}
+
+
+def _record_bytes(record):
+    return canon({**record, "record_sha256": normalized_sha(record)})
+
+
+def _read_record(root, name):
+    data = read_planner_record(root / name, root=root)
+    record = loads_strict(data)
+    if not isinstance(record, dict):
+        raise QAError("invalid private retry record", code="invalid_retry_checkpoint")
+    expected = _record_bytes({k: v for k, v in record.items() if k != "record_sha256"})
+    if data != expected or record.get("schema") != _SCHEMA:
+        raise QAError("invalid private retry record", code="invalid_retry_checkpoint")
+    return record
+
+
+def _write_record(root, name, record):
+    write_exclusive(root / name, _record_bytes(record), root=root)
+    _sync_run_ancestry(root, root)
+
+
+def _matches_observation(intent, outcome):
+    return (isinstance(outcome, dict) and outcome.get("schema") == _REPORT
+            and outcome.get("status") in ("passed", "failed", "incomplete")
+            and isinstance(outcome.get("native_receipt_sha256"), str)
+            and S64.fullmatch(outcome["native_receipt_sha256"])
+            and outcome.get("native_plan_sha256") == intent.get("native_plan_sha256")
+            and outcome.get("frozen_oracle_sha256") == intent.get("frozen_oracle_sha256")
+            and outcome.get("subject_sha256") == intent["binding"]["subject_sha256"]
+            and outcome.get("policy_digest") == intent["binding"]["policy_digest"]
+            and normalized_sha(outcome.get("selection")) == intent.get("selection_sha256"))
+
+
+@planner_writer
+def _execute(*, out_dir, operation_id, subject, binding, knowledge):
+    intent = None
+
+    def before_execute(oracle, plan_sha, oracle_sha, requests):
+        nonlocal intent
+        intent = {
+            "schema": _SCHEMA, "kind": "dispatch_intent", "binding": binding,
+            "selection_sha256": oracle["selection_sha256"], "runtime_vector_sha256": oracle["runtime_vector_sha256"],
+            "frozen_oracle_sha256": oracle_sha, "native_plan_sha256": plan_sha, "request_sha256": requests,
+        }
+        _write_record(out_dir, _INTENT, intent)
+
+    outcome = run_retry_impact(subject, binding["subject_sha256"], max_checks=binding["max_checks"],
+                               knowledge=knowledge, before_execute=before_execute)
+    if intent is None:
+        return outcome
+    if not _matches_observation(intent, outcome):
+        return _hold("retry_reconciliation_required")
+    _write_record(out_dir, _OUTCOME, {
+        "schema": _SCHEMA, "kind": "completed", "intent_sha256": sha256_bytes(_record_bytes(intent)),
+        "observation": outcome,
+    })
+    return outcome
+
+
+def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowledge=None, resume=False):
+    """Start a new verification or read its original terminal checkpoint without dispatch."""
+    try:
+        if sha256_bytes(canon(subject)) != subject_sha:
+            return _hold("missing_or_stale_subject")
+        if knowledge is not None and (knowledge.status != "verified" or not knowledge.grant_digest):
+            return _hold("knowledge_" + knowledge.status if knowledge.status != "verified" else "missing_grant")
+        binding = _binding(subject_sha, max_checks, knowledge)
+        operation = "retry-" + normalized_sha(binding)
+        given = Path(root)
+        if given.is_symlink():
+            return _hold("invalid_private_checkpoint_path")
+        root = given.parent.resolve() / given.name
+        runtime = subject.get("runtime") or {}
+        if not isinstance(runtime, dict):
+            return _hold("invalid_private_checkpoint_path")
+        for row in runtime.values():
+            path = row.get("root") if isinstance(row, dict) else None
+            if not _local_path(path) or root.is_relative_to(Path(path).resolve()):
+                return _hold("invalid_private_checkpoint_path")
+        if not resume:
+            return _execute(out_dir=root, operation_id=operation, subject=subject, binding=binding, knowledge=knowledge)
+        verify_private_native_run(root, operation)
+        intent = _read_record(root, _INTENT)
+        saved = _read_record(root, _OUTCOME)
+        if (intent.get("kind") != "dispatch_intent" or intent.get("binding") != binding
+                or saved.get("kind") != "completed" or saved.get("intent_sha256") != sha256_bytes(canon(intent))
+                or not _matches_observation(intent, saved.get("observation"))):
+            return _hold("retry_checkpoint_binding_mismatch")
+        return saved["observation"]
+    except FileNotFoundError:
+        return _hold("retry_reconciliation_required" if resume else "missing_checkpoint_parent")
+    except (QAError, OSError, TypeError, ValueError, KeyError):
+        return _hold("retry_checkpoint_unavailable")

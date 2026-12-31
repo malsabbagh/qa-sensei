@@ -58,6 +58,8 @@ def dispatch(argv, parser_class):
             sub.add_argument("--subject", required=True)
             sub.add_argument("--subject-sha256", required=True)
             sub.add_argument("--max-checks", type=int, default=5)
+            sub.add_argument("--checkpoint-dir", type=Path)
+            sub.add_argument("--resume", action="store_true")
             sub.add_argument("--out", type=Path)
         if op == "retry-run":
             sub.add_argument("--rule-id")
@@ -94,6 +96,8 @@ def dispatch(argv, parser_class):
 def _retry_impact(args):
     from .retry_impact import run_retry_impact
 
+    require(not args.resume or (args.checkpoint_dir is not None and args.out is None),
+            "retry resume requires checkpoint-dir and emits to stdout")
     try:
         subject = pinned(args.subject, args.subject_sha256)
     except (QAError, OSError):
@@ -108,8 +112,13 @@ def _retry_impact(args):
             isinstance(row, dict) and isinstance(row.get("root"), str)
             and not output.is_relative_to(Path(row["root"]).resolve()) for row in rows.values()
         ), "observation output must be outside runtime source")
-    result = run_retry_impact(subject, args.subject_sha256, max_checks=args.max_checks,
-                              knowledge=getattr(args, "knowledge", None))
+    options = {"max_checks": args.max_checks, "knowledge": getattr(args, "knowledge", None)}
+    if args.checkpoint_dir is None:
+        result = run_retry_impact(subject, args.subject_sha256, **options)
+    else:
+        from .retry_checkpoint import checkpoint_retry_impact
+        result = checkpoint_retry_impact(args.checkpoint_dir, subject, args.subject_sha256, resume=args.resume,
+                                         **options)
     if args.out is not None:
         write_exclusive(args.out, canon(result))
     emit(result)

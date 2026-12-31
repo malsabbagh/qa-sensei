@@ -198,7 +198,7 @@ def _native_plan(oracle, subject, candidates, source_digests):
     }
 
 
-def run_retry_impact(subject, subject_sha, *, max_checks=5, knowledge=None):
+def run_retry_impact(subject, subject_sha, *, max_checks=5, knowledge=None, before_execute=None):
     """Run an explicitly pinned client-owner pilot through the native installed profile."""
     result = {"schema": _REPORT, "status": "incomplete", "observations": []}
     try:
@@ -224,12 +224,23 @@ def run_retry_impact(subject, subject_sha, *, max_checks=5, knowledge=None):
             "schema": "sensei.qa.client-retry-frozen/1.0", "policy": CLIENT_RETRY_POLICY,
             "subject_sha256": subject_sha, "source_sha256": source_digests,
             "knowledge_sha256": knowledge.digest if knowledge else None,
+            "knowledge_grant_sha256": knowledge.grant_digest if knowledge else None,
+            "selection_sha256": normalized_sha(selection),
+            "runtime_vector_sha256": normalized_sha([
+                (role, subject["runtime"][role]["commit"], subject["runtime"][role]["tree"])
+                for role in CLIENT_RETRY_MODULES
+            ]),
             "checks": [{"id": check_id, "required": check_id in CLIENT_RETRY_REQUIRED,
                         "expected": {"satisfied": True}, "comparator": "exact_json"}
                        for check_id in selection["selected"]],
         }
         plan = _native_plan(oracle, subject, candidates, source_digests)
-        observations, native = collect_redacted_checks(plan, oracle, _check_receipt, staged=staged)
+        observations, native = collect_redacted_checks(
+            plan, oracle, _check_receipt, staged=staged,
+            before_execute=(
+                lambda plan_sha, oracle_sha, requests: before_execute(oracle, plan_sha, oracle_sha, requests)
+            ) if before_execute is not None else None,
+        )
         _check(_runtime_inputs(subject)[:2] == (candidates, source_digests), "runtime_changed_during_execution")
     except _Hold as exc:
         return {**result, "reason": str(exc)}
