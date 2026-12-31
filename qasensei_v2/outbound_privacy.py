@@ -174,7 +174,7 @@ def check_model_input(packet):
 
 
 def screen_artifact(kind, data: bytes, *, text=False, destination="qa-shared-artifact"):
-    """Check the exact already-rendered bytes without rewriting native evidence."""
+    """Check rendered evidence. The verifier sees a string for text, JSON for other surfaces."""
     privacy = current_privacy()
     if privacy is None:
         return

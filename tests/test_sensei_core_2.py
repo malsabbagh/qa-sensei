@@ -42,19 +42,21 @@ def write_wheel(path, name, module, source, *, probe=False):
             wheel.writestr(zipfile.ZipInfo(filename), data)
 
 
-def layer(attempts):
-    return f"""def invoke(call, sleep):
+def layer(attempts, *, jitter=None):
+    signature = "call, sleep" if jitter is None else "call, sleep, *, randbelow=lambda bound: 0"
+    delay = "10 + randbelow(5)" if jitter == "controlled" else "10"
+    return f"""def invoke({signature}):
     for attempt in range({attempts}):
         try:
             return call()
         except RuntimeError as error:
             if not getattr(error, "retryable", False) or attempt + 1 == {attempts}:
                 raise
-            sleep(10)
+            sleep({delay})
 """.encode()
 
 
-def candidate(work, attempts, service_before=None, *, with_declarations=False):
+def candidate(work, attempts, service_before=None, *, with_declarations=False, client_jitter=None):
     work.mkdir()
     runtime = {}
     all_wheels = {}
@@ -63,19 +65,20 @@ def candidate(work, attempts, service_before=None, *, with_declarations=False):
         name = "retry-" + role
         root = work / role
         initial = service_before if role == "service" and service_before is not None else count
-        sources = {module + ".py": layer(initial)}
+        jitter = client_jitter if role == "client" else None
+        sources = {module + ".py": layer(initial, jitter=jitter)}
         if with_declarations:
             sources["retry_contract.py"] = b"def checkout_read_contract():\n    return 'synthetic inventory read'\n"
         pin = checkout(root, sources)
         base_commit = pin["commit"]
         if initial != count:
-            (root / (module + ".py")).write_bytes(layer(count))
+            (root / (module + ".py")).write_bytes(layer(count, jitter=jitter))
             git(root, "add", ".")
             git(root, "-c", "user.name=Synthetic QA", "-c", "user.email=qa@example.invalid",
                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "service only")
             pin.update(commit=git(root, "rev-parse", "HEAD"), tree=git(root, "rev-parse", "HEAD^{tree}"))
         wheel = work / (module + "-1.0-py3-none-any.whl")
-        write_wheel(wheel, name, module, layer(count))
+        write_wheel(wheel, name, module, layer(count, jitter=jitter))
         wheel_sha = sha256_bytes(wheel.read_bytes())
         all_wheels[name] = wheel_sha
         candidate_pin = verify_source_candidate(str(root), pin["commit"], base_commit)
@@ -178,8 +181,29 @@ class RetryImpactTests(unittest.TestCase):
                 self.assertTrue(result["observations"][1]["error_preserved"])
                 self.assertTrue(result["observations"][2]["success_preserved"])
                 if name == "feasible":
-                    self.assertEqual([row["status"] for row in result["observations"]], ["passed"] * 5)
-                self.assertEqual(result["limitations"], ["retry_owner_unverified", "jitter_unverified"])
+                    self.assertEqual([row["status"] for row in result["observations"]], ["passed"] * 5, result)
+                self.assertEqual(result["limitations"], ["jitter_unverified"])
+                self.assertEqual(result["runtime_owner"], "passed" if status == "passed" else "failed")
+
+    def test_equal_attempt_counts_discriminate_owner_and_controlled_jitter(self):
+        cases = (
+            ("client-jitter", (1, 1, 3), "controlled", 6, "passed", "passed", "passed"),
+            ("wrong-owner", (3, 1, 1), None, 3, "failed", "failed", "unverified"),
+            ("fixed-delay", (1, 1, 3), "fixed", 6, "failed", "passed", "failed"),
+        )
+        for name, attempts, fixture, max_checks, status, owner, jitter in cases:
+            with self.subTest(name=name):
+                subject = candidate(self.work / name, attempts, client_jitter=fixture)
+                result = self.run_pilot(subject, max_checks=max_checks)
+                self.assertEqual(result["status"], status, result)
+                self.assertEqual(result["runtime_owner"], owner)
+                self.assertEqual(result["runtime_jitter"], jitter)
+                self.assertEqual(result["observations"][0]["attempts"], 3)
+                self.assertEqual(result["observations"][0]["status"], "passed")
+                self.assertEqual(len(result["observations"][0]["observation_sha256"]), 64)
+                if jitter != "unverified":
+                    delays = [[10, 10], [14, 14] if jitter == "passed" else [10, 10]]
+                    self.assertEqual(result["observations"][-1]["client_virtual_delays_ms"], delays)
 
     def test_incomplete_preflight_has_no_dispatch(self):
         subject = candidate(self.work / "case", (1, 1, 3), service_before=3)
@@ -201,6 +225,36 @@ class RetryImpactTests(unittest.TestCase):
             self.assertEqual(self.run_pilot(subject)["reason"], "replaced_or_missing_source")
             run.assert_not_called()
 
+    def test_retry_subject_requires_a_json_object_before_creating_a_checkpoint(self):
+        path = self.work / "array.json"
+        raw = canon([])
+        path.write_bytes(raw)
+        checkpoint = self.work / "checkpoint"
+        proc = subprocess.run(
+            [*cli_command(), "architecture", "retry-impact", "--subject", str(path), "--subject-sha256",
+             sha256_bytes(raw), "--checkpoint-dir", str(checkpoint)],
+            capture_output=True, check=False, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"status": "incomplete", "reason": "missing_or_stale_subject"})
+        self.assertFalse(checkpoint.exists())
+
+    def test_invalid_wheel_record_holds_before_dispatch(self):
+        subject = candidate(self.work / "stale-record", (1, 1, 3))
+        client = subject["runtime"]["client"]
+        path = Path(client["wheel"])
+        with zipfile.ZipFile(path) as original:
+            members = {name: original.read(name) for name in original.namelist()}
+        record = next(name for name in members if name.endswith("/RECORD"))
+        members[record] = b"retry_client.py,,\n"
+        with zipfile.ZipFile(path, "w") as wheel:
+            for name, data in members.items():
+                wheel.writestr(name, data)
+        client["receipt"]["output_sha256"] = sha256_bytes(path.read_bytes())
+        with patch("qasensei_v2.architecture.retry_impact.collect_redacted_checks") as dispatch:
+            self.assertEqual(self.run_pilot(subject)["reason"], "invalid_wheel_record")
+            dispatch.assert_not_called()
+
     def test_advisory_rank_and_unknown_dependency_are_bounded(self):
         subject = candidate(self.work / "case", (1, 1, 3), service_before=3)
         raw, grant, roots = knowledge(subject)
@@ -208,8 +262,15 @@ class RetryImpactTests(unittest.TestCase):
         fact = next(fact for fact in doc["facts"] if fact["kind"] == "call")
         fact["target"] = "unmapped.invoke"
         supplied = admit_snapshot(seal(doc, grant), grant=grant, roots=roots)
-        with patch("qasensei_v2.architecture.retry_impact.collect_redacted_checks", return_value=([], {})):
+        partial = [
+            {"check_id": "RetryBound", "status": "passed", "required": True, "retry_owner": "passed"},
+            {"check_id": "FinalError", "status": "passed", "required": True},
+        ]
+        with patch("qasensei_v2.architecture.retry_impact.collect_redacted_checks", return_value=(partial, {})) as dispatch:
             result = self.run_pilot(subject, knowledge=supplied, max_checks=4)
+        dispatch.assert_called_once()
+        self.assertEqual(result["observations"], partial)
+        self.assertEqual(result["reason"], "missing_required_observation")
         self.assertEqual(result["status"], "incomplete")
         self.assertEqual(result["selection"]["unmapped_dependencies"], 1)
         self.assertEqual(result["selection"]["selected"], ["RetryBound", "FinalError", "SuccessfulCall", "NonRetryable"])

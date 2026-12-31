@@ -1,17 +1,20 @@
 """QA-native admission, planning and execution for the client retry pilot."""
 
-from io import BytesIO
+from base64 import urlsafe_b64encode
+import csv
+from io import BytesIO, StringIO
 from pathlib import Path
 import re
 import zipfile
 
-from ..common import S40, S64, QAError, canon, is_int, loads_strict, normalized_sha, read_regular, sha256_bytes
+from ..common import CAP, S40, S64, QAError, canon, is_int, loads_strict, normalized_sha, read_regular, sha256_bytes
 from ..oracle import verify_source_candidate
 from ..profiles.installed_package import PROFILE_ID
 from .design import plan_test_impact
 from .execution import _subject, collect_redacted_checks
 from .intake import closed, require
 from .retry import (
+    CLIENT_RETRY_JITTER,
     CLIENT_RETRY_MODULES,
     CLIENT_RETRY_OPTIONAL,
     CLIENT_RETRY_POLICY,
@@ -84,6 +87,23 @@ def _validate_subject(subject):
             and len(set(changed)) == len(changed), "unknown changed component")
 
 
+def _wheel_member(wheel, info):
+    _check(info.file_size <= CAP and info.compress_size <= CAP, "unsupported_wheel_layout")
+    with wheel.open(info) as stream:
+        data = stream.read(CAP + 1)
+    _check(len(data) == info.file_size and len(data) <= CAP, "invalid_pinned_wheel")
+    return data
+
+
+def _validate_wheel_record(members, name):
+    expected = {filename: ("sha256=" + urlsafe_b64encode(bytes.fromhex(sha256_bytes(data))).decode().rstrip("="),
+                           str(len(data))) for filename, data in members.items() if filename != name}
+    expected[name] = ("", "")
+    rows = list(csv.reader(StringIO(members[name].decode("utf-8")), strict=True))
+    _check(len(rows) == len(expected) and all(len(row) == 3 for row in rows)
+           and {row[0]: tuple(row[1:]) for row in rows} == expected, "invalid_wheel_record")
+
+
 def _validate_wheel(raw, module, module_sha, *, probe=False):
     """The pilot accepts only single-module pure Python fixture wheels."""
     try:
@@ -95,13 +115,14 @@ def _validate_wheel(raw, module, module_sha, *, probe=False):
             expected = {module + ".py", *(prefix + part for part in ("METADATA", "WHEEL", "RECORD"))}
             if probe:
                 expected.add(prefix + "entry_points.txt")
-            _check(len(names) == len(expected) and set(names) == expected
-                   and all(member.file_size <= 1048576 for member in wheel.infolist()), "unsupported_wheel_layout")
-            _check(sha256_bytes(wheel.read(module + ".py")) == module_sha, "installed_source_mismatch")
+            _check(len(names) == len(expected) and set(names) == expected, "unsupported_wheel_layout")
+            members = {info.filename: _wheel_member(wheel, info) for info in wheel.infolist()}
+            _validate_wheel_record(members, prefix + "RECORD")
+            _check(sha256_bytes(members[module + ".py"]) == module_sha, "installed_source_mismatch")
             if probe:
                 entry = "[console_scripts]\nqa-retry-impact-probe = qa_retry_impact_probe:main\n"
-                _check(wheel.read(prefix + "entry_points.txt") == entry.encode(), "unapproved_probe")
-    except (KeyError, OSError, RuntimeError, zipfile.BadZipFile):
+                _check(members[prefix + "entry_points.txt"] == entry.encode(), "unapproved_probe")
+    except (KeyError, OSError, RuntimeError, UnicodeError, csv.Error, zipfile.BadZipFile):
         raise _Hold("invalid_pinned_wheel") from None
 
 
@@ -157,20 +178,71 @@ def _check_receipt(bundle, spec, receipt):
         require(sha256_bytes(stderr) == receipt["stderr"]["sha256"]
                 and sha256_bytes(stdout) == receipt["stdout"]["sha256"]
                 and loads_strict(stdout) == receipt["observed"], "retry evidence mismatch")
-        trace = loads_strict(stderr)
-        closed(trace, "request_id count error_status error_preserved success_preserved")
-        require(trace["request_id"] == spec["actions"][0]["args"][2] and is_int(trace["count"])
-                and 1 <= trace["count"] <= 128 and type(trace["error_preserved"]) is bool
-                and type(trace["success_preserved"]) is bool
-                and (trace["error_status"] is None or is_int(trace["error_status"])), "invalid retry observation")
-        satisfied = client_retry_verdict(spec["id"], trace, CLIENT_RETRY_POLICY["max_total_attempts"])
-        require(receipt["observed"] == {"satisfied": satisfied}
-                and type(receipt["observed"]["satisfied"]) is bool
+        envelope = loads_strict(stderr)
+        closed(envelope, "request_id trace jitter")
+        args = spec["actions"][0]["args"]
+        require(envelope["request_id"] == args[2], "wrong retry observation request")
+        trace = _validated_trace(envelope["trace"])
+        if spec["id"] == "RetryJitter":
+            samples = envelope["jitter"]
+            config = loads_strict(args[6])
+            require(isinstance(samples, list) and len(samples) == len(config["samples"])
+                    and trace == samples[0], "invalid jitter observations")
+            samples = [_validated_trace(sample) for sample in samples]
+            satisfied = _jitter_verdict(samples, config, int(args[1]))
+        else:
+            require(envelope["jitter"] is None, "unexpected jitter observations")
+            satisfied = client_retry_verdict(spec["id"], trace, int(args[1]))
+        reported = receipt["observed"]
+        require(reported == {"satisfied": satisfied} and type(reported["satisfied"]) is bool
                 and receipt["status"] == ("passed" if satisfied else "failed"), "inconsistent retry observation")
     except (QAError, OSError):
         return row
-    return {**row, "status": receipt["status"], "attempts": trace["count"],
-            "error_preserved": trace["error_preserved"], "success_preserved": trace["success_preserved"]}
+    observed = {**row, "status": receipt["status"], "attempts": trace["count"],
+                "error_preserved": trace["error_preserved"], "success_preserved": trace["success_preserved"],
+                "layer_calls": dict(zip(CLIENT_RETRY_MODULES, trace["edges"], strict=True)),
+                "observation_sha256": receipt["stderr"]["sha256"]}
+    if spec["id"] == "RetryBound":
+        observed["retry_owner"] = _owner_verdict(trace)
+    if spec["id"] == "RetryJitter":
+        observed["client_virtual_delays_ms"] = [sample["delays"][2] for sample in samples]
+    return observed
+
+
+def _validated_trace(trace):
+    closed(trace, "count edges delays entropy_bounds error_status error_preserved success_preserved")
+    edges, delays, bounds = trace["edges"], trace["delays"], trace["entropy_bounds"]
+    require(isinstance(edges, list) and len(edges) == 3
+            and all(is_int(count) and 0 <= count <= 128 for count in edges)
+            and is_int(trace["count"]) and 1 <= trace["count"] == edges[2]
+            and isinstance(delays, list) and len(delays) == 3
+            and all(isinstance(row, list) and len(row) <= 128
+                    and all(type(delay) in (int, float) and 0 <= delay <= 60000 for delay in row) for row in delays)
+            and isinstance(bounds, list) and len(bounds) <= 128
+            and all(is_int(bound) and 0 < bound <= 128 for bound in bounds)
+            and type(trace["error_preserved"]) is bool and type(trace["success_preserved"]) is bool
+            and (trace["error_status"] is None or is_int(trace["error_status"])), "invalid retry observation")
+    return trace
+
+
+def _owner_verdict(trace):
+    gateway, service, client = trace["edges"]
+    if trace["error_status"] != 503 or not trace["error_preserved"] or not 1 <= gateway <= service <= client:
+        return "unverified"
+    if gateway > 1 or service > gateway:
+        return "failed"
+    return "passed" if client > service else "unverified"
+
+
+def _jitter_verdict(samples, config, limit):
+    for sample, draw in zip(samples, config["samples"], strict=True):
+        count = sample["count"]
+        if count != limit or _owner_verdict(sample) != "passed" or sample["delays"][:2] != [[], []]:
+            return False
+        if (sample["entropy_bounds"] != [config["entropy_bound"]] * (count - 1)
+                or sample["delays"][2] != [config["base_ms"] + draw] * (count - 1)):
+            return False
+    return True
 
 
 def _native_plan(oracle, subject, candidates, source_digests):
@@ -181,9 +253,11 @@ def _native_plan(oracle, subject, candidates, source_digests):
     for item in oracle["checks"]:
         check_id = item["id"]
         request_id = "req-" + normalized_sha([oracle_sha, check_id])[:24]
+        args = [check_id, str(limit), request_id, *source_digests]
+        if check_id == "RetryJitter":
+            args.append(canon(oracle["jitter"]).decode().strip())
         checks.append({**item, "criterion_ids": [check_id],
-                       "actions": [{"action": "assert_json", "op": "argv", "parse_json": True,
-                                    "args": [check_id, str(limit), request_id, *source_digests]}]})
+                       "actions": [{"action": "assert_json", "op": "argv", "parse_json": True, "args": args}]})
     return {
         "task_id": "client-retry-pilot", "suite": "architecture", "stage": "pre_merge", "scope": "story",
         "obligation_id": "client-retry", "profile_id": PROFILE_ID, "operation_id": "retry-" + oracle_sha,
@@ -214,9 +288,13 @@ def prepare_retry_impact(subject, subject_sha, max_checks, knowledge):
         knowledge=knowledge, mandatory_edges=zip(layers[:-1], layers[1:], strict=True),
     )
     _check(selection["reason"] is None, selection["reason"])
+    # The controlled entropy probe requires its own explicit extra slot.
+    if max_checks > len(CLIENT_RETRY_REQUIRED) + len(CLIENT_RETRY_OPTIONAL):
+        selection["selected"].append("RetryJitter")
     candidates, source_digests, staged = _runtime_inputs(subject)
     oracle = {
         "schema": "sensei.qa.client-retry-frozen/1.0", "policy": CLIENT_RETRY_POLICY,
+        "jitter": CLIENT_RETRY_JITTER if "RetryJitter" in selection["selected"] else None,
         "subject_sha256": subject_sha, "source_sha256": source_digests,
         "knowledge_sha256": knowledge.digest if knowledge else None,
         "knowledge_grant_sha256": knowledge.grant_digest if knowledge else None,
@@ -257,16 +335,22 @@ def _run_prepared_impact(subject, subject_sha, *, max_checks, knowledge, before_
     except (QAError, ValueError, TypeError, OSError):
         return {**result, "reason": "invalid_or_unavailable_pinned_input"}
     required = [row for row in observations if row["required"]]
-    if any(row["status"] == "failed" for row in observations):
+    owner = next((row.get("retry_owner") for row in observations if row["check_id"] == "RetryBound"), None)
+    if owner == "failed" or any(row["status"] == "failed" for row in observations):
         status, reason = "failed", "observed_behavior_mismatch"
     elif len(required) != len(CLIENT_RETRY_REQUIRED) or any(row["status"] != "passed" for row in required):
         status, reason = "incomplete", "missing_required_observation"
     else:
         status, reason = "passed", None
+    jitter = next((row["status"] for row in observations if row["check_id"] == "RetryJitter"), None)
     return {**result, "status": status, "reason": reason, "observations": observations,
             "policy_digest": _POLICY_SHA, "subject_sha256": subject_sha, **native,
             "candidate_wheel_sha256": subject["runtime"]["service"]["receipt"]["output_sha256"],
             "candidate_receipt_sha256": normalized_sha(subject["runtime"]["service"]["receipt"]),
             "runtime_receipt_sha256": {role: normalized_sha(row["receipt"])
                                        for role, row in subject["runtime"].items()},
-            "limitations": ["retry_owner_unverified", "jitter_unverified"]}
+            "runtime_owner": owner or "unverified", "runtime_jitter": jitter or "unverified",
+            "limitations": [name for name, absent in (
+                ("retry_owner_unverified", owner not in ("passed", "failed")),
+                ("jitter_unverified", jitter not in ("passed", "failed")),
+            ) if absent]}

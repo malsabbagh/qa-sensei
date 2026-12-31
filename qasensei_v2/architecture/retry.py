@@ -824,7 +824,10 @@ CLIENT_RETRY_POLICY = {
     "includes_initial_call": True,
 }
 CLIENT_RETRY_REQUIRED = ("RetryBound", "FinalError", "SuccessfulCall")
-CLIENT_RETRY_OPTIONAL = {"NonRetryable": ("gateway", "service"), "RetryRecovery": ("service", "client")}
+CLIENT_RETRY_OPTIONAL = {
+    "NonRetryable": ("gateway", "service"), "RetryRecovery": ("service", "client"),
+}
+CLIENT_RETRY_JITTER = {"base_ms": 10, "entropy_bound": 5, "samples": [0, 4]}
 CLIENT_RETRY_MODULES = {role: f"retry_{role}" for role in CLIENT_RETRY_POLICY["layer_order"]}
 
 

@@ -76,10 +76,14 @@ def _relative(path):
     )
 
 
-def _digest_without(document, key):
-    raw = json.dumps({k: v for k, v in document.items() if k != key}, sort_keys=True,
-                     ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+def _wire_digest(document):
+    raw = json.dumps(document, sort_keys=True, ensure_ascii=True,
+                     separators=(",", ":"), allow_nan=False).encode("ascii")
     return sha256_bytes(raw)
+
+
+def _digest_without(document, key):
+    return _wire_digest({name: value for name, value in document.items() if name != key})
 
 
 def _pins(rows):
@@ -258,7 +262,7 @@ def admit_snapshot(raw: bytes, *, grant: dict, roots: dict) -> SnapshotAdmission
             doc["digest"], doc["policy_digest"],
             tuple((row["id"], row["commit"], row["tree"]) for row in pins.values()),
             tuple(fact for fact in facts if fact["kind"] in _OBSERVED), omissions,
-            doc["scope_digest"], _digest_without(grant, ""),
+            doc["scope_digest"], _wire_digest(grant),
         )
     except _Refusal as exc:
         return SnapshotAdmission(exc.status, exc.reason)

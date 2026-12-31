@@ -265,7 +265,9 @@ The preview emits a redacted JSON status. `verified` exits 0. `incomplete`,
 schema, detached digest, grant, pinned Git state, allowed regular source
 bytes and line spans without fetching, writing or importing source. Local
 verification allows up to 1 MiB per source file and 32 MiB total. Observed
-facts are inputs to advisory planning. Declared rules and generated hints
+facts are inputs to advisory planning. A granted repository may have no
+observations. Its commit and tree are still checked. Only referenced source
+files are read. Declared rules and generated hints
 carry no authority.
 
 The same three flags can be given to `qa-sensei architecture preview`. The
@@ -310,10 +312,19 @@ and reports unmapped dependencies and absent expected graph edges. The
 native probe independently checks all required behavior across all three
 runtime roles, even when knowledge coverage omits an edge. The count,
 final-error and successful-call checks are mandatory. A retry recovery
-check and a nonretryable error check use remaining slots. Budget below three,
-absent peers and stale pins hold execution. The command exits 0 for
+check and a nonretryable error check use remaining slots. The optional
+`RetryJitter` check is available with six check slots. Budget below three,
+absent peers and stale pins hold execution. Invalid CLI arguments use QA's
+standard CLI refusal. A valid invocation with an unavailable subject or
+incomplete evidence returns the observation status. The command exits 0 for
 passed, 1 for a witnessed mismatch and 2 for incomplete evidence. The
-count and propagation probes leave ownership and jitter unverified.
+count probe measures callbacks at each installed layer and reports the
+observed owner separately from the count. An equal-count gateway retry
+fails the client-owner policy. `RetryJitter` injects two independently
+frozen entropy values through the fixture's `randbelow` hook and compares
+the client delays it observes through the virtual clock. The result covers
+that installed synthetic policy and reports the original trace digest.
+When the entropy check cannot run, jitter remains unverified.
 
 ### Durable local retry replay
 
@@ -335,9 +346,9 @@ Keep the original directory and its records until reconciliation is complete.
 
 Delete only disposable index data when purging the producer cache. A retained
 verified exchange remains readable after cache removal. Use a new run without
-the knowledge options to roll back to standalone behavior. The pilot leaves
-retry ownership and jitter unverified. Hosted routes, provider billing,
-and other operating systems require independent qualification.
+the knowledge options to roll back to standalone behavior. Production
+retry timing, hosted routes, provider billing, and other operating systems
+require independent qualification.
 
 Public tests use an offline fixture projection. To test a compatible local
 producer as well, set `QA_TEST_KNOWLEDGE_PRODUCER` to its explicitly installed

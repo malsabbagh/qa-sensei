@@ -77,10 +77,13 @@ def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
         return outcome
     if not _matches_observation(intent, outcome):
         return _hold("retry_reconciliation_required")
-    _write_record(out_dir, _OUTCOME, {
-        "schema": _SCHEMA, "kind": "completed", "intent_sha256": sha256_bytes(_record_bytes(intent)),
-        "observation": outcome,
-    })
+    try:
+        _write_record(out_dir, _OUTCOME, {
+            "schema": _SCHEMA, "kind": "completed", "intent_sha256": sha256_bytes(_record_bytes(intent)),
+            "observation": outcome,
+        })
+    except (QAError, OSError):
+        return _hold("retry_reconciliation_required")
     return outcome
 
 
@@ -106,7 +109,9 @@ def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowled
                 return _hold("invalid_private_checkpoint_path")
         if not resume:
             if root.exists():
-                return _hold("retry_checkpoint_unavailable")
+                if (root / _INTENT).is_file() and not (root / _OUTCOME).is_file():
+                    return _hold("retry_reconciliation_required")
+                return _hold("retry_checkpoint_already_exists")
             prepared = prepare_retry_impact(subject, subject_sha, max_checks, knowledge)
             return _execute(out_dir=root, operation_id=operation, subject=subject, binding=binding,
                             knowledge=knowledge, prepared=prepared)

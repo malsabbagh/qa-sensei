@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib
+from inspect import signature
 import json
 from pathlib import Path
 import sys
@@ -14,61 +15,97 @@ class DownstreamError(RuntimeError):
         self.retryable = status == 503
 
 
+def _exercise(invoke, check, *, entropy=None):
+    edges = [0, 0, 0]
+    delays = [[], [], []]
+    entropy_bounds = []
+    last_error = None
+    success_value = {"result": "synthetic-inventory", "quantity": 7}
+    failure_status = 400 if check == "NonRetryable" else 503
+
+    def downstream():
+        nonlocal last_error
+        if check == "SuccessfulCall" or (check == "RetryRecovery" and edges[2] > 1):
+            return success_value.copy()
+        last_error = DownstreamError(failure_status)
+        raise last_error
+
+    def randbelow(bound):
+        if type(bound) is not int or not entropy < bound <= 128:
+            raise ValueError("invalid synthetic entropy bound")
+        entropy_bounds.append(bound)
+        return entropy
+
+    def exercise_layer(index):
+        def child():
+            edges[index] += 1
+            if edges[index] > 128:
+                raise RuntimeError("probe safety cap")
+            return downstream() if index == 2 else exercise_layer(index + 1)
+
+        def pause(delay):
+            if type(delay) not in (int, float) or not 0 <= delay <= 60000 or len(delays[index]) >= 128:
+                raise ValueError("invalid virtual delay")
+            delays[index].append(delay)
+
+        kwargs = {"randbelow": randbelow} if index == 2 and entropy is not None else {}
+        return invoke[index](child, pause, **kwargs)
+
+    error_status, preserved, success = None, False, False
+    try:
+        result = exercise_layer(0)
+        success = result == success_value
+    except DownstreamError as exc:
+        error_status = exc.status
+        preserved = exc is last_error
+    return {"count": edges[2], "edges": edges, "delays": delays, "entropy_bounds": entropy_bounds,
+            "error_status": error_status, "error_preserved": preserved, "success_preserved": success}
+
+
 def main():
     check, limit, request_id, *sources = sys.argv[1:]
-    if len(sources) != 3:
+    if len(sources) != (4 if check == "RetryJitter" else 3):
         return 2
     invoke = []
-    for expected, module_name in zip(sources, ("retry_gateway", "retry_service", "retry_client"), strict=True):
+    for expected, module_name in zip(sources[:3], ("retry_gateway", "retry_service", "retry_client"), strict=True):
         module = importlib.import_module(module_name)
         path = Path(module.__file__).resolve(strict=True)
         if not path.is_relative_to(sys.prefix) or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             return 2
         invoke.append(module.invoke)
 
-    count = 0
-    last_error = None
-    success_value = {"result": "synthetic-inventory", "quantity": 7}
-    failure_status = 400 if check == "NonRetryable" else 503
-
-    def downstream():
-        nonlocal count, last_error
-        count += 1
-        if count > 128:
-            raise RuntimeError("probe safety cap")
-        if check == "SuccessfulCall" or (check == "RetryRecovery" and count > 1):
-            return success_value.copy()
-        last_error = DownstreamError(failure_status)
-        raise last_error
-
-    def no_sleep(delay):
-        if type(delay) not in (int, float) or delay < 0:
-            raise ValueError("invalid delay")
-
-    gateway, service, client = invoke
-    error_status, preserved, success = None, False, False
-    try:
-        result = gateway(lambda: service(lambda: client(downstream, no_sleep), no_sleep), no_sleep)
-        success = result == success_value
-    except DownstreamError as exc:
-        error_status = exc.status
-        preserved = exc is last_error
-    if not 1 <= count <= 128:
-        return 2
-
-    if check == "RetryBound":
-        passed = count <= int(limit)
-    elif check == "FinalError":
-        passed = error_status == 503 and preserved
-    elif check == "SuccessfulCall":
-        passed = success and count == 1
-    elif check == "NonRetryable":
-        passed = error_status == 400 and preserved and count == 1
-    elif check == "RetryRecovery":
-        passed = success and count == 2
+    jitter = None
+    if check == "RetryJitter":
+        if "randbelow" not in signature(invoke[2]).parameters:
+            return 2
+        config = json.loads(sources[3])
+        jitter = [_exercise(invoke, check, entropy=draw) for draw in config["samples"]]
+        bound = config["entropy_bound"]
+        base = config["base_ms"]
+        passed = all(
+            sample["edges"] == [1, 1, int(limit)] and sample["error_status"] == 503
+            and sample["error_preserved"] and sample["entropy_bounds"] == [bound] * (int(limit) - 1)
+            and sample["delays"] == [[], [], [base + draw] * (int(limit) - 1)]
+            for sample, draw in zip(jitter, config["samples"], strict=True)
+        )
+        trace = jitter[0]
     else:
+        trace = _exercise(invoke, check)
+        count = trace["count"]
+        if check == "RetryBound":
+            passed = count <= int(limit)
+        elif check == "FinalError":
+            passed = trace["error_status"] == 503 and trace["error_preserved"]
+        elif check == "SuccessfulCall":
+            passed = trace["success_preserved"] and count == 1
+        elif check == "NonRetryable":
+            passed = trace["error_status"] == 400 and trace["error_preserved"] and count == 1
+        elif check == "RetryRecovery":
+            passed = trace["success_preserved"] and count == 2
+        else:
+            return 2
+    if not 1 <= trace["count"] <= 128:
         return 2
     print(json.dumps({"satisfied": passed}))
-    print(json.dumps({"request_id": request_id, "count": count, "error_status": error_status,
-                      "error_preserved": preserved, "success_preserved": success}), file=sys.stderr)
+    print(json.dumps({"request_id": request_id, "trace": trace, "jitter": jitter}), file=sys.stderr)
     return 0
