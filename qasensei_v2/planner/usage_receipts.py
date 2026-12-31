@@ -3,7 +3,7 @@
 from decimal import Decimal, localcontext
 import re
 
-from ..common import QAError, normalized_sha
+from ..common import QAError, S64, normalized_sha
 
 _UNITS = ("input", "cached_input", "output", "reasoning")
 _RATE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,12})?")
@@ -34,15 +34,17 @@ def usage_record(*, subject, operation, stage, attempt, request, route, usage, o
 
 
 def reconcile_usage(records, *, rates=None):
-    """Price verified native receipt rows. Repeating one invoice event is neutral."""
+    """Price verified native receipts once per original request and attempt."""
     rates = rates or {}
     unique = {}
     for record in records:
         if record.get("schema") != _SCHEMA or record.get("product") != "qa":
             raise QAError("invalid planner usage record", code="invalid_usage")
-        identity = record["request"]
+        identity = (record.get("request"), record.get("attempt"))
+        if not all(isinstance(pin, str) and S64.fullmatch(pin) for pin in identity):
+            raise QAError("invalid planner usage identity", code="invalid_usage")
         if identity in unique and record != unique[identity]:
-            raise QAError("conflicting usage for one original request", code="invalid_usage")
+            raise QAError("conflicting usage for one request attempt", code="invalid_usage")
         unique[identity] = record
     totals = {basis: dict.fromkeys(_UNITS, 0) for basis in ("measured", "estimated")}
     confirmed = unknown = 0

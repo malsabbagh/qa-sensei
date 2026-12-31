@@ -10,6 +10,7 @@ Every call (initial and repair) follows the target outbound path:
 """
 from __future__ import annotations
 
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 import json
@@ -232,6 +233,8 @@ def _http_post_json(
     except QAError:
         raise
     except urllib.error.HTTPError as exc:
+        with suppress(OSError):
+            exc.close()
         raise QAError(
             f"model endpoint returned HTTP {exc.code}",
             code="unavailable_route",
@@ -567,8 +570,9 @@ def call_stage_model(
         route[key] = effective[field]
     route.setdefault("stage", stage)
     route["budget"] = budget
+    route_sha256 = normalized_sha(route_identity(route))
     execution = {
-        "profile_sha256": normalized_sha(route_identity(route)),
+        "profile_sha256": route_sha256,
         "budget": budget, "available_calls": available,
         "finish_reasons": [], "packet_digests": [],
         "batch_digests": [normalized_sha(projected_input)], "result_digests": [],
@@ -789,7 +793,7 @@ def call_stage_model(
 
                         if wire_binding != sha256_bytes(stdin_payload(admitted, messages)):
                             raise QAError("native stdin changed after admission", code="route_boundary_hold")
-                    transport_fn.bind({"request_sha256": wire_binding, "route_sha256": normalized_sha(route_identity(route)),
+                    transport_fn.bind({"request_sha256": wire_binding, "route_sha256": route_sha256,
                                        "grant_sha256": selected.grant_sha256})
                 elif isinstance(transport_fn, _PrivacyHTTPStageSender):
                     transport_fn.before_send()
@@ -833,6 +837,8 @@ def call_stage_model(
                         finish_dispatch("not_sent")
                         return receipt(reason="native_launch_not_started")
                     if type(http_status) is int and 400 <= http_status < 500 and http_status != 408:
+                        # The response establishes rejection, including auth errors.
+                        # The status alone cannot attest invoice or token usage.
                         finish_dispatch("rejected")
                     else:
                         raise QAError(

@@ -8,9 +8,12 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
-from qasensei_v2.common import QAError, normalized_sha
+from qasensei_v2.common import QAError, canon, normalized_sha, sha256_bytes
+from qasensei_v2.outbound_privacy import PrivacyRefusal
 from qasensei_v2.planner import native_process, transport
+from qasensei_v2.planner.attempts import latest_attempt
 from qasensei_v2.planner.route_boundary import route_boundary
 from qasensei_v2.planner.routing import resolve_stage_route
 from qasensei_v2.planner.usage_receipts import reconcile_usage, usage_record
@@ -70,13 +73,70 @@ class RouteBoundaryTests(unittest.TestCase):
                 first = [row["usage_record"] for row in recorded]
                 self.assertEqual(reconcile_usage(first + first), reconcile_usage(first))
                 self.assertIsNone(reconcile_usage(first)["estimated_cost_usd"])
-                self.assertTrue(all(row["dispatch"]["grant_sha256"] == GRANT for row in recorded))
+                for row in recorded:
+                    self.assertEqual(row["dispatch"]["grant_sha256"], GRANT)
+                    self.assertEqual(row["dispatch"]["route_sha256"],
+                                     row["artifact"]["route"]["execution"]["profile_sha256"])
                 replay = _run(root / "opt", None, resume=True)
                 self.assertEqual(replay["manifest"]["total_model_calls"], 0)
                 self.assertEqual([row for row in receipts(root / "opt") if "usage_record" in row], recorded)
             with privacy_binding(), self.assertRaisesRegex(QAError, "live route changed"):
                 _run(root / "opt", None, resume=True)
             self.assertEqual(len(sent), len(ordinary_bytes))
+
+    def test_completed_attempt_rejects_a_different_route_pin(self):
+        with workspace() as root, http_sink(plan_response()) as sent, route_boundary(agree, grant_sha256=GRANT):
+            output = _run(root / "route-pin", None)
+            self.assertEqual(output["manifest"]["status"], "completed")
+            attempt_path, complete = latest_attempt(root / "route-pin", "acceptance")
+            self.assertEqual(complete["status"], "completed")
+            self.assertEqual(complete["dispatch"]["route_sha256"],
+                             complete["artifact"]["route"]["execution"]["profile_sha256"])
+            complete["dispatch"]["route_sha256"] = normalized_sha("different route")
+            complete.pop("record_sha256")
+            attempt_path.write_bytes(canon({**complete, "record_sha256": normalized_sha(complete)}))
+            baseline_sends = len(sent)
+            with self.assertRaises(QAError) as refused:
+                _run(root / "route-pin", None, resume=True)
+            self.assertEqual(refused.exception.code, "planner_reconciliation_required")
+            self.assertEqual(refused.exception.details["reason"], "invalid_attempt_record")
+            self.assertEqual(len(sent), baseline_sends)
+
+    def test_compatibility_only_resolution_skips_native_credential_lookup(self):
+        config = {"schema": _planner_config()["schema"],
+                  "default_route": {"provider": "openai", "model": "gpt-5"}}
+        events = []
+        secret = "synthetic-auth-value"
+
+        def resolver(request):
+            events.append("compatibility")
+            self.assertNotIn("credential_env", request)
+            self.assertNotIn("credential_present", request)
+            self.assertNotIn(secret, json.dumps(request))
+            return agree(request)
+
+        class ObservedEnv(dict):
+            def get(self, key, *args):
+                if key == "OPENAI_API_KEY":
+                    events.append("credential")
+                return super().get(key, *args)
+
+        with route_boundary(resolver, grant_sha256=GRANT):
+            credentials = ObservedEnv(OPENAI_API_KEY=secret)
+            provisional = resolve_stage_route(config, "acceptance", env=credentials, require_credentials=False)
+            self.assertIsNone(provisional["credential_present"])
+            self.assertEqual(events, ["compatibility"])
+            events.clear()
+            admitted = resolve_stage_route(config, "acceptance", env=credentials)
+            self.assertIs(admitted["credential_present"], True)
+            self.assertEqual(events, ["compatibility", "credential"])
+            events.clear()
+            with self.assertRaises(QAError) as refused:
+                resolve_stage_route(config, "acceptance", env=ObservedEnv())
+            self.assertEqual(refused.exception.code, "missing_credentials")
+            self.assertEqual(events, ["compatibility", "credential"])
+        standalone = resolve_stage_route(config, "acceptance", env=credentials, require_credentials=False)
+        self.assertIs(standalone["credential_present"], True)
 
     def test_route_refusal_zero_budget_and_changed_endpoint_are_pre_effect(self):
         config = _planner_config()
@@ -131,6 +191,39 @@ class RouteBoundaryTests(unittest.TestCase):
                 self.assertEqual(result["manifest"]["status"], "hold")
                 self.assertEqual(len(attempts), 1)
 
+    def test_http_auth_rejection_consumes_one_attempt_with_unknown_cost(self):
+        with workspace() as root, route_boundary(agree, grant_sha256=GRANT):
+            for status in (401, 403):
+                with self.subTest(status=status):
+                    run = root / str(status)
+                    errors = []
+
+                    def reject(request):
+                        error = HTTPError(request.full_url, status, "synthetic-private-body", None, None)
+                        errors.append(error)
+                        raise error
+
+                    with http_sink(reject) as sent:
+                        output = _run(run, None)
+                    self.assertEqual(output["manifest"]["status"], "hold")
+                    self.assertEqual(output["manifest"]["total_model_calls"], 1)
+                    self.assertEqual(len(sent), 1)
+                    self.assertTrue(errors[0].closed)
+                    record, = receipts(run)
+                    row = record["usage_record"]
+                    self.assertEqual(record["status"], "completed")
+                    self.assertEqual(row["outcome"], "rejected")
+                    self.assertEqual(row["units"], {})
+                    self.assertIn(f"HTTP {status}", record["artifact"]["hold_reasons"][0])
+                    self.assertNotIn("synthetic-private-body", json.dumps(record))
+                    result = reconcile_usage([row, row])
+                    self.assertEqual((result["confirmed"], result["unsettled"]), (0, 1))
+                    self.assertIsNone(result["estimated_cost_usd"])
+                    with http_sink(plan_response()) as repeated, self.assertRaises(QAError) as retry:
+                        _run(run, None, resume=True)
+                    self.assertEqual(retry.exception.code, "incomplete_stage_requires_review")
+                    self.assertEqual(repeated, [])
+
     def test_duplicate_dispatch_hook_cannot_consume_the_grant_twice(self):
         sends = []
 
@@ -159,18 +252,29 @@ class RouteBoundaryTests(unittest.TestCase):
                               "tools": {"totalCalls": 0}}}
             binary.write_text(f"#!{sys.executable}\nimport sys\n"
                               "if '--version' in sys.argv:\n    print('1.2.3')\n"
-                              f"else:\n    sys.stdin.read()\n    print({json.dumps(wire)!r})\n")
+                              "else:\n    from pathlib import Path\n"
+                              "    Path(__file__).with_name('captured-stdin').write_bytes(sys.stdin.buffer.read())\n"
+                              f"    print({json.dumps(wire)!r})\n")
             binary.chmod(0o700)
             cfg = {"schema": _planner_config()["schema"], "default_route": {
                 "provider": "gemini-cli", "model": "fixture", "max_retries": 0,
                 "provider_options": {"gemini-cli": {"executable": str(binary), "version": "1.2.3"}}}}
             plain = _run(root / "plain", None, planner_config=cfg)
+            captured = binary.with_name("captured-stdin")
+            ordinary_stdin = captured.read_bytes()
             with route_boundary(agree, grant_sha256=GRANT):
                 opted = _run(root / "selected", None, planner_config=cfg)
                 self.assertEqual(opted["manifest"]["status"], plain["manifest"]["status"])
                 self.assertEqual(opted["manifest"]["total_model_calls"], 1)
                 first, = receipts(root / "selected")
                 self.assertEqual(first["usage_record"]["outcome"], "acknowledged")
+                self.assertEqual(captured.read_bytes(), ordinary_stdin)
+                self.assertEqual(first["dispatch"]["request_sha256"], sha256_bytes(ordinary_stdin))
+                with privacy_binding(), patch.object(native_process.subprocess, "Popen") as process:
+                    with self.assertRaises(PrivacyRefusal):
+                        _run(root / "privacy", None, planner_config=cfg)
+                    process.assert_not_called()
+                self.assertEqual(receipts(root / "privacy"), [])
 
                 launch = native_process.subprocess.Popen
 
@@ -193,15 +297,18 @@ class RouteBoundaryTests(unittest.TestCase):
                                 usage={"input_tokens": 100, "cached_input_tokens": 20, "cached_in_input": True,
                                        "output_tokens": 50, "reasoning_tokens": 10, "reasoning_in_output": True})
 
-        first = record("paid-first", "attempt-1")
-        retry = record("paid-next", "attempt-2")
+        first = record("request-1", "attempt-1")
+        retry = record("request-1", "attempt-2")
+        self.assertEqual(first["request"], retry["request"])
+        self.assertNotEqual(first["attempt"], retry["attempt"])
         rates = {("fixture", first["model"]): {
             "version": "synthetic-usd-v1", "input": "0.00001", "cached_input": "0.000002",
             "output": "0.00002", "reasoning": "0.00003",
         }}
-        totals = reconcile_usage([first, first, retry], rates=rates)
+        totals = reconcile_usage([first, first, retry, retry], rates=rates)
+        self.assertEqual(totals, reconcile_usage([first, retry], rates=rates))
         self.assertEqual(totals["confirmed"], 2)
         self.assertEqual(totals["estimated_cost_usd"], "0.003880")
         self.assertEqual(totals["rate_versions"], ["synthetic-usd-v1"])
-        with self.assertRaises(QAError):
-            reconcile_usage([first, {**first, "attempt": retry["attempt"]}])
+        with self.assertRaisesRegex(QAError, "conflicting usage for one request attempt"):
+            reconcile_usage([first, {**first, "units": {**first["units"], "input": 101}}])
