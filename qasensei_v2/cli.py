@@ -470,7 +470,7 @@ def _cmd_verify_export(rest):
             expected_operation=expected_pins.get("operation_id"),
             out_path=args.verification_out,
         )
-        authorize_artifact("verified-export-stdout")
+    authorize_artifact("verified-export-stdout")
     write_all(sys.stdout.fileno(), raw_export)
     return 0
 

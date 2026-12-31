@@ -15,7 +15,7 @@ from qasensei_v2.common import QAError, canon, sha256_bytes
 from qasensei_v2.evidence import export_v2, run_v2_plan, verify_export_v2
 from qasensei_v2.oracle import bind_plan, oracle_freeze
 from qasensei_v2.outbound_privacy import PrivacyRefusal, current_privacy, outbound_privacy, screen_artifact
-from qasensei_v2.planner import native_cli, transport
+from qasensei_v2.planner import attempts, native_cli, transport
 from qasensei_v2.planner.attempts import StageAttempt
 from qasensei_v2.planner.routing import PLANNER_CONFIG_SCHEMA, resolve_stage_route
 from qasensei_v2.planner.sanitizer import register_outbound_evaluator, unregister_outbound_evaluator
@@ -422,6 +422,37 @@ class OutboundPrivacyTests(unittest.TestCase):
                 self.assertNotIn(b"dispatch_intent", path.read_bytes())
             self.assertFalse((root / "workflow-manifest.json").exists())
 
+    def test_final_http_send_holds_when_dispatch_intent_cannot_be_written(self):
+        checked = []
+        intents = []
+        write_exclusive = attempts.write_exclusive
+
+        def record(packet, **kwargs):
+            verify_clean(packet, **kwargs)
+            if packet["surface"] == "model-request":
+                checked.append(packet)
+
+        def unavailable(path, raw, **kwargs):
+            if json.loads(raw).get("status") != "dispatch_intent":
+                return write_exclusive(path, raw, **kwargs)
+            self.assertEqual(len(checked), 2)
+            self.assertEqual(checked[0], checked[1])
+            intents.append(Path(path))
+            raise OSError("fixture attempt storage unavailable")
+
+        with TemporaryDirectory() as directory, http_sink(lambda _: ollama()) as sent:
+            root = Path(directory) / "planner"
+            with (binding(verify=record),
+                  patch.object(attempts, "write_exclusive", side_effect=unavailable),
+                  self.assertRaisesRegex(OSError, "fixture attempt storage unavailable")):
+                run_workflow(root, None)
+            self.assertEqual(len(intents), 1)
+            self.assertEqual(sent, [])
+            self.assertFalse(intents[0].exists())
+            for path in root.rglob("*.json"):
+                self.assertNotIn(b"dispatch_intent", path.read_bytes())
+            self.assertFalse((root / "workflow-manifest.json").exists())
+
     def test_cli_planner_writes_one_screened_result_or_refusal(self):
         class FailingSession(OfflineSession):
             def sanitize(self, packet, *, native_action):
@@ -506,6 +537,43 @@ class OutboundPrivacyTests(unittest.TestCase):
                     self.assertEqual(stdout.call_count, 1)
                     self.assertEqual(stdout.call_args.args[1], expected)
 
+    def test_cli_verify_export_rechecks_grant_before_writing_bare_stdout(self):
+        raw = b'{ "fixture": true }\n'
+        args = [
+            "verify-export", "--format", "2", "--export", "fixture.json",
+            "--export-sha256", sha256_bytes(raw), "--bundle", "fixture",
+        ]
+
+        def verify_command(revoke):
+            authorized = True
+            verified = []
+
+            def record(packet, **kwargs):
+                nonlocal authorized
+                verify_clean(packet, **kwargs)
+                verified.append(packet["payload"])
+                if revoke == "verifier":
+                    authorized = False
+
+            def screen(surface, data):
+                nonlocal authorized
+                screen_artifact(surface, data)
+                if surface == "verified-export-stdout" and revoke == "after-screen":
+                    authorized = False
+
+            with (binding(verify=record, authorize=lambda *_: authorized),
+                  patch("qasensei_v2.cli.evidence.verify_export_v2", return_value=(raw, {}, {})),
+                  patch("qasensei_v2.cli.screen_artifact", side_effect=screen),
+                  patch("qasensei_v2.cli.write_all") as stdout):
+                status = dispatch_v2(args)
+            self.assertEqual(verified, [{"fixture": True}])
+            return status, [call.args[1] for call in stdout.call_args_list]
+
+        self.assertEqual(verify_command(None), (0, [raw]))
+        for revoke in ("verifier", "after-screen"):
+            with self.subTest(revoke=revoke):
+                self.assertEqual(verify_command(revoke), (2, []))
+
     def test_export_rechecks_originals_and_withholds_both_outputs(self):
         root_fixture = Path(__file__).resolve().parents[1] / "fixtures" / "notes-v2"
         oracle, _ = oracle_freeze(*(json.loads((root_fixture / name).read_bytes()) for name in (
@@ -557,5 +625,12 @@ class OutboundPrivacyTests(unittest.TestCase):
                 str(exported / "export.json"), sha256_bytes(raw), str(bundle),
             )
             self.assertEqual(obj, verified)
+            with binding(), patch("qasensei_v2.cli.write_all") as stdout:
+                self.assertEqual(dispatch_v2([
+                    "verify-export", "--format", "2", "--export", str(exported / "export.json"),
+                    "--export-sha256", sha256_bytes(raw), "--bundle", str(bundle),
+                ]), 0)
+            stdout.assert_called_once()
+            self.assertEqual(stdout.call_args.args[1], raw)
             for path, previous in snapshots.items():
                 self.assertEqual(path.read_bytes(), previous)
