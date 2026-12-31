@@ -641,6 +641,76 @@ class OutboundPrivacyTests(unittest.TestCase):
             for path, previous in snapshots.items():
                 self.assertEqual(path.read_bytes(), previous)
 
+    def test_export_rechecks_grants_at_each_write(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = self._make_export_bundle(root)
+            handoff = root / "selected-export.json"
+            report = root / "selected-report.json"
+            with binding():
+                export_bytes, _, report_bytes, _ = export_v2(str(bundle), str(handoff), report_out=str(report))
+            self.assertEqual(handoff.read_bytes(), export_bytes)
+            self.assertEqual(report.read_bytes(), report_bytes)
+
+            ensure_dir = evidence.ensure_dir_0700
+            write = evidence.write_exclusive
+            for event in ("handoff-screen", "handoff-verification", "directory-creation", "report-write"):
+                with self.subTest(event=event):
+                    output = root / event
+                    revoked = set()
+
+                    def verify(packet, **kwargs):
+                        verify_clean(packet, **kwargs)
+                        if packet["surface"] == "export-handoff":
+                            if event == "handoff-screen":
+                                raise ValueError("Synthetic handoff screening failure")
+                            if event == "handoff-verification":
+                                revoked.add("export-report")
+
+                    def ensure_and_revoke(path):
+                        ensure_dir(path)
+                        if event == "directory-creation":
+                            revoked.add("export-report")
+
+                    def write_and_revoke(path, data, **kwargs):
+                        write(path, data, **kwargs)
+                        if event == "report-write" and Path(path).name == "report.json":
+                            revoked.add("export-handoff")
+
+                    with (binding(verify=verify, authorize=lambda surface, _: surface not in revoked),
+                          patch.object(evidence, "ensure_dir_0700", side_effect=ensure_and_revoke),
+                          patch.object(evidence, "write_exclusive", side_effect=write_and_revoke)):
+                        with self.assertRaises(PrivacyRefusal):
+                            export_v2(str(bundle), str(output))
+                    if event == "report-write":
+                        self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                                         {"report.json": report_bytes})
+                    elif event == "handoff-screen":
+                        self.assertFalse(output.exists())
+                    elif output.exists():
+                        self.assertEqual(list(output.iterdir()), [])
+
+    def test_markdown_rechecks_grant_after_output_path_validation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "report.md"
+            bundle = root / "bundle"
+            bundle.mkdir()
+            check_location = evidence._is_inside
+            permitted = True
+
+            def check_and_revoke(path, parent):
+                nonlocal permitted
+                inside = check_location(path, parent)
+                permitted = False
+                return inside
+
+            with (binding(authorize=lambda *_: permitted),
+                  patch.object(evidence, "_is_inside", side_effect=check_and_revoke)):
+                with self.assertRaisesRegex(PrivacyRefusal, "no longer authorized"):
+                    evidence.render_markdown_v2({}, out_path=str(out), bundle_dir=str(bundle))
+            self.assertFalse(out.exists())
+
     def test_export_pins_bundle_bytes_validated_before_files_change(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

@@ -41,7 +41,7 @@ from .common import (
 )
 from . import provenance
 from .oracle import PLAN_SCHEMA
-from .outbound_privacy import PrivacyRefusal, current_privacy, screen_artifact
+from .outbound_privacy import PrivacyRefusal, authorize_artifact, current_privacy, screen_artifact
 
 MARKER_SCHEMA = "sensei.qa.marker/2.0"
 RECEIPT_SCHEMA = "sensei.qa.receipt/2.0"
@@ -1423,6 +1423,7 @@ def render_markdown_v2(report, out_path=None, *, bundle_dir=None):
         bundle_hint = bundle_dir or report.get("bundle")
         if isinstance(bundle_hint, str) and bundle_hint and _is_inside(out_path, bundle_hint):
             raise QAError("markdown output must be outside bundle directory", code="output_inside_bundle")
+        authorize_artifact("report-markdown")
         write_exclusive(out_path, sanitized, mode=0o600)
     return sanitized.decode("utf-8")
 
@@ -1611,7 +1612,9 @@ def export_v2(
     screen_artifact("export-handoff", export_bytes)
     if report_out is None and not os.path.isdir(out_path_or_dir):
         ensure_dir_0700(out_path_or_dir)
+    authorize_artifact("export-report")
     write_exclusive(report_path, report_bytes, mode=0o600)
+    authorize_artifact("export-handoff")
     write_exclusive(export_path, export_bytes, mode=0o600)
     return export_bytes, export_obj, report_bytes, report_obj
 
