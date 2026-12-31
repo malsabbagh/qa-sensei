@@ -1,5 +1,5 @@
 """Opt-in privacy through the production planner, HTTP sink and v2 evidence export."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import io
 import json
@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from qasensei_v2 import evidence
 from qasensei_v2.cli import dispatch_v2
 from qasensei_v2.common import QAError, canon, sha256_bytes
 from qasensei_v2.evidence import export_v2, run_v2_plan, verify_export_v2
@@ -574,7 +575,7 @@ class OutboundPrivacyTests(unittest.TestCase):
             with self.subTest(revoke=revoke):
                 self.assertEqual(verify_command(revoke), (2, []))
 
-    def test_export_rechecks_originals_and_withholds_both_outputs(self):
+    def _make_export_bundle(self, root):
         root_fixture = Path(__file__).resolve().parents[1] / "fixtures" / "notes-v2"
         oracle, _ = oracle_freeze(*(json.loads((root_fixture / name).read_bytes()) for name in (
             "inventory.json", "draft.json", "approval.json", "policy.json", "catalog.json",
@@ -586,12 +587,17 @@ class OutboundPrivacyTests(unittest.TestCase):
                           "digest_scope": "image_config", "expected_sha256": "a" * 64}},
             "fixture-double/1",
         )
+        plan_path = root / "plan.json"
+        plan_path.write_bytes(plan)
+        bundle = root / "bundle"
+        _, code = run_v2_plan(str(plan_path), sha256_bytes(plan), str(bundle))
+        self.assertEqual(code, 0)
+        return bundle
+
+    def test_export_rechecks_originals_and_withholds_both_outputs(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            plan_path = root / "plan.json"
-            plan_path.write_bytes(plan)
-            bundle = root / "bundle"
-            run_v2_plan(str(plan_path), sha256_bytes(plan), str(bundle))
+            bundle = self._make_export_bundle(root)
             snapshots = {p: p.read_bytes() for p in bundle.rglob("*") if p.is_file()}
             surfaces = []
 
@@ -634,3 +640,50 @@ class OutboundPrivacyTests(unittest.TestCase):
             self.assertEqual(stdout.call_args.args[1], raw)
             for path, previous in snapshots.items():
                 self.assertEqual(path.read_bytes(), previous)
+
+    def test_export_pins_bundle_bytes_validated_before_files_change(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = self._make_export_bundle(root)
+            paths = {role: bundle / name for role, name in (
+                ("manifest", "manifest.json"), ("receipt", "receipt.json"), ("marker", "COMPLETE"),
+            )}
+            original = {role: path.read_bytes() for role, path in paths.items()}
+            changed = {role: canon({**json.loads(raw), "synthetic_change": True})
+                       for role, raw in original.items()}
+            baseline = export_v2(str(bundle), str(root / "baseline"))
+            inspect = evidence.inspect_captures
+
+            def change_after_validation(*args, **kwargs):
+                result = inspect(*args, **kwargs)
+                for role, path in paths.items():
+                    path.write_bytes(changed[role])
+                return result
+
+            for privacy in (False, True):
+                with self.subTest(privacy=privacy):
+                    screened = {}
+
+                    def record(packet, **kwargs):
+                        screened[packet["surface"]] = packet["payload"]
+                        verify_clean(packet, **kwargs)
+
+                    output = root / ("privacy" if privacy else "standalone")
+                    scope = binding(verify=record) if privacy else nullcontext()
+                    try:
+                        with scope, patch.object(evidence, "inspect_captures", side_effect=change_after_validation):
+                            result = export_v2(str(bundle), str(output))
+                        self.assertEqual({role: path.read_bytes() for role, path in paths.items()}, changed)
+                        self.assertEqual(result, baseline)
+                        if privacy:
+                            for role, raw in original.items():
+                                self.assertEqual(screened[f"export-{role}"], json.loads(raw))
+                        export_path = str(output / "export.json")
+                        export_sha = sha256_bytes(result[0])
+                        with self.assertRaises(QAError) as mismatch:
+                            verify_export_v2(export_path, export_sha, str(bundle))
+                        self.assertEqual(mismatch.exception.code, "artifact_mismatch")
+                    finally:
+                        for role, path in paths.items():
+                            path.write_bytes(original[role])
+                    self.assertEqual(verify_export_v2(export_path, export_sha, str(bundle))[1], baseline[1])

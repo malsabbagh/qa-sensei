@@ -849,9 +849,16 @@ def _check_bundle_root(bundle_dir):
 
 def verify_v2_bundle(bundle_dir):
     """Verify a v2 bundle offline without mutating it."""
+    verified, _ = _verify_v2_bundle(bundle_dir)
+    return verified
+
+
+def _verify_v2_bundle(bundle_dir):
+    """Return the verified bundle and the original bytes used for export references."""
     _check_bundle_root(bundle_dir)
 
-    complete_obj = loads_strict(read_regular(os.path.join(bundle_dir, "COMPLETE"), limit=CAP))
+    complete_bytes = read_regular(os.path.join(bundle_dir, "COMPLETE"), limit=CAP)
+    complete_obj = loads_strict(complete_bytes)
     if (
         not isinstance(complete_obj, dict)
         or complete_obj.get("schema") != MARKER_SCHEMA
@@ -1026,7 +1033,11 @@ def verify_v2_bundle(bundle_dir):
             code="invalid_bundle",
         )
 
-    return receipt, plan, manifest, plan_sha
+    return (receipt, plan, manifest, plan_sha), {
+        "manifest.json": manifest_bytes,
+        "receipt.json": receipt_bytes,
+        "COMPLETE": complete_bytes,
+    }
 
 
 def _aggregate_criteria(plan, checks):
@@ -1154,7 +1165,30 @@ def build_report_v2(
     verification_obj=None,
 ):
     """Build deterministic sensei.qa.report/2.0 from a verified v2 bundle."""
-    receipt, plan, manifest, plan_sha = verify_v2_bundle(bundle_dir)
+    return _build_report_v2(
+        verify_v2_bundle(bundle_dir),
+        captures_dir=captures_dir,
+        build_receipt=build_receipt,
+        trusted_policy=trusted_policy,
+        expected_subject=expected_subject,
+        expected_stage=expected_stage,
+        expected_operation=expected_operation,
+        verification_obj=verification_obj,
+    )
+
+
+def _build_report_v2(
+    verified_bundle,
+    *,
+    captures_dir=None,
+    build_receipt=None,
+    trusted_policy=None,
+    expected_subject=None,
+    expected_stage=None,
+    expected_operation=None,
+    verification_obj=None,
+):
+    receipt, plan, _, plan_sha = verified_bundle
     declared_captures = receipt.get("declared_captures")
     if declared_captures is None:
         declared_captures = _plan_declared_captures(plan)
@@ -1393,20 +1427,6 @@ def render_markdown_v2(report, out_path=None, *, bundle_dir=None):
     return sanitized.decode("utf-8")
 
 
-def _rel_ref(role, producer, media_type, locator, path):
-    if not safe_rel(locator):
-        raise QAError(f"export ref locator must be relative: {locator!r}", code="unsafe_path")
-    digest, size = fp(path)
-    return {
-        "role": role,
-        "producer": producer,
-        "media_type": media_type,
-        "locator": locator,
-        "bytes": size,
-        "sha256": digest,
-    }
-
-
 def _validate_ref_obj(ref_obj):
     if not isinstance(ref_obj, dict):
         return False
@@ -1479,8 +1499,9 @@ def export_v2(
     if report_out is not None and _is_inside(report_out, bundle_dir):
         raise QAError("report output must be outside bundle", code="output_inside_bundle")
 
-    report_obj = build_report_v2(
-        bundle_dir,
+    verified_bundle, bundle_files = _verify_v2_bundle(bundle_dir)
+    report_obj = _build_report_v2(
+        verified_bundle,
         captures_dir=captures_dir,
         build_receipt=build_receipt,
         trusted_policy=trusted_policy,
@@ -1528,18 +1549,12 @@ def export_v2(
     }
 
     def bundle_ref(role, name):
-        path = os.path.join(bundle_dir, name)
-        locator = f"bundle/{name}"
-        if privacy is None:
-            return _rel_ref(role, "qasensei", "application/json", locator, path)
-        try:
-            data = read_regular(path, limit=CAP)
-        except (OSError, QAError):
-            raise PrivacyRefusal("export reference could not be read for privacy verification") from None
-        screen_artifact(f"export-{role}", data)
+        data = bundle_files[name]
+        if privacy is not None:
+            screen_artifact(f"export-{role}", data)
         return {
             "role": role, "producer": "qasensei", "media_type": "application/json",
-            "locator": locator, "bytes": len(data), "sha256": sha256_bytes(data),
+            "locator": f"bundle/{name}", "bytes": len(data), "sha256": sha256_bytes(data),
         }
 
     manifest_ref = bundle_ref("manifest", "manifest.json")
