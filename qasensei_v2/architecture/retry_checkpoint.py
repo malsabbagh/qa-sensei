@@ -45,8 +45,17 @@ def _write_record(root, name, record):
 
 
 def _matches_observation(intent, outcome):
-    return (isinstance(outcome, dict) and outcome.get("schema") == _REPORT
-            and outcome.get("status") in ("passed", "failed", "incomplete")
+    if not isinstance(outcome, dict) or outcome.get("schema") != _REPORT:
+        return False
+    status = outcome.get("status")
+    if status == "incomplete":
+        # The collector emits no rows when it cannot verify the native receipt.
+        # Preserve known missing checks, but leave an unverified intent unsettled.
+        observations = outcome.get("observations")
+        if (outcome.get("reason") != "missing_required_observation"
+                or not isinstance(observations, list) or not observations):
+            return False
+    return (status in ("passed", "failed", "incomplete")
             and isinstance(outcome.get("native_receipt_sha256"), str)
             and S64.fullmatch(outcome["native_receipt_sha256"])
             and outcome.get("native_plan_sha256") == intent.get("native_plan_sha256")
@@ -69,10 +78,15 @@ def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
         }
         _write_record(out_dir, _INTENT, intent)
 
-    outcome = _run_prepared_impact(
-        subject, binding["subject_sha256"], max_checks=binding["max_checks"], knowledge=knowledge,
-        before_execute=before_execute, prepared=prepared,
-    )
+    try:
+        outcome = _run_prepared_impact(
+            subject, binding["subject_sha256"], max_checks=binding["max_checks"], knowledge=knowledge,
+            before_execute=before_execute, prepared=prepared,
+        )
+    except (QAError, OSError, TypeError, ValueError, KeyError):
+        if intent is None:
+            raise
+        return _hold("retry_reconciliation_required")
     if intent is None:
         return outcome
     if not _matches_observation(intent, outcome):

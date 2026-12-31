@@ -52,6 +52,98 @@ class CheckpointTests(unittest.TestCase):
             cmd.append("--resume")
         return run_command(cmd, code)
 
+    def test_retry_impact_cli_preflight_errors_use_the_standard_refusal(self):
+        source = self.root / "source"
+        source.mkdir()
+        subject = {"runtime": {"service": {"root": str(source)}}}
+        options = self.inputs(subject)
+        existing = self.root / "existing.json"
+        existing.write_bytes(b"untouched")
+        cases = (
+            (["--resume"], "retry resume requires checkpoint-dir"),
+            (["--out", str(existing)], "new observation file"),
+            (["--out", str(source / "observations.json")], "observation output must be outside runtime source"),
+        )
+        for flags, message in cases:
+            with self.subTest(flags=flags):
+                command = [*cli_command(), "architecture", "retry-impact", *options, *flags]
+                proc = subprocess.run(command, capture_output=True, timeout=30, check=False)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertFalse(proc.stderr)
+                result = json.loads(proc.stdout)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["code"], "architecture_refused")
+                self.assertIn(message, result["error"])
+        self.assertEqual(existing.read_bytes(), b"untouched")
+        self.assertEqual(list(source.iterdir()), [])
+
+    def test_checkpoint_replays_verified_incomplete_evidence_and_holds_unobserved_intent(self):
+        subject = {"runtime": {}}
+        options = self.inputs(subject)
+        pin = sha256_bytes(canon(subject))
+        selection = {"selected": ["RetryBound", "FinalError", "SuccessfulCall"]}
+        oracle = {"selection_sha256": normalized_sha(selection), "runtime_vector_sha256": "4" * 64}
+
+        def observe(rows):
+            def execute(*args, before_execute, **kwargs):
+                before_execute(oracle, "1" * 64, "2" * 64, ["5" * 64])
+                return {
+                    "schema": retry_checkpoint._REPORT, "status": "incomplete", "reason": "missing_required_observation",
+                    "subject_sha256": pin, "policy_digest": retry_checkpoint._POLICY_SHA, "selection": selection,
+                    "native_plan_sha256": "1" * 64, "frozen_oracle_sha256": "2" * 64,
+                    "native_receipt_sha256": "3" * 64, "observations": rows,
+                }
+            return execute
+
+        cases = (
+            ("partial", [{"check_id": "RetryBound", "status": "passed", "required": True}], True),
+            ("unobserved", [], False),
+        )
+        for name, rows, terminal in cases:
+            with self.subTest(name=name):
+                checkpoint = self.root / name
+                with patch.object(retry_checkpoint, "prepare_retry_impact"), patch.object(
+                    retry_checkpoint, "_run_prepared_impact", side_effect=observe(rows),
+                ) as run:
+                    result = retry_checkpoint.checkpoint_retry_impact(checkpoint, subject, pin, max_checks=3)
+                    run.assert_called_once()
+                intent = json.loads((checkpoint / "retry-dispatch.json").read_bytes())
+                self.assertEqual(intent["binding"]["subject_sha256"], pin)
+                self.assertEqual(intent["binding"]["policy_digest"], retry_checkpoint._POLICY_SHA)
+                for field in ("snapshot_sha256", "scope_digest", "grant_sha256"):
+                    self.assertIsNone(intent["binding"][field])
+                self.assertEqual((checkpoint / "retry-completion.json").is_file(), terminal)
+                self.assertEqual(result["reason"], "missing_required_observation" if terminal
+                                 else "retry_reconciliation_required")
+
+                before = interest(checkpoint)
+                self.assertEqual(self.cli_retry(options, checkpoint, 2, resume=True), result)
+                self.assertEqual(interest(checkpoint), before)
+
+    def test_checkpoint_io_error_after_intent_requires_reconciliation(self):
+        subject = {"runtime": {}}
+        pin = sha256_bytes(canon(subject))
+        oracle = {"selection_sha256": "3" * 64, "runtime_vector_sha256": "4" * 64}
+
+        def run_with_io_error(*args, before_execute, **kwargs):
+            if after_intent:
+                before_execute(oracle, "1" * 64, "2" * 64, ["5" * 64])
+            raise OSError("fixture I/O failure")
+
+        for after_intent, expected in (
+            (False, "retry_checkpoint_unavailable"),
+            (True, "retry_reconciliation_required"),
+        ):
+            with self.subTest(after_intent=after_intent):
+                checkpoint = self.root / f"checkpoint-{after_intent}"
+                with patch.object(retry_checkpoint, "prepare_retry_impact"), patch.object(
+                    retry_checkpoint, "_run_prepared_impact", side_effect=run_with_io_error,
+                ):
+                    result = retry_checkpoint.checkpoint_retry_impact(checkpoint, subject, pin)
+                self.assertEqual(result["reason"], expected)
+                self.assertEqual((checkpoint / "retry-dispatch.json").exists(), after_intent)
+                self.assertFalse((checkpoint / "retry-completion.json").exists())
+
     def test_failed_candidate_terminal_replay_and_restored_evidence(self):
         subject = candidate(self.root / "negative", (3, 1, 3), service_before=3)
         raw, grant, roots = knowledge(subject)
