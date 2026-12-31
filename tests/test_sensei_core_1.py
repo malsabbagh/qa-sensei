@@ -7,10 +7,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from qasensei_v2.common import normalized_sha, sha256_bytes
+from qasensei_v2 import core_snapshot
+from qasensei_v2.architecture.intake import admit_knowledge
+from qasensei_v2.common import QAError, normalized_sha, sha256_bytes
 from qasensei_v2.core_snapshot import verify_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -134,6 +137,33 @@ class SnapshotTests(unittest.TestCase):
                 read.assert_not_called()
         for raw in (b'{"schema":1,"schema":2}', b"\xef\xbb\xbf" + encode(self.doc), b"\xff"):
             self.assertEqual(verify_snapshot(raw, grant=self.grant, roots=self.roots)["status"], "invalid")
+
+    def test_unavailable_snapshot_inputs_are_distinct_from_invalid_inputs(self):
+        snapshot, grant, roots = [self.work / (name + ".json") for name in ("snapshot", "grant", "roots")]
+        cases = (
+            (FileNotFoundError("private path"), "incomplete", "missing_snapshot_input"),
+            (PermissionError("private path"), "incomplete", "unreadable_snapshot_input"),
+            (QAError("private path", code="io_error"), "incomplete", "unreadable_snapshot_input"),
+            (QAError("private path", code="unsafe_path"), "invalid", "unreadable_snapshot_input"),
+        )
+        for error, status, reason in cases:
+            with self.subTest(error=type(error).__name__, status=status), patch(
+                "qasensei_v2.architecture.intake.read_regular", side_effect=error,
+            ):
+                self.assertEqual(admit_knowledge(snapshot, grant, roots).summary(), {"status": status, "reason": reason})
+        grant.write_bytes(b"{")
+        self.assertEqual(admit_knowledge(snapshot, grant, roots).status, "invalid")
+
+    def test_platform_without_safe_descriptor_reads_holds_before_git(self):
+        flags = ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK", "supports_dir_fd")
+        for missing in flags:
+            platform = SimpleNamespace(**{key: value for key, value in vars(os).items() if key != missing})
+            with self.subTest(missing=missing), patch.object(core_snapshot, "os", platform), patch.object(
+                core_snapshot, "_git",
+            ) as read:
+                result = verify_snapshot(encode(self.doc), grant=self.grant, roots=self.roots)
+                self.assertEqual(result, {"status": "incompatible", "reason": "source_platform_unsupported"})
+                read.assert_not_called()
 
     def test_pinned_evidence_and_worktree_are_independently_checked(self):
         doc, grant = deepcopy(self.doc), deepcopy(self.grant)

@@ -414,6 +414,7 @@ def admit_knowledge(snapshot_path, grant_path, roots_path):
         raw = read_regular(snapshot_path)
     except FileNotFoundError:
         return SnapshotAdmission("incomplete", "missing_snapshot_input")
-    except (OSError, QAError):
-        return SnapshotAdmission("invalid", "unreadable_snapshot_input")
+    except (OSError, QAError) as exc:
+        status = "incomplete" if isinstance(exc, OSError) or exc.code == "io_error" else "invalid"
+        return SnapshotAdmission(status, "unreadable_snapshot_input")
     return admit_snapshot(raw, grant=grant, roots=roots)

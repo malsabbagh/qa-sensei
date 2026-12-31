@@ -180,6 +180,9 @@ def _check_sources(roots, pins, facts):
     _require(isinstance(roots, dict), "source_roots")
     _require(roots.keys() <= pins.keys(), "outside_grant", "denied")
     _require(roots.keys() == pins.keys(), "missing_repository", "incomplete")
+    flags = ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")
+    _require(all(getattr(os, flag, 0) for flag in flags) and os.open in getattr(os, "supports_dir_fd", ()),
+             "source_platform_unsupported", "incompatible")
     files_by_repo = {repo: {} for repo in pins}
     for fact in facts:
         files_by_repo[fact["repo"]].setdefault(fact["path"], []).append(fact)
