@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from qasensei_v2.architecture import retry_checkpoint
 from qasensei_v2.architecture.retry import CLIENT_RETRY_POLICY
 from qasensei_v2.architecture.retry_impact import _check_receipt, run_retry_impact
 from qasensei_v2.common import canon, normalized_sha, sha256_bytes
@@ -265,6 +266,27 @@ class RetryImpactTests(unittest.TestCase):
             (Path(service["root"]) / "retry_service.py").write_bytes(layer(4))
             self.assertEqual(self.run_pilot(subject)["reason"], "replaced_or_missing_source")
             run.assert_not_called()
+
+    def test_checkpoint_execution_refuses_a_changed_canonical_subject(self):
+        subject = candidate(self.work / "case", (1, 1, 3), service_before=3)
+        pin = sha256_bytes(canon(subject))
+        prepared = retry_checkpoint.prepare_retry_impact(subject, pin, 3, None)
+        binding = retry_checkpoint._binding(pin, 3, None)
+        subject["changed"] = []
+        self.assertNotEqual(sha256_bytes(canon(subject)), pin)
+        checkpoint = self.work / "checkpoint"
+
+        with patch("qasensei_v2.architecture.retry_impact.collect_redacted_checks",
+                   side_effect=AssertionError("stale subject reached native dispatch")) as dispatch:
+            result = retry_checkpoint._execute(
+                out_dir=checkpoint, operation_id="retry-" + normalized_sha(binding),
+                subject=subject, binding=binding, knowledge=None, prepared=prepared,
+            )
+        self.assertEqual((result["status"], result["reason"], result["observations"]),
+                         ("incomplete", "missing_or_stale_subject", []))
+        dispatch.assert_not_called()
+        self.assertFalse((checkpoint / "retry-dispatch.json").exists())
+        self.assertFalse((checkpoint / "retry-completion.json").exists())
 
     def test_retry_subject_requires_a_json_object_before_creating_a_checkpoint(self):
         path = self.work / "array.json"

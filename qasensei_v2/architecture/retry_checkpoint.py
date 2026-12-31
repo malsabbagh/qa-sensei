@@ -72,6 +72,9 @@ def _matches_observation(intent, outcome):
 
 @planner_writer
 def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
+    # The prepared execution path does not repeat the independent subject pin check.
+    if sha256_bytes(canon(subject)) != binding["subject_sha256"]:
+        return _hold("missing_or_stale_subject")
     intent = None
 
     def before_execute(oracle, plan_sha, oracle_sha, requests):
