@@ -167,9 +167,10 @@ def _read_source(root, path, remaining):
             parent = os.open(component, directory_flags, dir_fd=parent)
             stack.callback(os.close, parent)
         fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        stream = stack.enter_context(os.fdopen(fd, "rb"))
+        stack.callback(os.close, fd)
         mode = os.fstat(fd).st_mode
         _require(stat.S_ISREG(mode), "source_type")
+        stream = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
         limit = min(CAP, remaining)
         data = stream.read(limit + 1)
         _require(len(data) <= limit, "source_read_limit", "incomplete")

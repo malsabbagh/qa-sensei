@@ -1,6 +1,7 @@
 """Offline synthetic inputs for the opt-in QA knowledge reader."""
 
 from copy import deepcopy
+import errno
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from qasensei_v2 import core_snapshot
 from qasensei_v2.architecture.intake import admit_knowledge
@@ -177,14 +178,67 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(result, {"status": "incompatible", "reason": "source_platform_unsupported"})
                 read.assert_not_called()
 
+    def test_nested_source_closes_descriptors_on_read_and_refusal(self):
+        nested = self.work / "one" / "two"
+        nested.mkdir(parents=True)
+        (nested / "directory").mkdir()
+        data = b"synthetic source\n"
+        (nested / "source.py").write_bytes(data)
+        cases = (
+            ("read", "source.py", Mock(wraps=os.fdopen)),
+            ("directory", "directory", Mock(wraps=os.fdopen)),
+            ("fdopen failure", "source.py", Mock(side_effect=OSError("fixture cannot wrap descriptor"))),
+        )
+        for case, filename, fdopen in cases:
+            with self.subTest(case=case):
+                opened = []
+
+                def track_open(path, flags, **kwargs):
+                    fd = os.open(path, flags, **kwargs)
+                    opened.append((fd, flags))
+                    return fd
+
+                platform = SimpleNamespace(**(vars(os) | {"open": track_open, "fdopen": fdopen}))
+                try:
+                    with patch.object(core_snapshot, "os", platform):
+                        path = f"one/two/{filename}"
+                        if case == "read":
+                            self.assertEqual(core_snapshot._read_source(self.work, path, len(data)), (data, b"100644"))
+                        elif case == "directory":
+                            with self.assertRaises(core_snapshot._Refusal) as refused:
+                                core_snapshot._read_source(self.work, path, len(data))
+                            self.assertEqual(refused.exception.reason, "source_type")
+                            fdopen.assert_not_called()
+                        else:
+                            with self.assertRaisesRegex(OSError, "cannot wrap descriptor"):
+                                core_snapshot._read_source(self.work, path, len(data))
+                finally:
+                    leaked = []
+                    for fd, _ in opened:
+                        try:
+                            os.fstat(fd)
+                        except OSError as exc:
+                            self.assertEqual(exc.errno, errno.EBADF)
+                        else:
+                            leaked.append(fd)
+                            os.close(fd)
+                    self.assertEqual(leaked, [])
+                self.assertEqual(len(opened), 4)
+                self.assertTrue(opened[-1][1] & os.O_NONBLOCK)
+
     def test_pinned_evidence_and_worktree_are_independently_checked(self):
         doc, grant = deepcopy(self.doc), deepcopy(self.grant)
         doc["facts"][0]["evidence_digest"] = "f" * 64
         self.assertEqual(verify_snapshot(seal(doc, grant), grant=grant, roots=self.roots)["status"], "stale")
-        (Path(self.roots["app"]) / "app.py").write_text("changed\n")
+        source = Path(self.roots["app"]) / "app.py"
+        source.write_text("changed\n")
         self.assertEqual(verify_snapshot(encode(self.doc), grant=self.grant, roots=self.roots)["status"], "stale")
         self.assertEqual(verify_snapshot(encode(self.doc), grant=self.grant,
                                          roots={"app": self.roots["app"]})["status"], "incomplete")
+        source.unlink()
+        source.mkdir()
+        self.assertEqual(verify_snapshot(encode(self.doc), grant=self.grant, roots=self.roots),
+                         {"status": "invalid", "reason": "source_type"})
 
     def test_fact_coverage_cannot_change_native_baseline_or_fill_required_admission(self):
         fixture = ROOT / "fixtures/architecture/standalone"
