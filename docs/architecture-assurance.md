@@ -273,3 +273,44 @@ grant's policy digest must match the approved baseline digest. A refused or
 incomplete snapshot stops that preview. Omit all three flags for new jobs to
 use the standalone flow. Native approvals, previously frozen oracles and
 workspace v1 receipts retain their own inputs and identities.
+
+## Run the client-owned retry impact pilot
+
+`qa-sensei architecture retry-impact` is the offline client-owned control.
+Its approved policy fixes the operation `checkout.read`, dependency
+`inventory.read`, ordered gateway, service and client layers, and a limit
+of three downstream attempts including the initial call. The QA-owned
+`CLIENT_RETRY_POLICY` in `qasensei_v2.architecture.retry` defines the policy
+digest. Use the original synthetic wheel and subject builders in
+`tests/test_sensei_core_2.py` to reproduce the pilot.
+
+```sh
+qa-sensei architecture retry-impact --subject subject.json \
+  --subject-sha256 "$SUBJECT_SHA256" --max-checks 5 --out observations.json
+```
+
+Supply the SHA-256 of the exact canonical QA subject JSON (including its
+trailing newline) through an independent local handoff. The
+`sensei.qa.client-retry-subject/1.0` document pins the policy digest, three
+role-specific repositories and wheel build receipts, the QA probe wheel,
+its hash-pinned offline lock and changed roles. The pilot accepts bounded
+single-module Python fixture wheels. The runner verifies the Git candidates
+and wheel bytes before and after execution, and the probe checks that the
+modules it loads from the isolated installation match the tracked files.
+The observations export includes commitment hashes for each runtime build
+receipt, the independently frozen oracle and the actual native QA receipt.
+The disposable native bundle and raw logs are cleaned after projection.
+Treat the export as local evidence from the run. Replaying the export
+cannot reproduce or replace its runtime observations.
+
+The optional `--knowledge-snapshot`, `--knowledge-grant` and
+`--knowledge-roots` inputs must match the policy and entire runtime vector.
+An admitted graph orders additional approved checks within `--max-checks`
+and reports unmapped dependencies and absent expected graph edges. The
+native probe independently checks all required behavior across all three
+runtime roles, even when knowledge coverage omits an edge. The count,
+final-error and successful-call checks are mandatory. A retry recovery
+check and a nonretryable error check use remaining slots. Budget below three,
+absent peers and stale pins hold execution. The command exits 0 for
+passed, 1 for a witnessed mismatch and 2 for incomplete evidence. The
+count and propagation probes leave ownership and jitter unverified.

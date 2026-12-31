@@ -62,3 +62,4 @@ include tests/test_planner_route_overrides.py tests/test_planner_stage_manifests
 include fixtures/llm-routing/provider-capability-vectors-v1.json
 include tests/test_planner_budgets.py
 include tests/test_sensei_core_1.py
+include tests/test_sensei_core_2.py

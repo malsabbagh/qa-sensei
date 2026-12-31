@@ -1,0 +1,213 @@
+"""Original prebuilt controls for independently observed client retry behavior."""
+
+from base64 import urlsafe_b64encode
+from copy import deepcopy
+import hashlib
+from importlib.resources import files
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from qasensei_v2.architecture.retry import CLIENT_RETRY_POLICY
+from qasensei_v2.architecture.retry_impact import run_retry_impact
+from qasensei_v2.common import canon, normalized_sha, sha256_bytes
+from qasensei_v2.core_snapshot import admit_snapshot
+from qasensei_v2.oracle import verify_source_candidate
+from test_sensei_core_1 import checkout, cli_command, encode, git, seal
+
+
+def write_wheel(path, name, module, source, *, probe=False):
+    folder = name.replace("-", "_") + "-1.0.dist-info"
+    members = {
+        module + ".py": source,
+        folder + "/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n".encode(),
+        folder + "/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    if probe:
+        members[folder + "/entry_points.txt"] = (
+            b"[console_scripts]\nqa-retry-impact-probe = qa_retry_impact_probe:main\n"
+        )
+    record = []
+    for filename, data in members.items():
+        digest = urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        record.append(f"{filename},sha256={digest},{len(data)}\n")
+    manifest = folder + "/RECORD"
+    members[manifest] = ("".join(record) + f"{manifest},,\n").encode()
+    with zipfile.ZipFile(path, "w") as wheel:
+        for filename, data in members.items():
+            wheel.writestr(zipfile.ZipInfo(filename), data)
+
+
+def layer(attempts):
+    return f"""def invoke(call, sleep):
+    for attempt in range({attempts}):
+        try:
+            return call()
+        except RuntimeError as error:
+            if not getattr(error, "retryable", False) or attempt + 1 == {attempts}:
+                raise
+            sleep(10)
+""".encode()
+
+
+def candidate(work, attempts, service_before=None):
+    work.mkdir()
+    runtime = {}
+    all_wheels = {}
+    for role, count in zip(("gateway", "service", "client"), attempts, strict=True):
+        module = "retry_" + role
+        name = "retry-" + role
+        root = work / role
+        initial = service_before if role == "service" and service_before is not None else count
+        pin = checkout(root, {module + ".py": layer(initial)})
+        base_commit = pin["commit"]
+        if initial != count:
+            (root / (module + ".py")).write_bytes(layer(count))
+            git(root, "add", ".")
+            git(root, "-c", "user.name=Synthetic QA", "-c", "user.email=qa@example.invalid",
+                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "service only")
+            pin.update(commit=git(root, "rev-parse", "HEAD"), tree=git(root, "rev-parse", "HEAD^{tree}"))
+        wheel = work / (module + "-1.0-py3-none-any.whl")
+        write_wheel(wheel, name, module, layer(count))
+        wheel_sha = sha256_bytes(wheel.read_bytes())
+        all_wheels[name] = wheel_sha
+        candidate_pin = verify_source_candidate(str(root), pin["commit"], base_commit)
+        receipt = {
+            "schema": "sensei.code.build-receipt/1.0", "repository": role, "base_commit": base_commit,
+            "commit": pin["commit"], "tree": pin["tree"], "diff_sha256": candidate_pin["diff_sha256"],
+            "output_sha256": wheel_sha, "recipe_sha256": normalized_sha("synthetic-wheel-writer"),
+            "materials_sha256": normalized_sha({"repo_id": role, "commit": pin["commit"], "tree": pin["tree"]}),
+            "builder_id": "synthetic-builder", "builder_profile": "local-synthetic", "producer": "qa-fixture",
+            "stage": "pre_merge", "operation_id": "synthetic-build-" + role, "output_kind": "wheel",
+            "platform": "py3-none-any", "digest_scope": "wheel_archive", "digest_algorithm": "sha256",
+        }
+        runtime[role] = {"repo": role, "root": str(root), "wheel": str(wheel),
+                         "commit": pin["commit"], "tree": pin["tree"], "receipt": receipt}
+    probe_name = "qa-retry-impact-probe"
+    probe = work / "qa_retry_impact_probe-1.0-py3-none-any.whl"
+    probe_source = files("qasensei_v2.architecture").joinpath("retry_probe.py").read_bytes()
+    write_wheel(probe, probe_name, "qa_retry_impact_probe", probe_source, probe=True)
+    all_wheels[probe_name] = sha256_bytes(probe.read_bytes())
+    lock = work / "requirements.lock"
+    lock.write_text("".join(f"{name}==1.0 --hash=sha256:{digest}\n" for name, digest in sorted(all_wheels.items())))
+    return {"schema": "sensei.qa.client-retry-subject/1.0", "policy_digest": normalized_sha(CLIENT_RETRY_POLICY),
+            "runtime": runtime, "probe": {"path": str(probe), "sha256": all_wheels[probe_name]},
+            "lock": {"path": str(lock), "sha256": sha256_bytes(lock.read_bytes())},
+            "changed": ["service"] if service_before != attempts[1] else []}
+
+
+def knowledge(subject):
+    """The snapshot omits gateway entirely from the graph and claims a pass."""
+    roots = {}
+    paths = {}
+    pins = []
+    facts = []
+    for role, row in sorted(subject["runtime"].items()):
+        roots[role] = row["root"]
+        pins.append({"id": role, "commit": row["commit"], "tree": row["tree"]})
+        path = f"retry_{role}.py"
+        paths[role] = [path]
+        if role == "gateway":
+            continue
+        file = Path(row["root"]) / path
+        fact = {"repo": role, "path": path, "blob": git(row["root"], "rev-parse", "HEAD:" + path),
+                "start": 1, "end": 1, "kind": "call", "subject": "retry_service.invoke",
+                "target": "retry_client.invoke", "origin": "observed", "confidence": "exact",
+                "evidence_digest": sha256_bytes(file.read_bytes())}
+        if role == "client":
+            fact.update(kind="hint", subject="PassingAssertion", target="RetryBound",
+                        origin="generated", confidence="advisory")
+        facts.append(fact)
+    grant = {"producer": "qa-fixture", "extractor": "python-ast.v1", "scope_digest": "e" * 64,
+             "policy_digest": subject["policy_digest"], "repositories": pins, "paths": paths}
+    doc = {k: deepcopy(v) for k, v in grant.items() if k != "paths"}
+    doc.update(schema="sensei.knowledge/1", coverage="complete", omissions=0, redaction="passed", facts=facts)
+    return seal(doc, grant), grant, roots
+
+
+class RetryImpactTests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def run_pilot(self, subject, **options):
+        return run_retry_impact(subject, sha256_bytes(canon(subject)), **options)
+
+    def test_prebuilt_negative_feasible_and_unchanged_wheels(self):
+        controls = [
+            ("amplified-baseline", (3, 3, 3), 3, 27, "failed"),
+            ("service-only-negative", (3, 1, 3), 3, 9, "failed"),
+            ("feasible-baseline", (1, 3, 3), 3, 9, "failed"),
+            ("feasible", (1, 1, 3), 3, 3, "passed"),
+            ("unchanged", (1, 1, 3), 1, 3, "passed"),
+        ]
+        for name, attempts, initial, count, status in controls:
+            with self.subTest(name=name):
+                subject = candidate(self.work / name, attempts, service_before=initial)
+                raw, grant, roots = knowledge(subject)
+                supplied = admit_snapshot(raw, grant=grant, roots=roots)
+                self.assertEqual(supplied.status, "verified", supplied.summary())
+                if name == "unchanged":
+                    handoff = self.work / "subject.json"
+                    handoff.write_bytes(canon(subject))
+                    output = self.work / "observations.json"
+                    proc = subprocess.run(
+                        [*cli_command(), "architecture", "retry-impact",
+                         "--subject", str(handoff), "--subject-sha256", sha256_bytes(handoff.read_bytes()),
+                         "--max-checks", "3", "--out", str(output)],
+                        capture_output=True, timeout=90, check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    result = json.loads(proc.stdout)
+                    self.assertEqual(result, json.loads(output.read_bytes()))
+                else:
+                    result = self.run_pilot(subject, knowledge=supplied, max_checks=5 if name == "feasible" else 3)
+                    self.assertEqual(result["selection"]["missing_required_knowledge_edges"], 1)
+                self.assertEqual(result["status"], status, result)
+                self.assertEqual(result["candidate_receipt_sha256"],
+                                 normalized_sha(subject["runtime"]["service"]["receipt"]))
+                self.assertNotIn(str(self.work), encode(result).decode())
+                self.assertEqual(result["selection"]["required"], ["RetryBound", "FinalError", "SuccessfulCall"])
+                self.assertEqual(result["observations"][0]["attempts"], count)
+                self.assertTrue(result["observations"][1]["error_preserved"])
+                self.assertTrue(result["observations"][2]["success_preserved"])
+                if name == "feasible":
+                    self.assertEqual([row["status"] for row in result["observations"]], ["passed"] * 5)
+                self.assertEqual(result["limitations"], ["retry_owner_unverified", "jitter_unverified"])
+
+    def test_incomplete_preflight_has_no_dispatch(self):
+        subject = candidate(self.work / "case", (1, 1, 3), service_before=3)
+        raw, grant, roots = knowledge(subject)
+        reduced = deepcopy(grant)
+        reduced["paths"]["client"] = []
+        denied = admit_snapshot(raw, grant=reduced, roots=roots)
+        with patch("qasensei_v2.architecture.retry_impact.collect_redacted_checks") as run:
+            self.assertEqual(self.run_pilot(subject, max_checks=2)["reason"], "mandatory_check_budget_exhausted")
+            self.assertEqual(self.run_pilot(subject, knowledge=denied)["reason"], "knowledge_denied")
+            missing = deepcopy(subject)
+            missing["runtime"].pop("client")
+            self.assertEqual(self.run_pilot(missing)["reason"], "missing_runtime_peer")
+            service = subject["runtime"]["service"]
+            wheel = Path(service["wheel"])
+            wheel.write_bytes(wheel.read_bytes() + b"stale")
+            self.assertEqual(self.run_pilot(subject)["reason"], "stale_runtime_wheel")
+            (Path(service["root"]) / "retry_service.py").write_bytes(layer(4))
+            self.assertEqual(self.run_pilot(subject)["reason"], "replaced_or_missing_source")
+            run.assert_not_called()
+
+    def test_advisory_rank_and_unknown_dependency_are_bounded(self):
+        subject = candidate(self.work / "case", (1, 1, 3), service_before=3)
+        raw, grant, roots = knowledge(subject)
+        doc = json.loads(raw)
+        fact = next(fact for fact in doc["facts"] if fact["kind"] == "call")
+        fact["target"] = "unmapped.invoke"
+        supplied = admit_snapshot(seal(doc, grant), grant=grant, roots=roots)
+        with patch("qasensei_v2.architecture.retry_impact.collect_redacted_checks", return_value=([], {})):
+            result = self.run_pilot(subject, knowledge=supplied, max_checks=4)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["selection"]["unmapped_dependencies"], 1)
+        self.assertEqual(result["selection"]["selected"], ["RetryBound", "FinalError", "SuccessfulCall", "NonRetryable"])
+        self.assertEqual(result["selection"]["omitted"], {"RetryRecovery": "check_budget"})

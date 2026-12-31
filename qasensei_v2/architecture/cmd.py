@@ -25,9 +25,9 @@ def dispatch(argv, parser_class):
     parser = parser_class(prog="qa-sensei architecture", allow_abbrev=False)
     commands = parser.add_subparsers(dest="operation", required=True)
     for op in ("inventory", "preview", "snapshot-preview", "freeze", "run", "verify",
-               "retry-preview", "retry-freeze", "retry-run", "retry-verify"):
+               "retry-preview", "retry-freeze", "retry-run", "retry-verify", "retry-impact"):
         sub = commands.add_parser(op, allow_abbrev=False)
-        if op in ("snapshot-preview", "preview"):
+        if op in ("snapshot-preview", "preview", "retry-impact"):
             required = op == "snapshot-preview"
             sub.add_argument("--knowledge-snapshot", required=required)
             sub.add_argument("--knowledge-grant", required=required)
@@ -54,6 +54,11 @@ def dispatch(argv, parser_class):
             sub.add_argument("--frozen", required=True)
             sub.add_argument("--subject", required=True)
             sub.add_argument("--subject-sha256", required=True)
+        if op == "retry-impact":
+            sub.add_argument("--subject", required=True)
+            sub.add_argument("--subject-sha256", required=True)
+            sub.add_argument("--max-checks", type=int, default=5)
+            sub.add_argument("--out", type=Path)
         if op == "retry-run":
             sub.add_argument("--rule-id")
             sub.add_argument("--mode", choices=("retryable_503", "non_retryable_400", "missing_trace"),
@@ -65,7 +70,7 @@ def dispatch(argv, parser_class):
     flags = [arg.partition("=")[0] for arg in argv if arg.startswith("--")]
     require(len(flags) == len(set(flags)), "duplicate architecture option")
     args = parser.parse_args(argv)
-    if args.operation in ("snapshot-preview", "preview"):
+    if args.operation in ("snapshot-preview", "preview", "retry-impact"):
         paths = (args.knowledge_snapshot, args.knowledge_grant, args.knowledge_roots)
         if any(path is not None for path in paths):
             require(all(path is not None for path in paths), "all knowledge inputs are required")
@@ -73,15 +78,42 @@ def dispatch(argv, parser_class):
             if args.operation == "snapshot-preview" or admission.status != "verified":
                 emit(admission.summary())
                 return 0 if admission.status == "verified" else 2
-            if args.approved_baseline != admission.policy_digest:
+            if args.operation == "preview" and args.approved_baseline != admission.policy_digest:
                 emit({"status": "denied", "reason": "approved_baseline_mismatch"})
                 return 2
-            args.knowledge = admission.summary()
+            args.knowledge = admission
+    if args.operation == "retry-impact":
+        return _retry_impact(args)
     try:
         emit(_invoke(args))
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
         raise QAError(f"architecture handoff failed ({type(exc).__name__}): {exc}", code="architecture_refused") from exc
     return 0
+
+
+def _retry_impact(args):
+    from .retry_impact import run_retry_impact
+
+    try:
+        subject = pinned(args.subject, args.subject_sha256)
+    except (QAError, OSError):
+        emit({"status": "incomplete", "reason": "missing_or_stale_subject"})
+        return 2
+    if args.out is not None:
+        require(not args.out.exists() and not args.out.is_symlink()
+                and args.out.parent.is_dir(), "new observation file and existing output directory required")
+        output = args.out.resolve()
+        rows = subject.get("runtime", {})
+        require(isinstance(rows, dict) and all(
+            isinstance(row, dict) and isinstance(row.get("root"), str)
+            and not output.is_relative_to(Path(row["root"]).resolve()) for row in rows.values()
+        ), "observation output must be outside runtime source")
+    result = run_retry_impact(subject, args.subject_sha256, max_checks=args.max_checks,
+                              knowledge=getattr(args, "knowledge", None))
+    if args.out is not None:
+        write_exclusive(args.out, canon(result))
+    emit(result)
+    return {"passed": 0, "failed": 1, "incomplete": 2}[result["status"]]
 
 
 def _invoke(args):
@@ -125,7 +157,7 @@ def _invoke(args):
         plan = preview(base, args.approved_baseline, mapping)
         result = {"preview": plan, "preview_sha256": normalized_sha(plan)}
         if hasattr(args, "knowledge"):
-            result["knowledge"] = args.knowledge
+            result["knowledge"] = args.knowledge.summary()
         return result
     approval = pinned(args.approval, args.approval_sha256)
     raw = canon(freeze(base, args.approved_baseline, mapping, approval))

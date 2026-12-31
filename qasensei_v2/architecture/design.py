@@ -175,3 +175,37 @@ def verify_frozen(frozen):
     rebuilt = freeze(base, digest(base), frozen["mapping"], frozen["approval"])
     require(canon(rebuilt) == canon(frozen), "frozen native oracle mismatch")
     return unique(frozen["mapping"]["mappings"], "rule_id")
+
+
+def plan_test_impact(required, optional, components, changed, limit, *, knowledge=None, mandatory_edges=()):
+    """Use admitted observations only to rank optional, QA-owned test IDs."""
+    from ..planner.budgets import allocate_verification_checks
+
+    # `components` maps trusted repo/path pairs to the owner's component and
+    # entry symbol. Edges outside this map are gaps, never discovered commands.
+    owners = {symbol: name for name, symbol in components.values()}
+    impacted = set(changed)
+    dependencies = set()
+    gaps = 0
+    if knowledge is not None:
+        for fact in knowledge.observed:
+            if fact["kind"] not in ("call", "import"):
+                continue
+            owner = components.get((fact["repo"], fact["path"]))
+            target = owners.get(fact["target"])
+            if owner is None or target is None:
+                gaps += 1
+                continue
+            dependencies.add((owner[0], target))
+    for _ in range(len(components)):
+        reverse_callers = {caller for caller, callee in dependencies if callee in impacted}
+        if reverse_callers <= impacted:
+            break
+        impacted.update(reverse_callers)
+    ranked = sorted(optional, key=lambda test: (-len(impacted.intersection(optional[test])), test))
+    selected, reason = allocate_verification_checks(required, ranked, limit)
+    omitted = {test: "check_budget" if reason is None else reason for test in ranked if test not in selected}
+    missing_edges = len(set(mandatory_edges) - dependencies) if knowledge is not None else 0
+    return {"required": list(required), "selected": list(selected), "omitted": omitted,
+            "impacted_components": sorted(impacted), "unmapped_dependencies": gaps,
+            "missing_required_knowledge_edges": missing_edges, "reason": reason}
