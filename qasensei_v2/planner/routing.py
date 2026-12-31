@@ -129,14 +129,19 @@ def _validate_base_url(provider: str, raw_url: str, path: str) -> str:
             code="invalid_routing_config",
         )
     cleaned = raw_url.strip().rstrip("/")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port  # Validate the port as well as the split URL.
+    except ValueError:
+        raise QAError(f"{path}.base_url has an invalid hostname or port",
+                      code="invalid_routing_config") from None
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise QAError(
             f"{path}.base_url must use http/https with a valid hostname",
             code="invalid_routing_config",
             details={"base_url_host": parsed.hostname or ""},
         )
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
         raise QAError(
             f"{path}.base_url must not contain credentials, query, or fragment",
             code="invalid_routing_config",

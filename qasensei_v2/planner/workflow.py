@@ -1030,6 +1030,11 @@ def _try_reuse_prior(
 
 
 def _ensure_route_credentials(route: dict, stage_id: str) -> None:
+    """Check standalone admission and defer selected-route authentication to dispatch.
+
+    Selected compatibility runs without inspecting credentials. The native
+    HTTP sender or CLI preflight enforces authentication before recording a send.
+    """
     if route.get("provider") == "unconfigured":
         raise QAError(
             f"stage '{stage_id}' has no configured LLM route",
