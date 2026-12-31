@@ -112,13 +112,14 @@ class _Boundary:
         _check_inline(result)
         return result
 
-    def verify(self, kind, destination, payload):
+    def verify(self, kind, destination, payload) -> bytes:
         if current_privacy() is not self:
             raise PrivacyRefusal("privacy task binding changed")
+        artifact = {"surface": kind, "destination": destination, "payload": payload}
+        frozen = _snapshot(artifact)
         self.authorize_destination(kind, destination)
         # The decoded copy retains the exact logical structure, including
         # nested strings and keys. The caller keeps the immutable wire bytes.
-        frozen = _snapshot({"surface": kind, "destination": destination, "payload": payload})
         detached = loads_strict(frozen)
         try:
             approved = self.require_clean(detached, policy=self.policy, native_action="continue")
@@ -126,13 +127,14 @@ class _Boundary:
             raise PrivacyRefusal("final local privacy verification failed") from None
         if approved is not None:
             raise PrivacyRefusal("final local privacy verification returned an invalid decision")
-        if (_snapshot(detached) != frozen
-                or _snapshot({"surface": kind, "destination": destination, "payload": payload}) != frozen):
-            raise PrivacyRefusal("payload changed during final privacy verification")
         self.authorize_destination(kind, destination)
+        if _snapshot(detached) != frozen or _snapshot(artifact) != frozen:
+            raise PrivacyRefusal("payload changed during final privacy verification")
+        return _snapshot(detached["payload"])
 
 
 _active: ContextVar[_Boundary | None] = ContextVar("qa_outbound_privacy", default=None)
+_SHARED_ARTIFACT = "qa-shared-artifact"
 
 
 def current_privacy():
@@ -173,15 +175,28 @@ def check_model_input(packet):
     _check_inline(packet)
 
 
-def screen_artifact(kind, data: bytes, *, text=False, destination="qa-shared-artifact"):
+def authorize_artifact(kind, *, destination=_SHARED_ARTIFACT):
+    """Recheck the grant when an intervening artifact operation precedes a write."""
+    privacy = current_privacy()
+    if privacy is not None:
+        privacy.authorize_destination(kind, destination)
+
+
+def screen_artifact(kind, data: bytes, *, text=False, destination=_SHARED_ARTIFACT):
     """Check rendered evidence. The verifier sees a string for text, JSON for other surfaces."""
     privacy = current_privacy()
     if privacy is None:
         return
+    if type(data) is not bytes:
+        raise PrivacyRefusal("privacy verification requires immutable artifact bytes")
     if len(data) > CAP:
         raise PrivacyRefusal("outward QA artifact exceeds the byte limit")
     try:
         value = data.decode("utf-8") if text else loads_strict(data)
     except (QAError, UnicodeError):
         raise PrivacyRefusal("outward QA artifact is not verifiable UTF-8") from None
-    privacy.verify(kind, destination, value)
+    # Compare the strict interpretation of the exact bytes with the value
+    # approved by the verifier. Original JSON formatting and text are retained.
+    rendered = _snapshot(value)
+    if privacy.verify(kind, destination, value) != rendered:
+        raise PrivacyRefusal("rendered artifact differs from the privacy-verified payload")
