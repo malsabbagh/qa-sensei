@@ -13,8 +13,13 @@ _OUTCOME = "retry-completion.json"
 _SCHEMA = "sensei.qa.retry-checkpoint/1"
 
 
-def _hold(reason):
-    return {"schema": _REPORT, "status": "incomplete", "reason": reason, "observations": []}
+def _hold(reason, *, error=None):
+    outcome = {"schema": _REPORT, "status": "incomplete", "reason": reason, "observations": []}
+    if isinstance(error, KeyError):
+        outcome["error_type"] = "KeyError"
+    elif isinstance(error, TypeError):
+        outcome["error_type"] = "TypeError"
+    return outcome
 
 
 def _binding(subject_sha, max_checks, knowledge):
@@ -83,10 +88,10 @@ def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
             subject, binding["subject_sha256"], max_checks=binding["max_checks"], knowledge=knowledge,
             before_execute=before_execute, prepared=prepared,
         )
-    except (QAError, OSError, TypeError, ValueError, KeyError):
+    except (QAError, OSError, TypeError, ValueError, KeyError) as exc:
         if intent is None:
             raise
-        return _hold("retry_reconciliation_required")
+        return _hold("retry_reconciliation_required", error=exc)
     if intent is None:
         return outcome
     if not _matches_observation(intent, outcome):
@@ -141,5 +146,5 @@ def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowled
         return _hold(str(exc))
     except FileNotFoundError:
         return _hold("retry_reconciliation_required" if resume else "missing_checkpoint_parent")
-    except (QAError, OSError, TypeError, ValueError, KeyError):
-        return _hold("retry_checkpoint_unavailable")
+    except (QAError, OSError, TypeError, ValueError, KeyError) as exc:
+        return _hold("retry_checkpoint_unavailable", error=exc)
