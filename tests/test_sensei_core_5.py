@@ -144,6 +144,35 @@ class CheckpointTests(unittest.TestCase):
                 self.assertEqual((checkpoint / "retry-dispatch.json").exists(), after_intent)
                 self.assertFalse((checkpoint / "retry-completion.json").exists())
 
+    def test_checkpoint_programming_errors_report_only_the_error_type(self):
+        subject = {"runtime": {}}
+        pin = sha256_bytes(canon(subject))
+        oracle = {"selection_sha256": "3" * 64, "runtime_vector_sha256": "4" * 64}
+        diagnostic = "private fixture implementation detail"
+
+        def fail_after_intent(*args, before_execute, **kwargs):
+            before_execute(oracle, "1" * 64, "2" * 64, ["5" * 64])
+            raise TypeError(diagnostic)
+
+        before = self.root / "before-intent"
+        with patch.object(retry_checkpoint, "prepare_retry_impact", side_effect=KeyError(diagnostic)):
+            result = retry_checkpoint.checkpoint_retry_impact(before, subject, pin)
+        self.assertEqual(result["reason"], "retry_checkpoint_unavailable")
+        self.assertEqual(result["error_type"], "KeyError")
+        self.assertNotIn(diagnostic.encode(), canon(result))
+        self.assertFalse(before.exists())
+
+        after = self.root / "after-intent"
+        with patch.object(retry_checkpoint, "prepare_retry_impact"), patch.object(
+            retry_checkpoint, "_run_prepared_impact", side_effect=fail_after_intent,
+        ):
+            result = retry_checkpoint.checkpoint_retry_impact(after, subject, pin)
+        self.assertEqual(result["reason"], "retry_reconciliation_required")
+        self.assertEqual(result["error_type"], "TypeError")
+        self.assertNotIn(diagnostic.encode(), canon(result))
+        self.assertTrue((after / "retry-dispatch.json").is_file())
+        self.assertFalse((after / "retry-completion.json").exists())
+
     def test_failed_candidate_terminal_replay_and_restored_evidence(self):
         subject = candidate(self.root / "negative", (3, 1, 3), service_before=3)
         raw, grant, roots = knowledge(subject)
