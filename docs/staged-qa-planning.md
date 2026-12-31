@@ -227,6 +227,66 @@ unknown when the response contract does not establish them. These native routes
 have offline contract coverage; exact live fixtures are manually qualified
 independently and do not run in CI.
 
+### Opt-in outbound privacy for embedded QA
+
+An embedding process can select the QA-owned
+`qasensei_v2.outbound_privacy.outbound_privacy` adapter for one task. Pass an
+already-entered local session exposing `sanitize(packet, native_action=...)`,
+an independent `require_clean(packet, policy=..., native_action=...)` verifier
+that returns `None` on success, and an authorization callback. Both privacy
+callbacks must run in process. The session and QA both keep task-local
+pseudonyms in memory. The host must provide an immutable policy and a 64-hex
+binding digest identifying the selected contract, policy and admitted grant.
+
+```python
+from qasensei_v2.cli import dispatch_v2
+from qasensei_v2.outbound_privacy import outbound_privacy
+
+# Supplied by the embedding host for this job.
+with session_factory(immutable_policy) as session:
+    with outbound_privacy(
+        session,
+        require_clean,
+        authorize=check_current_grant,
+        binding_sha256=admitted_privacy_digest,
+        policy=immutable_policy,
+    ):
+        exit_code = dispatch_v2([
+            "plan-acceptance", "--story", "story.json", "--subject", "subject.json",
+            "--provider", "local-ollama", "--model", "your-configured-model-id",
+            "--out", "acceptance.json",
+        ])
+```
+
+The authorization callback receives a surface name and the exact HTTP URL
+or the logical destination `qa-shared-artifact`. Its grant must cover the
+selected provider endpoint and the output destinations the host gave to QA.
+QA checks the grant on each request and output boundary, including repairs.
+The host may disable integration for new jobs by omitting the context.
+A same-operation live workflow resume must restore its original privacy
+binding. A changed or missing binding holds resume before sending.
+
+| Path | Privacy boundary |
+| --- | --- |
+| Acceptance, Verification, Integration, Formal, advice personas and failure analysis | Native sanitization and optional projection on the complete inline packet, including qualified skills and repair diagnostics. Both native evaluation and the exact HTTP check must pass. |
+| Ollama local/cloud, OpenAI, OpenAI-compatible, Gemini and OpenRouter HTTP adapters | Check the complete JSON body and destination after adapter assembly. Size includes adapter fields and UTF-8 expansion. The exact checked bytes are bound to each send. Native authentication is carried only in its intended header. |
+| Codex, Gemini CLI and Muse | Hold before version, login or model processes launch. QA cannot verify the final provider bytes or all context visible to these executables. |
+| Custom transports, opaque attachments and tool loops | Hold custom transports and uninspected attachment channels. QA's HTTP planner offers no executable tool loop. It can accept tool observations as inline structured input. |
+| Provider responses, stage caches and planner replay | Screen the response envelope, structured response, completed receipt and reused cache projection independently. A privacy refusal cannot trigger a repair. |
+| Shared v2 reports, linked verification and export handoffs | Screen rendered output, export JSON and its native report, manifest, receipt and marker. External dependency references need a separate authorized reader. Private evidence stays available for native verification. |
+
+This binding is an in-process API. The standalone CLI keeps its native privacy
+behavior and acquires no additional dependency. Use the standalone path for
+local evidence capture, architecture execution and workspace commands. An
+embedding host must choose the screened surfaces for any sharing of those
+artifacts. Native verdicts, frozen oracles and export identities remain
+authoritative. The opt-in export holds if any covered document fails screening.
+
+`tests/test_sensei_core_3.py` exercises the actual HTTP adapters and v2 export
+using a synthetic local session, fake HTTP opener and zero model calls. The
+fixtures include zero-launch controls on the native routes. Qualification with
+an installed privacy implementation and external native CLIs is separate.
+
 ### External planner CLIs
 
 For each native CLI stage, configure the provider, model ID and

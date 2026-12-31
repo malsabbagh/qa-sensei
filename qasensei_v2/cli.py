@@ -17,13 +17,31 @@ from .common import (
     PLAN_CAP,
     QAError,
     VERDICTS,
-    emit,
+    canon,
+    emit as _emit_unchecked,
     loads_strict,
     read_regular,
     write_all,
 )
 from . import evidence
 from .local_sanitizer import privacy_task
+from .outbound_privacy import PrivacyRefusal, current_privacy, screen_artifact
+
+
+_PRIVACY_COMMANDS = frozenset({
+    "plan-workflow", "plan-acceptance", "plan-verification", "plan-integration", "plan-formal",
+    "plan-prioritize", "explain-failure", "planner-replay", "planner-validate-config",
+    "workflow-explain", "report", "export", "verify-export", "gate",
+})
+
+
+def emit(obj):
+    if current_privacy() is None:
+        return _emit_unchecked(obj)
+    raw = canon(obj)
+    screen_artifact("cli-stdout", raw)
+    write_all(sys.stdout.fileno(), raw)
+
 
 
 class _V2Parser(argparse.ArgumentParser):
@@ -108,7 +126,7 @@ def _blocked(message, code="blocked", details=None):
     }
     if details:
         payload["details"] = details
-    emit(payload)
+    _emit_unchecked(payload)
     return 2
 
 
@@ -330,6 +348,7 @@ def _cmd_report(rest):
         expected_operation=args.operation_id or handoff.get("operation_id"),
         verification_obj=_load_optional_json(args.verification),
     )
+    screen_artifact("cli-stdout", canon(report))
     if args.markdown is not None:
         evidence.render_markdown_v2(report, out_path=args.markdown, bundle_dir=args.bundle)
     emit(report)
@@ -432,6 +451,7 @@ def _cmd_verify_export(rest):
         trusted_policy=trusted_policy,
         expected_subject=expected_subject,
     )
+    screen_artifact("verified-export-stdout", raw_export)
     if args.verification_out is not None:
         from . import provenance
 
@@ -671,7 +691,9 @@ def _cmd_plan_acceptance(rest):
         mode="live",
     )
     if args.out:
-        write_exclusive(args.out, canon(result))
+        raw = canon(result)
+        screen_artifact("cli-file", raw)
+        write_exclusive(args.out, raw)
     emit(result)
     return 0 if result["status"] == "completed" else 2
 
@@ -715,7 +737,9 @@ def _cmd_plan_verification(rest):
         mode="live",
     )
     if args.out:
-        write_exclusive(args.out, canon(result))
+        raw = canon(result)
+        screen_artifact("cli-file", raw)
+        write_exclusive(args.out, raw)
     emit(result)
     return 0 if result["status"] == "completed" else 2
 
@@ -749,7 +773,9 @@ def _cmd_plan_prioritize(rest):
         mandatory_skip_requests=list(args.mandatory_skip or []),
     )
     if args.out:
-        write_exclusive(args.out, canon(result))
+        raw = canon(result)
+        screen_artifact("cli-file", raw)
+        write_exclusive(args.out, raw)
     emit(result)
     return 0 if result["status"] == "selected" else 2
 
@@ -794,7 +820,9 @@ def _cmd_plan_integration(rest):
         mode="live",
     )
     if args.out:
-        write_exclusive(args.out, canon(result))
+        raw = canon(result)
+        screen_artifact("cli-file", raw)
+        write_exclusive(args.out, raw)
     emit(result)
     return 0 if result["status"] in ("completed", "not_applicable") else 2
 
@@ -913,7 +941,9 @@ def _cmd_plan_formal(rest):
         mode="live",
     )
     if args.out:
-        write_exclusive(args.out, canon(res))
+        raw = canon(res)
+        screen_artifact("cli-file", raw)
+        write_exclusive(args.out, raw)
     emit(res)
     return 0 if res["status"] in ("completed", "not_applicable") else 2
 
@@ -997,7 +1027,9 @@ def _cmd_explain_failure(rest):
 
         # Preserve advisory-only diagnostics on stdout when no artifact exists.
         verify_stage_output(result, expected_stage="failure-analysis")
-        write_exclusive(args.out, canon(result))
+        raw = canon(result)
+        screen_artifact("cli-file", raw)
+        write_exclusive(args.out, raw)
     emit(result)
     return 0
 
@@ -1408,6 +1440,8 @@ def _dispatch_v2(argv):
             raise QAError("missing command", code="invalid_arguments")
         cmd = argv[0]
         rest = argv[1:]
+        if current_privacy() is not None and cmd not in _PRIVACY_COMMANDS:
+            raise PrivacyRefusal("QA command has no verified shared-output boundary")
         if cmd == "architecture":
             from .architecture.cmd import dispatch
             return dispatch(rest, _V2Parser)
@@ -1459,8 +1493,11 @@ def _dispatch_v2(argv):
             return _cmd_workspace(cmd, rest)
         return _blocked(f"unsupported v2 command: {cmd}", code="unsupported_command")
     except QAError as exc:
+        if current_privacy() is not None and not isinstance(exc, PrivacyRefusal):
+            return _blocked("QA command refused under outbound privacy", code="privacy_command_refused")
         return _blocked(str(exc), code=exc.code, details=exc.details)
     except BrokenPipeError:
         return 2
     except Exception as exc:
-        return _blocked(str(exc), code="internal_error")
+        message = "QA command failed under outbound privacy" if current_privacy() is not None else str(exc)
+        return _blocked(message, code="internal_error")

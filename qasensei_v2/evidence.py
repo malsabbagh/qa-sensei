@@ -41,6 +41,7 @@ from .common import (
 )
 from . import provenance
 from .oracle import PLAN_SCHEMA
+from .outbound_privacy import PrivacyRefusal, current_privacy, screen_artifact
 
 MARKER_SCHEMA = "sensei.qa.marker/2.0"
 RECEIPT_SCHEMA = "sensei.qa.receipt/2.0"
@@ -1383,6 +1384,7 @@ def render_markdown_v2(report, out_path=None, *, bundle_dir=None):
     )
 
     sanitized = sanitize_bytes("\n".join(lines).encode("utf-8"))
+    screen_artifact("report-markdown", sanitized, text=True)
     if out_path is not None:
         bundle_hint = bundle_dir or report.get("bundle")
         if isinstance(bundle_hint, str) and bundle_hint and _is_inside(out_path, bundle_hint):
@@ -1492,6 +1494,9 @@ def export_v2(
         report_obj["suite"] = suite
 
     dependencies = list(extra_dependencies or [])
+    privacy = current_privacy()
+    if privacy is not None and dependencies:
+        raise PrivacyRefusal("external evidence dependencies need a separately verified reader")
     for dep in dependencies:
         if not _validate_ref_obj(dep):
             raise QAError("invalid dependency ref in export", code="invalid_dependency_ref")
@@ -1508,8 +1513,6 @@ def export_v2(
         report_path = report_out
         report_locator = os.path.basename(report_path)
     else:
-        if not os.path.isdir(out_path_or_dir):
-            ensure_dir_0700(out_path_or_dir)
         export_path = os.path.join(out_path_or_dir, "export.json")
         report_path = os.path.join(out_path_or_dir, "report.json")
         report_locator = "report.json"
@@ -1517,18 +1520,31 @@ def export_v2(
     report_bytes = canon(report_obj)
     if len(report_bytes) > CAP:
         raise QAError("report exceeds byte limit", code="byte_limit_exceeded")
-    write_exclusive(report_path, report_bytes, mode=0o600)
+    if not safe_rel(report_locator):
+        raise QAError("report export locator must be relative", code="unsafe_path")
+    report_ref = {
+        "role": "report", "producer": "qasensei", "media_type": "application/json",
+        "locator": report_locator, "bytes": len(report_bytes), "sha256": sha256_bytes(report_bytes),
+    }
 
-    report_ref = _rel_ref("report", "qasensei", "application/json", report_locator, report_path)
-    manifest_ref = _rel_ref(
-        "manifest", "qasensei", "application/json", "bundle/manifest.json", os.path.join(bundle_dir, "manifest.json")
-    )
-    receipt_ref = _rel_ref(
-        "receipt", "qasensei", "application/json", "bundle/receipt.json", os.path.join(bundle_dir, "receipt.json")
-    )
-    marker_ref = _rel_ref(
-        "marker", "qasensei", "application/json", "bundle/COMPLETE", os.path.join(bundle_dir, "COMPLETE")
-    )
+    def bundle_ref(role, name):
+        path = os.path.join(bundle_dir, name)
+        locator = f"bundle/{name}"
+        if privacy is None:
+            return _rel_ref(role, "qasensei", "application/json", locator, path)
+        try:
+            data = read_regular(path, limit=CAP)
+        except (OSError, QAError):
+            raise PrivacyRefusal("export reference could not be read for privacy verification") from None
+        screen_artifact(f"export-{role}", data)
+        return {
+            "role": role, "producer": "qasensei", "media_type": "application/json",
+            "locator": locator, "bytes": len(data), "sha256": sha256_bytes(data),
+        }
+
+    manifest_ref = bundle_ref("manifest", "manifest.json")
+    receipt_ref = bundle_ref("receipt", "receipt.json")
+    marker_ref = bundle_ref("marker", "COMPLETE")
 
     export_obj = {
         "schema": EXPORT_SCHEMA,
@@ -1576,6 +1592,11 @@ def export_v2(
     export_bytes = canon(export_obj)
     if len(export_bytes) > CAP:
         raise QAError("export exceeds byte limit", code="byte_limit_exceeded")
+    screen_artifact("export-report", report_bytes)
+    screen_artifact("export-handoff", export_bytes)
+    if report_out is None and not os.path.isdir(out_path_or_dir):
+        ensure_dir_0700(out_path_or_dir)
+    write_exclusive(report_path, report_bytes, mode=0o600)
     write_exclusive(export_path, export_bytes, mode=0o600)
     return export_bytes, export_obj, report_bytes, report_obj
 
