@@ -4607,6 +4607,16 @@ def backup_workspace_run(
     }
 
 
+def verify_private_native_run(root: Path, operation_id: str) -> None:
+    """Read back the original QA-owned directory binding without acquiring a writer."""
+    from .planner.attempts import _owner_digest, read_run
+
+    marker = read_run(root, operation_id)
+    _require(marker is not None and marker["mode"] == "native_writer"
+             and marker["owner_sha256"] == _owner_digest(root),
+             "private_checkpoint_authority_missing", "QA original private run identity could not be verified.")
+
+
 def preflight_planner_stage_writer(sensei_root: str | Path, run_namespace: str, stage_id: str) -> None:
     """Fail locally before a new model attempt if its workspace cannot accept it."""
     rdir = run_directory(Path(sensei_root), validate_run_namespace(run_namespace))

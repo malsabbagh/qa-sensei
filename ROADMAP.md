@@ -13,6 +13,21 @@ Unstarted work is not a completion claim or an execution authorization.
 - [x] Q6: Standalone plan, run and verify [agent skills](docs/skills.md) with installed-wheel command tests. Observing agent selection is a separate step.
 - [x] Q7 (Epic `#53`): Staged model-assisted QA planning (`#54`–`#58`, `#60`), local per-call planner sanitization (`#63` planner layer; parallel draft PR #66 retained separately), optional AST-only formal lane (`#59`), advisory Failure Analyst (`#61`), and delivery-integrity controls (`#62`). See [PROGRESS.md](PROGRESS.md) and [docs/staged-qa-planning.md](docs/staged-qa-planning.md).
 
+## Optional knowledge and runtime evidence (#122)
+
+- [x] #123–125 locally exercise scoped snapshot admission, independent frozen
+  runtime checks and optional planner/export privacy.
+- [x] #126 locally exercises synthetic API and CLI route binding, native
+  dispatch recovery and usage reconciliation.
+- [x] #127 exercises standalone installation, scoped snapshot exchange with an
+  explicitly selected local producer, private checkpoint replay after cache
+  eviction, and holds on missing acknowledgements.
+- [ ] Qualify one identical candidate and runtime peer vector across the
+  four products. Repeat with independently pinned build receipts, stale
+  peers, partial graphs, recovery and standalone rollback.
+- [ ] Qualify real backoff timing, hosted routes and billing separately from
+  synthetic layer and virtual delay observations.
+
 Each milestone needs a linked issue with concrete success/failure fixtures before
 implementation. Do not turn protocol completion, a passed fixture or synthetic
 evidence into an assertion that a hosted product or provider is qualified.

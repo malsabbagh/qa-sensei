@@ -41,6 +41,7 @@ from .common import (
 )
 from . import provenance
 from .oracle import PLAN_SCHEMA
+from .outbound_privacy import PrivacyRefusal, authorize_artifact, current_privacy, screen_artifact
 
 MARKER_SCHEMA = "sensei.qa.marker/2.0"
 RECEIPT_SCHEMA = "sensei.qa.receipt/2.0"
@@ -848,9 +849,16 @@ def _check_bundle_root(bundle_dir):
 
 def verify_v2_bundle(bundle_dir):
     """Verify a v2 bundle offline without mutating it."""
+    verified, _ = _verify_v2_bundle(bundle_dir)
+    return verified
+
+
+def _verify_v2_bundle(bundle_dir):
+    """Return the verified bundle and the original bytes used for export references."""
     _check_bundle_root(bundle_dir)
 
-    complete_obj = loads_strict(read_regular(os.path.join(bundle_dir, "COMPLETE"), limit=CAP))
+    complete_bytes = read_regular(os.path.join(bundle_dir, "COMPLETE"), limit=CAP)
+    complete_obj = loads_strict(complete_bytes)
     if (
         not isinstance(complete_obj, dict)
         or complete_obj.get("schema") != MARKER_SCHEMA
@@ -1025,7 +1033,11 @@ def verify_v2_bundle(bundle_dir):
             code="invalid_bundle",
         )
 
-    return receipt, plan, manifest, plan_sha
+    return (receipt, plan, manifest, plan_sha), {
+        "manifest.json": manifest_bytes,
+        "receipt.json": receipt_bytes,
+        "COMPLETE": complete_bytes,
+    }
 
 
 def _aggregate_criteria(plan, checks):
@@ -1153,7 +1165,30 @@ def build_report_v2(
     verification_obj=None,
 ):
     """Build deterministic sensei.qa.report/2.0 from a verified v2 bundle."""
-    receipt, plan, manifest, plan_sha = verify_v2_bundle(bundle_dir)
+    return _build_report_v2(
+        verify_v2_bundle(bundle_dir),
+        captures_dir=captures_dir,
+        build_receipt=build_receipt,
+        trusted_policy=trusted_policy,
+        expected_subject=expected_subject,
+        expected_stage=expected_stage,
+        expected_operation=expected_operation,
+        verification_obj=verification_obj,
+    )
+
+
+def _build_report_v2(
+    verified_bundle,
+    *,
+    captures_dir=None,
+    build_receipt=None,
+    trusted_policy=None,
+    expected_subject=None,
+    expected_stage=None,
+    expected_operation=None,
+    verification_obj=None,
+):
+    receipt, plan, _, plan_sha = verified_bundle
     declared_captures = receipt.get("declared_captures")
     if declared_captures is None:
         declared_captures = _plan_declared_captures(plan)
@@ -1383,26 +1418,14 @@ def render_markdown_v2(report, out_path=None, *, bundle_dir=None):
     )
 
     sanitized = sanitize_bytes("\n".join(lines).encode("utf-8"))
+    screen_artifact("report-markdown", sanitized, text=True)
     if out_path is not None:
         bundle_hint = bundle_dir or report.get("bundle")
         if isinstance(bundle_hint, str) and bundle_hint and _is_inside(out_path, bundle_hint):
             raise QAError("markdown output must be outside bundle directory", code="output_inside_bundle")
+        authorize_artifact("report-markdown")
         write_exclusive(out_path, sanitized, mode=0o600)
     return sanitized.decode("utf-8")
-
-
-def _rel_ref(role, producer, media_type, locator, path):
-    if not safe_rel(locator):
-        raise QAError(f"export ref locator must be relative: {locator!r}", code="unsafe_path")
-    digest, size = fp(path)
-    return {
-        "role": role,
-        "producer": producer,
-        "media_type": media_type,
-        "locator": locator,
-        "bytes": size,
-        "sha256": digest,
-    }
 
 
 def _validate_ref_obj(ref_obj):
@@ -1477,8 +1500,9 @@ def export_v2(
     if report_out is not None and _is_inside(report_out, bundle_dir):
         raise QAError("report output must be outside bundle", code="output_inside_bundle")
 
-    report_obj = build_report_v2(
-        bundle_dir,
+    verified_bundle, bundle_files = _verify_v2_bundle(bundle_dir)
+    report_obj = _build_report_v2(
+        verified_bundle,
         captures_dir=captures_dir,
         build_receipt=build_receipt,
         trusted_policy=trusted_policy,
@@ -1492,6 +1516,9 @@ def export_v2(
         report_obj["suite"] = suite
 
     dependencies = list(extra_dependencies or [])
+    privacy = current_privacy()
+    if privacy is not None and dependencies:
+        raise PrivacyRefusal("external evidence dependencies need a separately verified reader")
     for dep in dependencies:
         if not _validate_ref_obj(dep):
             raise QAError("invalid dependency ref in export", code="invalid_dependency_ref")
@@ -1508,8 +1535,6 @@ def export_v2(
         report_path = report_out
         report_locator = os.path.basename(report_path)
     else:
-        if not os.path.isdir(out_path_or_dir):
-            ensure_dir_0700(out_path_or_dir)
         export_path = os.path.join(out_path_or_dir, "export.json")
         report_path = os.path.join(out_path_or_dir, "report.json")
         report_locator = "report.json"
@@ -1517,18 +1542,25 @@ def export_v2(
     report_bytes = canon(report_obj)
     if len(report_bytes) > CAP:
         raise QAError("report exceeds byte limit", code="byte_limit_exceeded")
-    write_exclusive(report_path, report_bytes, mode=0o600)
+    if not safe_rel(report_locator):
+        raise QAError("report export locator must be relative", code="unsafe_path")
+    report_ref = {
+        "role": "report", "producer": "qasensei", "media_type": "application/json",
+        "locator": report_locator, "bytes": len(report_bytes), "sha256": sha256_bytes(report_bytes),
+    }
 
-    report_ref = _rel_ref("report", "qasensei", "application/json", report_locator, report_path)
-    manifest_ref = _rel_ref(
-        "manifest", "qasensei", "application/json", "bundle/manifest.json", os.path.join(bundle_dir, "manifest.json")
-    )
-    receipt_ref = _rel_ref(
-        "receipt", "qasensei", "application/json", "bundle/receipt.json", os.path.join(bundle_dir, "receipt.json")
-    )
-    marker_ref = _rel_ref(
-        "marker", "qasensei", "application/json", "bundle/COMPLETE", os.path.join(bundle_dir, "COMPLETE")
-    )
+    def bundle_ref(role, name):
+        data = bundle_files[name]
+        if privacy is not None:
+            screen_artifact(f"export-{role}", data)
+        return {
+            "role": role, "producer": "qasensei", "media_type": "application/json",
+            "locator": f"bundle/{name}", "bytes": len(data), "sha256": sha256_bytes(data),
+        }
+
+    manifest_ref = bundle_ref("manifest", "manifest.json")
+    receipt_ref = bundle_ref("receipt", "receipt.json")
+    marker_ref = bundle_ref("marker", "COMPLETE")
 
     export_obj = {
         "schema": EXPORT_SCHEMA,
@@ -1576,6 +1608,13 @@ def export_v2(
     export_bytes = canon(export_obj)
     if len(export_bytes) > CAP:
         raise QAError("export exceeds byte limit", code="byte_limit_exceeded")
+    screen_artifact("export-report", report_bytes)
+    screen_artifact("export-handoff", export_bytes)
+    if report_out is None and not os.path.isdir(out_path_or_dir):
+        ensure_dir_0700(out_path_or_dir)
+    authorize_artifact("export-report")
+    write_exclusive(report_path, report_bytes, mode=0o600)
+    authorize_artifact("export-handoff")
     write_exclusive(export_path, export_bytes, mode=0o600)
     return export_bytes, export_obj, report_bytes, report_obj
 

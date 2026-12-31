@@ -139,7 +139,13 @@ def preflight(profile, timeout):
                           code="missing_credentials")
 
 
-def native_call(route, messages):
+def stdin_payload(messages):
+    return (messages[0]["content"] + "\n\n"
+                  + "Use only this input and no tools. Return exactly one JSON object.\n"
+                  + messages[1]["content"] + "\n").encode("utf-8")
+
+
+def native_call(route, messages, *, before_launch=None):
     profile = route["_native_codex"]
     home = _home(profile)
     if fingerprint_executable(profile["executable"]) != profile["executable_sha256"]:
@@ -158,12 +164,10 @@ def native_call(route, messages):
                 "--disable", "shell_tool"]
         if profile["effort"] is not None:
             argv += ["-c", f'model_reasoning_effort="{profile["effort"]}"']
-        packet = (messages[0]["content"] + "\n\n"
-                  + "Use only this input and no tools. Return exactly one JSON object.\n"
-                  + messages[1]["content"] + "\n").encode("utf-8")
         raw, status, failure = run_bounded([*argv, "-"], cwd=cwd, env=_environment(cwd, home),
-                                    payload=packet, deadline=deadline,
-                                    cap=route["budget"]["effective"]["max_response_bytes"])
+                                    payload=stdin_payload(messages), deadline=deadline,
+                                    cap=route["budget"]["effective"]["max_response_bytes"],
+                                    **({"before_launch": before_launch} if before_launch else {}))
     if failure == "response_byte_limit":
         raise QAError("Codex output exceeded the admitted response size", code="response_too_large")
     if failure or status != 0:

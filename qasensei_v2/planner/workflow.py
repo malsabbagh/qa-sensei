@@ -34,12 +34,14 @@ from ..common import (
     safe_rel,
     sha256_bytes,
 )
+from ..outbound_privacy import authorize_artifact, current_privacy, screen_artifact
 from .record_io import read_planner_record, write_atomic, write_exclusive
 from .acceptance import (
     ACCEPTANCE_PROMPT_VERSION,
     SYSTEM_PROMPT as ACCEPTANCE_SYSTEM_PROMPT,
     run_acceptance_stage,
 )
+from .route_boundary import current_route_boundary
 from .attempts import (
     RUN_FILE, StageAttempt, is_native_run, latest_attempt, outcome_matches_attempt, planner_writer,
     reconciliation_required,
@@ -67,7 +69,7 @@ from .routing import (
     resolve_stage_route,
     validate_planner_config,
 )
-from .transport import _default_transport_call, call_stage_model
+from .transport import _BoundStageSender, _PrivacyHTTPStageSender, _default_transport_call, call_stage_model
 from .verification import (
     VERIFICATION_PROMPT_VERSION,
     SYSTEM_PROMPT as VERIFICATION_SYSTEM_PROMPT,
@@ -369,6 +371,12 @@ def _route_admission(resolved: dict, subject: dict, operation_id: str) -> dict:
             for spec in resolved["stages"]
         },
     }
+    privacy = current_privacy()
+    if privacy is not None:
+        record["outbound_privacy_sha256"] = privacy.binding_sha256
+    boundary = current_route_boundary()
+    if boundary is not None:
+        record["route_grant_sha256"] = boundary.grant_sha256
     record["admission_sha256"] = normalized_sha(record)
     return record
 
@@ -1022,6 +1030,11 @@ def _try_reuse_prior(
 
 
 def _ensure_route_credentials(route: dict, stage_id: str) -> None:
+    """Check standalone admission and defer selected-route authentication to dispatch.
+
+    Selected compatibility runs without inspecting credentials. The native
+    HTTP sender or CLI preflight enforces authentication before recording a send.
+    """
     if route.get("provider") == "unconfigured":
         raise QAError(
             f"stage '{stage_id}' has no configured LLM route",
@@ -1031,7 +1044,7 @@ def _ensure_route_credentials(route: dict, stage_id: str) -> None:
     import os
 
     cred_env = route.get("credential_env")
-    if cred_env and not os.environ.get(cred_env):
+    if current_route_boundary() is None and cred_env and not os.environ.get(cred_env):
         raise QAError(
             f"missing required credential env var '{cred_env}' for stage '{stage_id}'",
             code="missing_credentials",
@@ -1394,6 +1407,8 @@ def _persist_stage_manifest_and_artifact(
             status=_stage_manifest_status(stage_spec, art["status"]),
             recorded_at=recorded_at,
         )
+    screen_artifact("planner-cache", art_bytes)
+    screen_artifact("planner-cache-manifest", canon(mf_obj))
     if attempt is not None:
         if (
             not outcome_matches_attempt(attempt.intent, art)
@@ -1410,6 +1425,7 @@ def _persist_stage_manifest_and_artifact(
         for name, path in _stage_projections(out_path, sid).items():
             content = canon(mf_obj) if name == "manifest" else art_bytes
             if existing.get(name) != content:
+                authorize_artifact("planner-cache-manifest" if name == "manifest" else "planner-cache")
                 write_atomic(str(path), content, root=out_path)
     except (OSError, QAError) as exc:
         # Publication trouble cannot revoke the already committed provider
@@ -1563,18 +1579,42 @@ def _stage_dispatch(
     if not allow_dispatch:
         raise reconciliation_required(sid, "resume_original_native_run")
     if root is None:
+        if current_route_boundary() is not None:
+            raise QAError("selected route requires a durable native writer", code="route_boundary_hold")
         return None, f"att-{sid}", transport_fn
     prior = checkpoints.get(sid, {}) if source_is_writer else {}
     attempt = StageAttempt(root, binding, latest_path=prior.get("attempt_path"),
                            prior_projection=prior.get("projections"))
     sender = transport_fn or _default_transport_call
 
-    def guarded_sender(route, messages):
+    def preflight_writer():
         if not attempt.started and workspace_root is not None:
             from .. import workspace as _ws
 
             _ws.preflight_planner_stage_writer(workspace_root, workspace_run_namespace, sid)
+
+    def before_send():
+        preflight_writer()
         attempt.before_send()
+
+    if current_route_boundary() is not None:
+        if transport_fn not in (None, _default_transport_call):
+            raise QAError("selected route requires QA native transport", code="route_boundary_hold")
+
+        def bind_dispatch(seal):
+            preflight_writer()
+            attempt.bind_dispatch(seal)
+
+        def record_usage(usage):
+            attempt.usage_record = usage
+
+        return attempt, attempt.attempt_id, _BoundStageSender(bind_dispatch, record_usage)
+
+    if current_privacy() is not None and transport_fn in (None, _default_transport_call):
+        return attempt, attempt.attempt_id, _PrivacyHTTPStageSender(before_send)
+
+    def guarded_sender(route, messages):
+        before_send()
         return sender(route, messages)
 
     return attempt, attempt.attempt_id, guarded_sender
@@ -2260,7 +2300,12 @@ def _run_planning_workflow_locked(
             raise QAError("workflow manifest exceeds replay capacity", code="artifact_too_large")
         # The rooted writer already flushes the pinned parent on POSIX and
         # uses write-through publication on Windows.
+        screen_artifact("planner-workflow-manifest", manifest_bytes)
         write_atomic(str(out_path / "workflow-manifest.json"), manifest_bytes, root=out_path)
+    if out_path is None and current_privacy() is not None:
+        screen_artifact("planner-workflow-manifest", canon(manifest))
+        for artifact in stage_outputs.values():
+            screen_artifact("planner-cache", canon(artifact))
     return {
         "manifest": manifest,
         "stage_outputs": stage_outputs,
@@ -2301,6 +2346,9 @@ def run_planning_workflow(
     mode: str = "live",
 ) -> dict:
     """Execute `qa-default/1` + optional overlay with provenance, per-stage manifests & resume."""
+    if current_route_boundary() is not None and (out_dir is None or mode != "live"
+                                                or transport_fn not in (None, _default_transport_call)):
+        raise QAError("selected route requires a durable native workflow", code="route_boundary_hold")
     if (
         out_dir is not None
         and not resume

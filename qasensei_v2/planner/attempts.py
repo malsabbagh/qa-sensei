@@ -248,7 +248,10 @@ def latest_attempt(root, stage_id):
         binding = record["binding"]
         prior = record["prior_projection"]
         if (
-            set(record) != fields or record["schema"] != ATTEMPT_SCHEMA
+            set(record) - {"dispatch", "usage_record"} != fields or record["schema"] != ATTEMPT_SCHEMA
+            or ("dispatch" in record and not _valid_dispatch(record["dispatch"]))
+            or (("usage_record" in record) != ("dispatch" in record and record["status"] == "completed"))
+            or ("usage_record" in record and not _valid_dispatch_outcome(record))
             or record["record_sha256"] != normalized_sha(body)
             or binding["stage_id"] != stage_id
             or not isinstance(record["attempt_id"], str) or not record["attempt_id"]
@@ -275,6 +278,37 @@ def outcome_matches_attempt(record, artifact):
             and artifact["attempt_id"] == record["attempt_id"])
 
 
+def _valid_dispatch(value):
+    return (isinstance(value, dict) and value.keys() == {"request_sha256", "route_sha256", "grant_sha256"}
+            and all(isinstance(pin, str) and S64.fullmatch(pin) for pin in value.values()))
+
+
+def _valid_dispatch_outcome(record):
+    from .usage_receipts import usage_record
+
+    stored = record["usage_record"]
+    artifact = record["artifact"]
+    route = artifact["route"]
+    if not isinstance(stored, dict) or not isinstance(stored.get("units"), dict):
+        return False
+    outcome = stored.get("outcome")
+    if (outcome not in ("acknowledged", "not_sent", "rejected")
+            or route["calls"] != int(outcome != "not_sent")
+            or record["dispatch"]["route_sha256"] != route["execution"]["profile_sha256"]):
+        return False
+    units = stored["units"]
+    expected = usage_record(
+        subject=artifact["subject"], operation=artifact["operation_id"], stage=artifact["stage"],
+        attempt=artifact["attempt_id"], request=artifact["request_id"],
+        route={"provider": route["provider"], "model": route["requested_model"]},
+        usage={**units, "unit_basis": "estimated" if stored["unit_basis"] == "estimated" else "measured",
+               "input_tokens": units.get("input"), "output_tokens": units.get("output"),
+               "cached_input_tokens": units.get("cached_input"), "reasoning_tokens": units.get("reasoning")},
+        outcome=outcome,
+    )
+    return stored == expected
+
+
 class StageAttempt:
     """One writer's attempt, committed before its first provider dispatch."""
 
@@ -292,6 +326,7 @@ class StageAttempt:
         }
         self.started = False
         self.completed = False
+        self.usage_record = None
         self._require_original_run()
         directory = _attempt_dir(self.root, binding["stage_id"])
         number = int(latest_path.stem) + 1 if latest_path else 1
@@ -347,6 +382,13 @@ class StageAttempt:
             raise reconciliation_required(body["binding"]["stage_id"], "original_run_directory_unavailable",
                                           attempt_id=self.attempt_id) from exc
 
+    def bind_dispatch(self, dispatch):
+        if self.started or "dispatch" in self.intent or not _valid_dispatch(dispatch):
+            raise reconciliation_required(self.intent["binding"]["stage_id"], "grant_already_consumed",
+                                          attempt_id=self.attempt_id)
+        self.intent["dispatch"] = dispatch
+        self.before_send()
+
     def before_send(self):
         if not self.started:
             self._write(self.intent, replace=False)
@@ -360,6 +402,14 @@ class StageAttempt:
                                           "returned_outcome_binding_mismatch",
                                           attempt_id=self.attempt_id)
         completed = {**self.intent, "status": "completed", "artifact": artifact, "manifest": manifest}
+        if "dispatch" in self.intent:
+            if self.usage_record is None:
+                raise reconciliation_required(self.intent["binding"]["stage_id"], "missing_dispatch_outcome",
+                                              attempt_id=self.attempt_id)
+            completed["usage_record"] = self.usage_record
+            if not _valid_dispatch_outcome(completed):
+                raise reconciliation_required(self.intent["binding"]["stage_id"], "invalid_dispatch_outcome",
+                                              attempt_id=self.attempt_id)
         try:
             existing = read_planner_record(self.path, root=self.root, limit=ATTEMPT_CAP)
         except FileNotFoundError:

@@ -284,3 +284,45 @@ def verify(path, index_sha, frozen_sha, vector, stage):
     rebuilt = _project(ctx, frozen, root, execute=False)
     require(canon(index) == canon(rebuilt), "index disagrees with verified native evidence")
     return rebuilt
+
+
+def collect_redacted_checks(plan, oracle, observe, *, staged, before_execute=None):
+    """Run a native plan and project only validated observations and binding hashes."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="qa-impact-") as scratch:
+        root = Path(scratch)
+        paths = {}
+        for original, data in staged.items():
+            path = root / Path(original).name
+            write_exclusive(path, data, mode=0o400)
+            paths[original] = str(path)
+        runtime = dict(plan["runtime_profile"])
+        for field in ("wheel_path", "lock_path"):
+            runtime[field] = paths[runtime[field]]
+        runtime["extra_wheels"] = [paths[path] for path in runtime["extra_wheels"]]
+        plan = {**plan, "runtime_profile": runtime}
+        raw = canon(plan)
+        plan_sha = sha256_bytes(raw)
+        bundle = root / "bundle"
+        plan_file = root / "plan.json"
+        write_exclusive(plan_file, raw)
+        _validate_and_extract_config(plan, str(bundle))
+        if before_execute is not None:
+            before_execute(plan_sha, plan["oracle_sha256"],
+                           [digest(check["actions"]) for check in plan["checks"]])
+        receipt, _ = evidence.run_v2_plan(str(plan_file), plan_sha, str(bundle))
+        receipt_sha = sha256_bytes(read_regular(bundle / "receipt.json"))
+        consistent = (
+            receipt["plan_sha256"] == plan_sha and receipt["oracle_sha256"] == sha256_bytes(canon(oracle))
+            and receipt["subject_digest"] == plan["subject_digest"]
+            and receipt["source"] == plan["candidate"]
+            and receipt["cleanup_status"] == "clean" and receipt["candidate_unchanged"] is True
+            and (receipt["artifact"] or {}).get("observed_artifact_sha256")
+            == runtime["expected_wheel_sha256"] and len(receipt["checks"]) == len(plan["checks"])
+        )
+        rows = []
+        if consistent:
+            rows = [observe(bundle, spec, row) for spec, row in zip(plan["checks"], receipt["checks"], strict=True)]
+        return rows, {"native_plan_sha256": plan_sha, "native_receipt_sha256": receipt_sha,
+                      "frozen_oracle_sha256": receipt["oracle_sha256"]}

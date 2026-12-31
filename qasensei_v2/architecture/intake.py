@@ -402,3 +402,22 @@ def inventory(base, approved, vector, **audit):
 
 def obligation(base, rule):
     return "ARCH-" + digest([base["project_id"], rule["repo_id"], rule["rule_id"]])[:32]
+
+
+def admit_knowledge(snapshot_path, grant_path, roots_path):
+    """Load only explicitly selected local handoffs and redact refusal diagnostics."""
+    from ..core_snapshot import SnapshotAdmission, admit_snapshot
+
+    missing_reason = "missing_grant_input"
+    try:
+        grant = loads_strict(read_regular(grant_path))
+        missing_reason = "missing_roots_input"
+        roots = loads_strict(read_regular(roots_path))
+        missing_reason = "missing_snapshot_input"
+        raw = read_regular(snapshot_path)
+    except FileNotFoundError:
+        return SnapshotAdmission("incomplete", missing_reason)
+    except (OSError, QAError) as exc:
+        status = "incomplete" if isinstance(exc, OSError) or exc.code == "io_error" else "invalid"
+        return SnapshotAdmission(status, "unreadable_snapshot_input")
+    return admit_snapshot(raw, grant=grant, roots=roots)

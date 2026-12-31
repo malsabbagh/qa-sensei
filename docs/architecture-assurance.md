@@ -243,3 +243,116 @@ peer fixture stay unsupported even with both repositories present. The index
 never declares whole-project alignment. For a repair compare both exact vectors
 under the same frozen SHA and matching per-rule oracle. Rerun with a fresh landed
 receipt, subject and actual landed revision to obtain post-merge evidence.
+
+## Preview an offline knowledge snapshot
+
+Give QA a snapshot and a separately trusted grant and local checkout map.
+The grant supplies `producer`, `extractor`, `scope_digest`, `policy_digest`,
+`repositories` (ordered `id`, `commit` and `tree` records), `paths` (a list of
+allowed relative files per repository) and `snapshot_digest`. The checkout
+map associates those repository IDs with checkout paths. Both files are caller
+inputs. The wire schema is `sensei.knowledge/1`. The public
+`tests/test_sensei_core_1.py` fixture generates an example using two local
+synthetic Git repositories.
+
+```sh
+qa-sensei architecture snapshot-preview --knowledge-snapshot snapshot.json \
+  --knowledge-grant grant.json --knowledge-roots roots.json
+```
+
+The preview emits a redacted JSON status. `verified` exits 0. `incomplete`,
+`stale`, `incompatible`, `denied` and `invalid` exit 2. QA validates the
+schema, detached digest, grant, pinned Git state, allowed regular source
+bytes and line spans without fetching, writing or importing source. Local
+verification allows up to 1 MiB per source file and 32 MiB total. Observed
+facts are inputs to advisory planning. A granted repository may have no
+observations. Its commit and tree are still checked. Only referenced source
+files are read. Declared rules and generated hints
+carry no authority.
+
+The same three flags can be given to `qa-sensei architecture preview`. The
+grant's policy digest must match the approved baseline digest. A refused or
+incomplete snapshot stops that preview. Omit all three flags for new jobs to
+use the standalone flow. Native approvals, previously frozen oracles and
+workspace v1 receipts retain their own inputs and identities.
+
+## Run the client-owned retry impact pilot
+
+`qa-sensei architecture retry-impact` is the offline client-owned control.
+Its approved policy fixes the operation `checkout.read`, dependency
+`inventory.read`, ordered gateway, service and client layers, and a limit
+of three downstream attempts including the initial call. The QA-owned
+`CLIENT_RETRY_POLICY` in `qasensei_v2.architecture.retry` defines the policy
+digest. Use the original synthetic wheel and subject builders in
+`tests/test_sensei_core_2.py` to reproduce the pilot.
+
+```sh
+qa-sensei architecture retry-impact --subject subject.json \
+  --subject-sha256 "$SUBJECT_SHA256" --max-checks 5 --out observations.json
+```
+
+Supply the SHA-256 of the exact canonical QA subject JSON (including its
+trailing newline) through an independent local handoff. The
+`sensei.qa.client-retry-subject/1.0` document pins the policy digest, three
+role-specific repositories and wheel build receipts, the QA probe wheel,
+its hash-pinned offline lock and changed roles. The pilot accepts bounded
+single-module Python fixture wheels. The runner verifies the Git candidates
+and wheel bytes before and after execution, and the probe checks that the
+modules it loads from the isolated installation match the tracked files.
+The observations export includes commitment hashes for each runtime build
+receipt, the independently frozen oracle and the actual native QA receipt.
+The disposable native bundle and raw logs are cleaned after projection.
+Treat the export as local evidence from the run. Replaying the export
+cannot reproduce or replace its runtime observations.
+
+The optional `--knowledge-snapshot`, `--knowledge-grant` and
+`--knowledge-roots` inputs must match the policy and entire runtime vector.
+An admitted graph orders additional approved checks within `--max-checks`
+and reports unmapped dependencies and absent expected graph edges. The
+native probe independently checks all required behavior across all three
+runtime roles, even when knowledge coverage omits an edge. The count,
+final-error and successful-call checks are mandatory. A retry recovery
+check and a nonretryable error check use remaining slots. The optional
+`RetryJitter` check is available with six check slots. Budget below three,
+absent peers and stale pins hold execution. Invalid CLI arguments use QA's
+standard CLI refusal. A valid invocation with an unavailable subject or
+incomplete evidence returns the observation status. The command exits 0 for
+passed, 1 for a witnessed mismatch and 2 for incomplete evidence. The
+count probe measures callbacks at each installed layer and reports the
+observed owner separately from the count. An equal-count gateway retry
+fails the client-owner policy. `RetryJitter` injects two independently
+frozen entropy values through the fixture's `randbelow` hook and compares
+the client delays it observes through the virtual clock. The result covers
+that installed synthetic policy and reports the original trace digest.
+When the entropy check cannot run, jitter remains unverified.
+
+### Durable local retry replay
+
+Add `--checkpoint-dir /absolute/new-run-directory` to retain the private QA
+intent and terminal observation. Before starting the installed test runner,
+QA records the role, subject, policy, selection, repository vector, sanitized
+probe arguments and native plan and oracle digests. When knowledge is selected,
+the same record binds the snapshot and current scope and grant digests. The
+native workspace v1 schema stays closed. These private records contain no
+source, prompts, credentials or external database references.
+
+Repeat the original command with `--checkpoint-dir` and `--resume` to emit the
+same terminal observation to stdout. Supply the original subject, selection
+limit and any snapshot, grant and pin inputs. A missing or altered required
+record holds. Restore the original immutable bytes to the original directory
+to replay a completed run. An intent without a verified terminal observation
+requires native reconciliation. A copied checkpoint cannot act as the writer.
+Keep the original directory and its records until reconciliation is complete.
+
+Delete only disposable index data when purging the producer cache. A retained
+verified exchange remains readable after cache removal. Use a new run without
+the knowledge options to roll back to standalone behavior. Production
+retry timing, hosted routes, provider billing, and other operating systems
+require independent qualification.
+
+Public tests use an offline fixture projection. To test a compatible local
+producer as well, set `QA_TEST_KNOWLEDGE_PRODUCER` to its explicitly installed
+absolute CLI path when running `test_sensei_core_5.py`. The optional tests
+exercise cold and warm export, cache removal, stale source, and a read-only
+workspace v1 checkpoint comparison. QA requires no producer on its default
+installation path.

@@ -227,6 +227,66 @@ unknown when the response contract does not establish them. These native routes
 have offline contract coverage; exact live fixtures are manually qualified
 independently and do not run in CI.
 
+### Opt-in outbound privacy for embedded QA
+
+An embedding process can select the QA-owned
+`qasensei_v2.outbound_privacy.outbound_privacy` adapter for one task. Pass an
+already-entered local session exposing `sanitize(packet, native_action=...)`,
+an independent `require_clean(packet, policy=..., native_action=...)` verifier
+that returns `None` on success, and an authorization callback. Both privacy
+callbacks must run in process. The session and QA both keep task-local
+pseudonyms in memory. The host must provide an immutable policy and a 64-hex
+binding digest identifying the selected contract, policy and admitted grant.
+
+```python
+from qasensei_v2.cli import dispatch_v2
+from qasensei_v2.outbound_privacy import outbound_privacy
+
+# Supplied by the embedding host for this job.
+with session_factory(immutable_policy) as session:
+    with outbound_privacy(
+        session,
+        require_clean,
+        authorize=check_current_grant,
+        binding_sha256=admitted_privacy_digest,
+        policy=immutable_policy,
+    ):
+        exit_code = dispatch_v2([
+            "plan-acceptance", "--story", "story.json", "--subject", "subject.json",
+            "--provider", "local-ollama", "--model", "your-configured-model-id",
+            "--out", "acceptance.json",
+        ])
+```
+
+The authorization callback receives a surface name and the exact HTTP URL
+or the logical destination `qa-shared-artifact`. Its grant must cover the
+selected provider endpoint and the output destinations the host gave to QA.
+QA checks the grant on each request and output boundary, including repairs.
+The host may disable integration for new jobs by omitting the context.
+A same-operation live workflow resume must restore its original privacy
+binding. A changed or missing binding holds resume before sending.
+
+| Path | Privacy boundary |
+| --- | --- |
+| Acceptance, Verification, Integration, Formal, advice personas and failure analysis | Native sanitization and optional projection on the complete inline packet, including qualified skills and repair diagnostics. Both native evaluation and the exact HTTP check must pass. |
+| Ollama local/cloud, OpenAI, OpenAI-compatible, Gemini and OpenRouter HTTP adapters | Check the complete JSON body and destination after adapter assembly. Size includes adapter fields and UTF-8 expansion. The exact checked bytes are bound to each send. Native authentication is carried only in its intended header. |
+| Codex, Gemini CLI and Muse | Hold before version, login or model processes launch. QA cannot verify the final provider bytes or all context visible to these executables. |
+| Custom transports, opaque attachments and tool loops | Hold custom transports and uninspected attachment channels. QA's HTTP planner offers no executable tool loop. It can accept tool observations as inline structured input. |
+| Provider responses, stage caches and planner replay | Screen the response envelope, structured response, completed receipt and reused cache projection independently. A privacy refusal cannot trigger a repair. |
+| Shared v2 reports, linked verification and export handoffs | Screen rendered output, export JSON and its native report, manifest, receipt and marker. External dependency references need a separate authorized reader. Private evidence stays available for native verification. |
+
+This binding is an in-process API. The standalone CLI keeps its native privacy
+behavior and acquires no additional dependency. Use the standalone path for
+local evidence capture, architecture execution and workspace commands. An
+embedding host must choose the screened surfaces for any sharing of those
+artifacts. Native verdicts, frozen oracles and export identities remain
+authoritative. The opt-in export holds if any covered document fails screening.
+
+`tests/test_sensei_core_3.py` exercises the actual HTTP adapters and v2 export
+using a synthetic local session, fake HTTP opener and zero model calls. The
+fixtures include zero-launch controls on the native routes. Qualification with
+an installed privacy implementation and external native CLIs is separate.
+
 ### External planner CLIs
 
 For each native CLI stage, configure the provider, model ID and
@@ -786,3 +846,45 @@ environment (`standalone_manager_absent_during_qa: true`).
   - Distinct frozen oracle: `design_sha256: 5845ff059312aeb8925c6199256e7931319e37e5e8aa9a5a85dd1561b5fd205c`, `oracle_sha256: 6d4ff1e9c8349c3e2213e00849070c804c00842f2ac26d9cebfa6b7106f49788`, compiled integration checks `["INT-scenario-landed", "INT-scenario-pre-merge"]`
   - `installed-package/1`: faulty baseline `failed` (exit `1`, `export_sha256: a935f3890c23319e54f18a89c3e2c06f6924afd286b8efea149276f7381af05c`); good candidate `passed` (exit `0`, `export_sha256: dfafef7a3f533cb90439febce2bf2d5c473590fdc7f60584ce27cc4e561e5b4d`)
 - **Negative controls (all `true`):** `config_conflict_refused`, `forward_port_refused`, `invalid_feed_refused`, `invalid_role_refused`, `prompt_traversal_refused`, `stale_workflow_manifest_refused`, `unknown_stage_refused`.
+
+### Optional route compatibility and accounting
+
+A local host can scope a QA invocation with
+`qasensei_v2.planner.route_boundary.route_boundary(resolver, grant_sha256=...)`.
+The resolver is an explicitly supplied, side-effect-free callable. It receives
+a `sensei.qa.route-resolution/1` request for the native stage route, selected
+provider and model, transport, endpoint profile, origin, options and required
+capabilities. It returns `sensei.qa.route-compatibility/1` with status
+`verified`, `request_sha256` (the canonical request digest) and the separately
+approved `grant_sha256`. The host must issue that response only for the exact
+current grant and supported route. Unknown and changed bindings stop the
+operation before transmission. QA maintains credential lookup and dispatch.
+Compatibility-only resolution under the adapter returns
+`credential_present: null` because it skips credential lookup. When native
+resolution requires credentials, QA checks them after compatibility passes.
+A compatible route can still hold for missing credentials.
+
+This option requires a durable native workflow output directory. QA permits
+one request per selected stage and binds the exact filtered HTTP request or
+native CLI stdin, route and grant to the native attempt before dispatch. The
+native supported adapters supply transport, deadlines, response limits and
+process ownership. HTTP redirects and ambient proxy routing are disabled on
+this path. Post-dispatch uncertainty retains the unsettled original intent.
+An unsuccessful native process start is recorded as `not_sent`. The opt-in
+path suppresses automatic repair sends. The standalone path retains native
+repair behavior. Route compatibility alone supports native CLI routes under
+their existing native controls. It verifies the admitted stdin and executable
+profile. The separate outbound privacy adapter requires its screened API path
+and holds native CLI routes before launch because provider-side context and
+wire bytes are outside QA's inspection.
+
+Completed attempts retain a private, redacted `usage_record` keyed to the
+original QA request and native attempt. Replaying a receipt contributes once,
+and separate attempts can share the same logical request ID.
+`qasensei_v2.planner.usage_receipts.reconcile_usage` preserves unavailable
+units and applies optional versioned decimal USD rates as estimates. An HTTP
+rejection, including an authentication or permission denial, records the
+delivery outcome and leaves billing and token usage unknown.
+Inspect the original native attempt for unsettled delivery. Disable the route
+compatibility scope for new operations. Replay an admitted operation with
+its original grant and approved route.

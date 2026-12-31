@@ -33,11 +33,13 @@ def fingerprint_executable(program):
 
 def run_bounded(
     argv: list[str], *, cwd: Path, env: Mapping[str, str], payload: bytes,
-    deadline: float, cap: int, include_stderr: bool = False,
+    deadline: float, cap: int, include_stderr: bool = False, before_launch=None,
 ) -> tuple[bytes, int, str | None]:
     """Read at most cap+1 bytes; own the child group, pipes and wall clock."""
     if deadline <= time.monotonic():
         return b"", -1, "interrupted_cli_output"
+    if before_launch is not None:
+        before_launch()
     try:
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
@@ -45,7 +47,8 @@ def run_bounded(
             start_new_session=True, bufsize=0,
         )
     except OSError as exc:
-        raise QAError("the admitted planning CLI could not start", code="unavailable_route") from exc
+        code = "native_launch_not_started" if before_launch is not None else "unavailable_route"
+        raise QAError("the admitted planning CLI could not start", code=code) from exc
     read = bytearray()
     pending = memoryview(payload)
     try:

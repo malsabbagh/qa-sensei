@@ -27,7 +27,7 @@ include tests/test_container_service.py
 include tests/test_browser_journey.py
 include tests/test_epic18_matrix.py
 include tests/test_planner_foundation.py
-include tests/test_local_sanitization.py
+include tests/test_local_sanitization.py tests/test_sensei_core_3.py
 include tests/test_acceptance_stage.py
 include tests/test_verification_stage.py
 include tests/test_risk_selection.py
@@ -61,3 +61,7 @@ include fixtures/llm-routing/route-conformance-v1.json
 include tests/test_planner_route_overrides.py tests/test_planner_stage_manifests_profiles.py
 include fixtures/llm-routing/provider-capability-vectors-v1.json
 include tests/test_planner_budgets.py
+include tests/test_sensei_core_1.py
+include tests/test_sensei_core_2.py
+include tests/test_sensei_core_4.py
+include tests/test_sensei_core_5.py

@@ -2,6 +2,42 @@
 
 This is an alpha source component.
 
+## Opt-in outbound planner privacy (#125)
+
+The in-process [privacy binding](docs/staged-qa-planning.md#opt-in-outbound-privacy-for-embedded-qa)
+composes QA's native checks with a local projector and verifier. It screens the
+assembled HTTP request, provider responses, planner artifacts and v2 export
+handoffs. Synthetic offline controls exercise the production HTTP adapters and
+export paths. Native CLI model routes hold under the opt-in binding pending
+verification of their context and wire bytes.
+
+## Scoped evidence and offline QA qualification (#123–127)
+
+- **#123** adds read-only [snapshot admission](docs/architecture-assurance.md#preview-an-offline-knowledge-snapshot)
+  and compares the grant, repository vector and tracked source before using any fact.
+  QA keeps a refused or incomplete snapshot out of planning.
+- **#124** uses admitted impact to rank optional checks and independently
+  executes the frozen mandatory checks against installed fixture wheels. The
+  service-only candidate made nine calls against a limit of three, while the
+  feasible candidate made three. The probe checked final-error propagation and
+  first-call success separately. Layer callbacks distinguish client-owned
+  retry from an equal-count gateway retry. An optional controlled entropy
+  check distinguishes varied from fixed virtual delays.
+- **#125** adds the opt-in outbound privacy binding described above.
+- **#126** [binds selected routes](docs/staged-qa-planning.md#optional-route-compatibility-and-accounting)
+  to a single native dispatch intent. Synthetic API and CLI tests exercise
+  no-send and uncertain-send outcomes, receipt reconciliation and decimal
+  cost estimates. Live charges and provider behavior await qualification.
+- **#127** [retains private retry evidence](docs/architecture-assurance.md#durable-local-retry-replay).
+  Installed QA reproduced terminal observations without rerunning tests.
+  The separate producer/QA install verified fresh and cached scoped
+  snapshots, recovery after cache removal, and read-only workspace v1
+  inspection. A copied run, damaged evidence or unsettled intent holds.
+
+This is local synthetic implementation and qualification. Joint QA, Code,
+Review and Manager evidence for one identical runtime candidate, production
+backoff timing, hosted routes and billing remain open.
+
 ## Planner budgets and completion
 
 [Planner budget controls](docs/staged-qa-planning.md#planner-budgets-and-completion)

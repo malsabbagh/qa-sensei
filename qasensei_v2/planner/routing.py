@@ -129,14 +129,19 @@ def _validate_base_url(provider: str, raw_url: str, path: str) -> str:
             code="invalid_routing_config",
         )
     cleaned = raw_url.strip().rstrip("/")
-    parsed = urlsplit(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port  # Validate the port as well as the split URL.
+    except ValueError:
+        raise QAError(f"{path}.base_url has an invalid hostname or port",
+                      code="invalid_routing_config") from None
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise QAError(
             f"{path}.base_url must use http/https with a valid hostname",
             code="invalid_routing_config",
             details={"base_url_host": parsed.hostname or ""},
         )
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
         raise QAError(
             f"{path}.base_url must not contain credentials, query, or fragment",
             code="invalid_routing_config",
@@ -369,7 +374,11 @@ def resolve_stage_route(
     advisory_ids: tuple[str, ...] = (),
     require_credentials: bool = True,
 ) -> dict:
-    """Freeze a registered stage's explicit provider/model route before model dispatch."""
+    """Freeze a registered stage's explicit provider/model route before dispatch.
+
+    Selected compatibility-only resolution returns credential_present=None.
+    True and False are observations made by native credential lookup.
+    """
     advisory_stages = tuple(f"advice-{sid}" for sid in advisory_ids)
     registered = (*PLANNER_STAGES, *advisory_stages)
     check_stage_ids(registered, "registered QA planner stages")
@@ -486,22 +495,8 @@ def resolve_stage_route(
     if native_options_source:
         route_sources["provider_options"] = native_options_source
     route.update(options)
-    cred_env = route["credential_env"]
-    has_cred = bool(cred_env and environ.get(cred_env))
-    if require_credentials and cred_env and not has_cred:
-        raise QAError(
-            f"missing required credential env var '{cred_env}' for stage '{stage}' "
-            f"(provider={route['provider']}, model={route['model']}); no fallback permitted",
-            code="missing_credentials",
-            details={
-                "stage": stage,
-                "provider": route["provider"],
-                "model": route["model"],
-                "credential_env": cred_env,
-            },
-        )
     parsed = urlsplit(route["base_url"] or "")
-    return {
+    resolved = {
         **route,
         "budget": budget,
         "timeout_seconds": controls["timeout_seconds"],
@@ -510,6 +505,23 @@ def resolve_stage_route(
         "stage": stage,
         "override_applied": any(source != "native.tool" for source in route_sources.values()),
         "base_url_host": parsed.hostname or "",
-        "credential_present": has_cred if cred_env else None,
         "route_sources": route_sources,
     }
+    from .route_boundary import current_route_boundary, validate_selected_route
+
+    compatibility = validate_selected_route(resolved)
+    if compatibility is not None:
+        resolved["_compatibility_sha256"] = compatibility
+    cred_env = resolved["credential_env"]
+    # Selected compatibility-only resolution must not inspect credentials.
+    has_cred = None
+    if cred_env and (require_credentials or current_route_boundary() is None):
+        has_cred = bool(environ.get(cred_env))
+    if require_credentials and cred_env and not has_cred:
+        raise QAError(
+            f"missing required credential env var '{cred_env}' for stage '{stage}' "
+            f"(provider={route['provider']}, model={route['model']}); no fallback permitted",
+            code="missing_credentials",
+            details={"stage": stage, "provider": route["provider"], "model": route["model"], "credential_env": cred_env},
+        )
+    return {**resolved, "credential_present": has_cred}

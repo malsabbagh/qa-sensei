@@ -91,3 +91,13 @@ def resolve_budget(layers) -> dict:
         "requested": requested, "effective": effective, "sources": sources,
         "defaults": dict(DEFAULTS), "artifact_bytes": CAP,
     }
+
+
+def allocate_verification_checks(required, ranked_optional, limit):
+    """Allocate native test slots independently of model call budgets."""
+    if not is_int(limit) or not 0 <= limit <= 32:
+        raise QAError("verification check limit must be an integer from 0 to 32", code="invalid_check_budget")
+    if len(required) > limit:
+        return (), "mandatory_check_budget_exhausted"
+    available = limit - len(required)
+    return (*required, *ranked_optional[:available]), None

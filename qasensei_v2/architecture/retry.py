@@ -812,3 +812,39 @@ def verify_retry(path, index_sha, frozen_sha, vector, stage):
     rebuilt = _execute_or_verify(ctx, frozen, root, execute=False)
     require(canon(index) == canon(rebuilt), "retry index disagrees with verified native evidence")
     return rebuilt
+
+
+CLIENT_RETRY_POLICY = {
+    "schema": "sensei.qa.client-retry-policy/1.0",
+    "operation": "checkout.read",
+    "dependency": "inventory.read",
+    "layer_order": ["gateway", "service", "client"],
+    "owner": "client",
+    "max_total_attempts": 3,
+    "includes_initial_call": True,
+}
+CLIENT_RETRY_REQUIRED = ("RetryBound", "FinalError", "SuccessfulCall")
+CLIENT_RETRY_OPTIONAL = {
+    "NonRetryable": ("gateway", "service"), "RetryRecovery": ("service", "client"),
+}
+CLIENT_RETRY_JITTER = {"base_ms": 10, "entropy_bound": 5, "samples": [0, 4]}
+CLIENT_RETRY_MODULES = {role: f"retry_{role}" for role in CLIENT_RETRY_POLICY["layer_order"]}
+
+
+def client_retry_verdict(check, observation, limit):
+    """Apply the frozen QA behavior to a probe observation."""
+    count = observation["count"]
+    failure = observation["error_status"]
+    error_preserved = observation["error_preserved"]
+    success_preserved = observation["success_preserved"]
+    if check == "RetryBound":
+        return count <= limit
+    if check == "FinalError":
+        return failure == 503 and error_preserved
+    if check == "SuccessfulCall":
+        return count == 1 and success_preserved
+    if check == "NonRetryable":
+        return count == 1 and failure == 400 and error_preserved
+    if check == "RetryRecovery":
+        return count == 2 and success_preserved
+    raise QAError("unapproved client retry check", code="architecture_refused")
