@@ -12,7 +12,7 @@ inference:
 decision:
   enabled: true
   provider: cloud-ollama
-  model: clef
+  model: clef-2
   allow_remote: true
   api_key_env: OLLAMA_API_KEY
 
