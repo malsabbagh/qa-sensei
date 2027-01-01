@@ -91,19 +91,20 @@ def _exercise_static(modules, check):
             return
         code = frame.f_code
         if code is service_code:
-            edges[0] += 1
-            if edges[0] > 128:
-                raise _ProbeSafetyCapExceeded()
+            idx = 0
         elif code is client_code:
-            edges[1] += 1
-            if edges[1] > 128:
-                raise _ProbeSafetyCapExceeded()
+            idx = 1
         elif code is leaf_code:
-            edges[2] += 1
-            if edges[2] > 128:
-                raise _ProbeSafetyCapExceeded()
+            idx = 2
+        else:
+            return
+        edges[idx] += 1
+        if edges[idx] > 128:
+            sys.setprofile(None)
+            raise _ProbeSafetyCapExceeded()
 
     original_fail = client.FAIL_TERMINAL
+    previous = sys.getprofile()
     client.FAIL_TERMINAL = check != "SuccessfulCall"
     error_status, preserved, success = None, False, False
     sys.setprofile(profile)
@@ -116,7 +117,7 @@ def _exercise_static(modules, check):
         error_status = 503
         preserved = bool(str(exc))
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
         client.FAIL_TERMINAL = original_fail
     if any(edge > 128 for edge in edges):
         return None
