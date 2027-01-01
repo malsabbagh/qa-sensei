@@ -1,13 +1,27 @@
 """Unit and schema conformance tests for tests/qualify_sensei_core_q5.py."""
 from copy import deepcopy
+import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
 from qasensei_v2.architecture.retry_impact import _validate_wheel
 from qasensei_v2.common import sha256_bytes
 
-import qualify_sensei_core_q5 as q5
+
+def _load_q5():
+    name = "qualify_sensei_core_q5"
+    path = Path(__file__).with_name("qualify_sensei_core_q5.py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+q5 = _load_q5()
 
 
 class QualifySenseiCoreQ5Tests(unittest.TestCase):

@@ -503,3 +503,64 @@ class RetryImpactTests(unittest.TestCase):
         self.assertEqual(sorted(unsupported_exits), [("NonRetryable", 2, 0, 0), ("RetryRecovery", 2, 0, 0)])
         self.assertIsNone(retry_probe._exercise_static((None, None, None), "NonRetryable"))
         self.assertIsNone(retry_probe._exercise_static((None, None, None), "RetryRecovery"))
+
+    def test_static_chain_safety_cap_and_run_probe_direct_in_process(self):
+        import sys
+        import types
+        from qasensei_v2.architecture import retry_probe
+
+        # Build an actual in-process (6, 6, 4) = 144-call static chain from _static_layer_source
+        # and verify _exercise_static catches _ProbeSafetyCapExceeded cleanly without leaking
+        # an unhandled RuntimeError or leaving sys.setprofile installed.
+        prefix = Path(sys.prefix).resolve()
+        fake_paths = {}
+        raw_sources = {}
+        loaded = {}
+        for role, count in (("client", 4), ("service", 6), ("gateway", 6)):
+            mod_name = f"retry_{role}"
+            raw = self._static_layer_source(role, count)
+            raw_sources[mod_name] = raw
+            mod = types.ModuleType(mod_name)
+            fake_path = prefix / f"synthetic_{mod_name}.py"
+            mod.__file__ = str(fake_path)
+            fake_paths[mod_name] = fake_path
+            loaded[mod_name] = mod
+
+        with patch.dict(sys.modules, loaded):
+            for role in ("client", "service", "gateway"):
+                mod_name = f"retry_{role}"
+                exec(compile(raw_sources[mod_name], str(fake_paths[mod_name]), "exec"), loaded[mod_name].__dict__)
+            modules = (loaded["retry_gateway"], loaded["retry_service"], loaded["retry_client"])
+
+            for check_name in ("RetryBound", "FinalError"):
+                self.assertIsNone(retry_probe._exercise_static(modules, check_name))
+                self.assertIsNone(sys.getprofile())
+                self.assertIs(loaded["retry_client"].FAIL_TERMINAL, True)
+
+            # Verify _run_probe returns clean exit code 2 for runaway chain and unsupported checks.
+            digests = [sha256_bytes(raw_sources[f"retry_{r}"]) for r in ("gateway", "service", "client")]
+            by_file = {str(p): raw_sources[name] for name, p in fake_paths.items()}
+
+            class _FakePath:
+                def __init__(self, p):
+                    self._p = Path(p)
+
+                def resolve(self, strict=False):
+                    return self
+
+                def is_relative_to(self, other):
+                    return self._p.is_relative_to(other)
+
+                def read_bytes(self):
+                    return by_file[str(self._p)]
+
+            with patch.object(retry_probe, "Path", _FakePath):
+                self.assertEqual(retry_probe._run_probe(["RetryBound", "3", "req-cap", *digests]), 2)
+                self.assertEqual(retry_probe._run_probe(["FinalError", "3", "req-cap", *digests]), 2)
+                self.assertEqual(retry_probe._run_probe(["NonRetryable", "3", "req-nr", *digests]), 2)
+                self.assertEqual(retry_probe._run_probe(["RetryRecovery", "3", "req-rr", *digests]), 2)
+                self.assertEqual(
+                    retry_probe._run_probe(["RetryJitter", "3", "req-rj", *digests, '{"base_ms":10,"entropy_bound":5,"samples":[0,4]}']),
+                    2,
+                )
+            self.assertIsNone(sys.getprofile())
