@@ -463,3 +463,43 @@ class RetryImpactTests(unittest.TestCase):
         held = self.run_pilot(mixed, max_checks=3)
         self.assertEqual(held["status"], "incomplete", held)
         self.assertEqual(held["reason"], "missing_required_observation")
+
+    def test_static_chain_safety_cap_and_unsupported_checks_exit_cleanly(self):
+        from qasensei_v2.architecture import retry_probe
+
+        # Runaway static chain (>128 transport calls) must fail closed as incomplete with exit 2,
+        # never emitting a misleading default trace.
+        runaway = self._static_candidate(self.work / "static-runaway", (6, 6, 4))
+        exits = []
+
+        def record_receipt(bundle, spec, receipt):
+            exits.append((spec["id"], receipt["exit_code"],
+                          (bundle / receipt["stdout"]["path"]).stat().st_size,
+                          (bundle / receipt["stderr"]["path"]).stat().st_size))
+            return _check_receipt(bundle, spec, receipt)
+
+        with patch("qasensei_v2.architecture.retry_impact._check_receipt", side_effect=record_receipt):
+            held = self.run_pilot(runaway, max_checks=3)
+        self.assertEqual(held["status"], "incomplete", held)
+        self.assertEqual(held["reason"], "missing_required_observation")
+        self.assertIn(("RetryBound", 2, 0, 0), exits)
+        self.assertIn(("FinalError", 2, 0, 0), exits)
+
+        # Unsupported static checks (NonRetryable, RetryRecovery) must return exit 2 cleanly,
+        # never raising TypeError on None trace.
+        subject = self._static_candidate(self.work / "static-unsupported", (1, 1, 3))
+        unsupported_exits = []
+
+        def record_unsupported(bundle, spec, receipt):
+            if spec["id"] in ("NonRetryable", "RetryRecovery"):
+                unsupported_exits.append((spec["id"], receipt["exit_code"],
+                                          (bundle / receipt["stdout"]["path"]).stat().st_size,
+                                          (bundle / receipt["stderr"]["path"]).stat().st_size))
+            return _check_receipt(bundle, spec, receipt)
+
+        with patch("qasensei_v2.architecture.retry_impact._check_receipt", side_effect=record_unsupported):
+            result = self.run_pilot(subject, max_checks=5)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(sorted(unsupported_exits), [("NonRetryable", 2, 0, 0), ("RetryRecovery", 2, 0, 0)])
+        self.assertIsNone(retry_probe._exercise_static((None, None, None), "NonRetryable"))
+        self.assertIsNone(retry_probe._exercise_static((None, None, None), "RetryRecovery"))

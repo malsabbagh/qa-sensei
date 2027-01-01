@@ -1355,32 +1355,61 @@ def _run_negative_scenario(
 
 def _run_core5_suite(integrated_python: Path, qa_cli: Path, core_cli: Path, cwd: Path) -> dict:
     """Run tests/test_sensei_core_5.py against installed QA + Core CLI and require 0 skips."""
+    tests_dir = (REPO_ROOT / "tests").resolve()
+    suite_cwd = cwd / "core5-isolated-cwd"
+    suite_cwd.mkdir(parents=True, exist_ok=True)
     extra = {
         "QA_SENSEI_CLI": str(qa_cli.resolve()),
         "QA_TEST_KNOWLEDGE_PRODUCER": str(core_cli.resolve()),
     }
-    proc = subprocess.run(
-        [
-            str(integrated_python), "-I", "-B", "-m", "unittest", "discover",
-            "-s", str(REPO_ROOT / "tests"), "-p", "test_sensei_core_5.py", "-v",
-        ],
-        cwd=str(cwd),
-        env=_clean_env(integrated_python.parent, extra),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
+    runner_code = f"""
+import io, json, sys, unittest
+from pathlib import Path
+import qasensei_v2
+
+qa_file = Path(qasensei_v2.__file__).resolve()
+repo_root = Path({str(REPO_ROOT.resolve())!r}).resolve()
+venv_prefix = Path(sys.prefix).resolve()
+if qa_file.is_relative_to(repo_root) or not qa_file.is_relative_to(venv_prefix):
+    raise SystemExit(f"qasensei_v2 did not import from installed venv: {{qa_file}} (prefix={{venv_prefix}})")
+
+tests_dir = str(Path({str(tests_dir)!r}).resolve())
+loader = unittest.TestLoader()
+suite = loader.discover(start_dir=tests_dir, pattern="test_sensei_core_5.py", top_level_dir=tests_dir)
+buf = io.StringIO()
+result = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)
+print(json.dumps({{
+    "tests_run": result.testsRun,
+    "skipped": len(result.skipped),
+    "failures": len(result.failures),
+    "errors": len(result.errors),
+    "was_successful": result.wasSuccessful(),
+    "qa_file": str(qa_file),
+    "output": buf.getvalue(),
+}}, sort_keys=True))
+"""
+    proc = _run_py(integrated_python, runner_code, cwd=suite_cwd, extra_env=extra, timeout=180)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise RuntimeError(f"test_sensei_core_5.py runner failed (rc={proc.returncode}): {proc.stderr} {proc.stdout}")
+    data = json.loads(proc.stdout)
+    ok = (
+        data["was_successful"] is True
+        and data["skipped"] == 0
+        and data["failures"] == 0
+        and data["errors"] == 0
+        and data["tests_run"] >= 12
     )
-    combined = proc.stdout + "\n" + proc.stderr
-    skipped = "skipped=" in combined or "... skipped" in combined
-    ok = proc.returncode == 0 and not skipped
     if not ok:
-        raise RuntimeError(f"test_sensei_core_5.py failed or had skips (rc={proc.returncode}):\n{combined}")
+        raise RuntimeError(f"test_sensei_core_5.py failed or had skips: {data}")
     return {
-        "exit_code": proc.returncode,
-        "skipped": 0,
+        "exit_code": 0,
+        "tests_run": data["tests_run"],
+        "skipped": data["skipped"],
+        "failures": data["failures"],
+        "errors": data["errors"],
         "passed": True,
-        "summary_line": next((line for line in reversed(combined.splitlines()) if line.startswith("Ran ")), ""),
+        "installed_qa_verified": True,
+        "summary_line": f"Ran {data['tests_run']} tests (skipped={data['skipped']})",
     }
 
 
@@ -1402,6 +1431,11 @@ def _validate_emitted_outputs(rows: list[dict], proof: dict, builds: dict, proje
         before, after = row["standalone"], row["integrated"]
         if before["input_digest"] != digest(row["inputs"]) or after["input_digest"] != digest(row["inputs"]):
             raise AssertionError(f"input_digest mismatch in {row['scenario']}")
+        if after["parse_count"] != 0 or after["index_units"] != 0:
+            raise AssertionError(
+                f"integrated mode must avoid local parsing/indexing in {row['scenario']}: "
+                f"parse_count={after['parse_count']}, index_units={after['index_units']}"
+            )
         for metric in ("parse_count", "source_bytes", "wire_bytes", "work_units", "index_units", "usage_units"):
             if after[metric] > before[metric]:
                 raise AssertionError(f"regression in {row['scenario']}.{metric}: {before[metric]} -> {after[metric]}")

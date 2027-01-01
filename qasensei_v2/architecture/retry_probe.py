@@ -62,6 +62,10 @@ def _exercise(invoke, check, *, entropy=None):
             "error_status": error_status, "error_preserved": preserved, "success_preserved": success}
 
 
+class _ProbeSafetyCapExceeded(Exception):
+    """Sentinel raised by the static-chain profiler when a layer exceeds the call cap."""
+
+
 def _is_static_chain(modules):
     gateway, service, client = modules
     return (
@@ -89,15 +93,15 @@ def _exercise_static(modules, check):
         if code is service_code:
             edges[0] += 1
             if edges[0] > 128:
-                raise RuntimeError("probe safety cap")
+                raise _ProbeSafetyCapExceeded()
         elif code is client_code:
             edges[1] += 1
             if edges[1] > 128:
-                raise RuntimeError("probe safety cap")
+                raise _ProbeSafetyCapExceeded()
         elif code is leaf_code:
             edges[2] += 1
             if edges[2] > 128:
-                raise RuntimeError("probe safety cap")
+                raise _ProbeSafetyCapExceeded()
 
     original_fail = client.FAIL_TERMINAL
     client.FAIL_TERMINAL = check != "SuccessfulCall"
@@ -106,12 +110,16 @@ def _exercise_static(modules, check):
     try:
         result = gateway.gateway_invoke()
         success = result == "ok"
+    except _ProbeSafetyCapExceeded:
+        return None
     except TimeoutError as exc:
         error_status = 503
         preserved = bool(str(exc))
     finally:
         sys.setprofile(None)
         client.FAIL_TERMINAL = original_fail
+    if any(edge > 128 for edge in edges):
+        return None
     return {
         "count": edges[2],
         "edges": edges,
@@ -136,6 +144,7 @@ def _run_probe(args):
         modules.append(module)
 
     jitter = None
+    passed = False
     if all(callable(getattr(module, "invoke", None)) for module in modules):
         invoke = [module.invoke for module in modules]
         if check == "RetryJitter":
@@ -154,23 +163,13 @@ def _run_probe(args):
             trace = jitter[0]
         else:
             trace = _exercise(invoke, check)
-            count = trace["count"]
-            if check == "RetryBound":
-                passed = count <= int(limit)
-            elif check == "FinalError":
-                passed = trace["error_status"] == 503 and trace["error_preserved"]
-            elif check == "SuccessfulCall":
-                passed = trace["success_preserved"] and count == 1
-            elif check == "NonRetryable":
-                passed = trace["error_status"] == 400 and trace["error_preserved"] and count == 1
-            elif check == "RetryRecovery":
-                passed = trace["success_preserved"] and count == 2
-            else:
-                return 2
     elif _is_static_chain(modules):
         trace = _exercise_static(modules, check)
-        if trace is None:
-            return 2
+    else:
+        return 2
+    if trace is None or not 1 <= trace["count"] <= 128 or any(edge > 128 for edge in trace["edges"]):
+        return 2
+    if check != "RetryJitter":
         count = trace["count"]
         if check == "RetryBound":
             passed = count <= int(limit)
@@ -178,12 +177,12 @@ def _run_probe(args):
             passed = trace["error_status"] == 503 and trace["error_preserved"]
         elif check == "SuccessfulCall":
             passed = trace["success_preserved"] and count == 1
+        elif check == "NonRetryable":
+            passed = trace["error_status"] == 400 and trace["error_preserved"] and count == 1
+        elif check == "RetryRecovery":
+            passed = trace["success_preserved"] and count == 2
         else:
             return 2
-    else:
-        return 2
-    if not 1 <= trace["count"] <= 128:
-        return 2
     print(json.dumps({"satisfied": passed}))
     print(json.dumps({"request_id": request_id, "trace": trace, "jitter": jitter}), file=sys.stderr)
     return 0

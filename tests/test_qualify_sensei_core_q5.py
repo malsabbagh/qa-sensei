@@ -112,8 +112,48 @@ class QualifySenseiCoreQ5Tests(unittest.TestCase):
         mutate_and_expect(lambda r, p, b, pr: p.update(rows=["0" * 64]))
         mutate_and_expect(lambda r, p, b, pr: r[0]["checks"].update(rollback=False))
         mutate_and_expect(lambda r, p, b, pr: r[0]["integrated"].update(parse_count=99))
+        mutate_and_expect(lambda r, p, b, pr: r[0]["integrated"].update(parse_count=1))
+        mutate_and_expect(lambda r, p, b, pr: r[0]["integrated"].update(index_units=1))
         mutate_and_expect(lambda r, p, b, pr: r[0]["replay"].update(writes=1))
         mutate_and_expect(lambda r, p, b, pr: r[0]["standalone"].update(input_digest="0" * 64))
+
+    def test_static_probe_safety_cap_and_unsupported_checks_unit(self):
+        import sys
+        from types import SimpleNamespace
+        from qasensei_v2.architecture import retry_probe
+
+        def transport():
+            if cli.FAIL_TERMINAL:
+                raise TimeoutError("terminal")
+            return "ok"
+
+        def client_invoke():
+            for _ in range(130):
+                try:
+                    return transport()
+                except TimeoutError:
+                    pass
+            raise TimeoutError("exhausted")
+
+        def service_invoke():
+            return client_invoke()
+
+        def gateway_invoke():
+            return service_invoke()
+
+        gw = SimpleNamespace(gateway_invoke=gateway_invoke)
+        svc = SimpleNamespace(service_invoke=service_invoke)
+        cli = SimpleNamespace(client_invoke=client_invoke, transport=transport, FAIL_TERMINAL=True)
+        modules = (gw, svc, cli)
+
+        # Safety cap (>128 leaf calls) must return None and clean up profiler & FAIL_TERMINAL
+        self.assertIsNone(retry_probe._exercise_static(modules, "RetryBound"))
+        self.assertIsNone(sys.getprofile())
+        self.assertIs(cli.FAIL_TERMINAL, True)
+
+        # Unsupported checks must return None cleanly without raising
+        for unsupported in ("NonRetryable", "RetryRecovery", "RetryJitter"):
+            self.assertIsNone(retry_probe._exercise_static(modules, unsupported))
 
     def test_build_wheel_matches_retry_impact_wheel_validation(self):
         with tempfile.TemporaryDirectory() as td:
