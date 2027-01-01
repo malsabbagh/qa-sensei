@@ -46,10 +46,14 @@ merge or a live four-tool exchange.
 
 ## Reproduce the pinned R6 retry probe
 
-Test #116 uses the approved synthetic probe, not a newly approved digest per run.
-The original approved archive is reproduced on macOS 26.5.1 arm64 with the
-python.org CPython 3.14.6 build (`c63aec69bd5`) and zlib 1.2.12; use the four
-versions in the [fixture builder lock](../fixtures/architecture/retry-amplification/builder-requirements.txt).
+Test #116 requires an independently approved synthetic probe, not a newly
+accepted digest per run. The approved archive was reproduced on macOS 26.5.1
+arm64 with the python.org CPython 3.14.6 build (`c63aec69bd5`), zlib 1.2.12
+and setuptools 84.0.0. The [fixture builder lock](../fixtures/architecture/retry-amplification/builder-requirements.txt)
+now uses patched setuptools 84.1.0. This changes the probe wheel bytes, so R6
+qualification is held until independent review updates both the
+[mapping](../fixtures/architecture/retry-amplification/mapping.json) and
+[approval](../fixtures/architecture/retry-amplification/approval.json).
 Setuptools supplies the wheel command, so a separate `wheel` distribution is
 not needed. Other platforms or toolchains are unqualified unless
 they reproduce the exact approved bytes.
@@ -89,10 +93,11 @@ harness moves them aside for the final offline replay).
 The input `QA_WHEEL` is not one of these probe wheels.
 Its isolated interpreter (`-I`) ignores Python's `PYTHONHASHSEED` startup
 variable; the digest check, not reliance on that variable, proves the archive
-identity. Both wheels must match the unchanged mapping pin
-`b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0` before any
-probe executes. A mismatched archive holds rather than updating the pin. The
-native command must also refuse a changed-byte probe without an execution bundle
+identity. Two independent builds with patched setuptools 84.1.0 produced the
+same new digest, which differs from the still-approved mapping pin. The harness
+rejects this mismatch before probe execution. Substituting the new digest in
+the mapping without renewing the approval also fails the exact-preview check.
+The native command must also refuse a changed-byte probe without an execution bundle
 independently for every fixture revision, including the non-retryable case.
 Frozen replay uses retained evidence, not a current wheel: with only the
 retained probe digest forged, the old outer pin fails file-digest validation

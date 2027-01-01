@@ -358,6 +358,24 @@ class R6OracleAndTraceTests(unittest.TestCase):
         with self.assertRaises(QAError):
             verify_frozen_retry(bad_frozen)
 
+    def test_patched_builder_probe_is_held_until_independent_approval(self):
+        lock = (RETRY_FIX / "builder-requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("setuptools==84.1.0\n", lock)
+        approved_pins = {row["probe_wheel_sha256"] for row in self.mapping["mappings"]}
+        self.assertEqual(approved_pins, {
+            "b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0"
+        })
+        patched_probe_sha = "270f3091816b5641988afa9d12c79ca73aeb48ca807196d6a1334850667c8da8"
+        with self.assertRaisesRegex(ValueError, "failed before execution"):
+            require_reproduced_probe(approved_pins, patched_probe_sha, patched_probe_sha,
+                                     {"setuptools": "84.1.0"})
+
+        unapproved_mapping = deepcopy(self.mapping)
+        for row in unapproved_mapping["mappings"]:
+            row["probe_wheel_sha256"] = patched_probe_sha
+        with self.assertRaisesRegex(QAError, "independent exact preview approval required"):
+            freeze_retry(self.base, self.base_sha, unapproved_mapping, self.approval)
+
     def test_validate_trace_pass_fail_incomplete_and_controls(self):
         rid = bind_request_id("a" * 64, "b" * 64, "RESILIENCE-CHECKOUT-001", "retryable_503", "pre_merge")
         kw = dict(
