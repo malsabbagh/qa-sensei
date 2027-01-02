@@ -37,6 +37,28 @@ class RunParallelUnittestTests(unittest.TestCase):
                 failed = runner.run_parallel(root, workers=2)
             self.assertFalse(failed["ok"])
             self.assertEqual([f["file"] for f in failed["failures"]], ["test_bad.py"])
+            self.assertIn("boom", failed["failures"][0]["output"])
+
+    def test_strip_pythonpath_flag_controls_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "test_env.py").write_text(
+                "import os, unittest\n"
+                "class EnvCheck(unittest.TestCase):\n"
+                "    def test_no_pythonpath(self):\n"
+                "        self.assertNotIn('PYTHONPATH', os.environ)\n",
+                encoding="utf-8",
+            )
+            import os
+            from unittest import mock
+
+            with mock.patch.dict(os.environ, {"PYTHONPATH": "/tmp/fake-path"}):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    kept = runner.run_parallel(root, workers=1, strip_pythonpath=False)
+                self.assertFalse(kept["ok"])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    stripped = runner.run_parallel(root, workers=1, strip_pythonpath=True)
+                self.assertTrue(stripped["ok"])
 
     def test_empty_directory_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

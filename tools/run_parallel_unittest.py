@@ -2,8 +2,9 @@
 """Run standalone unittest files concurrently in isolated subprocesses.
 
 Each ``test_*.py`` module executes under ``python -I -m unittest discover`` from
-the caller's current working directory with ``PYTHONPATH`` stripped so wheel
-installation and standalone isolation boundaries match serial discovery.
+the caller's current working directory so wheel installation and standalone
+isolation boundaries match serial discovery. Pass ``--strip-pythonpath`` when
+callers also want ``PYTHONPATH`` removed from subprocess environments.
 """
 from __future__ import annotations
 
@@ -54,12 +55,14 @@ def run_parallel(
     pattern: str = "test_*.py",
     workers: int | None = None,
     isolated: bool = True,
+    strip_pythonpath: bool = False,
 ) -> dict:
     resolved = root.resolve()
     files = _discover_files(resolved, pattern)
     pool_size = min(max(os.cpu_count() or 2, 2), 4) if workers is None else max(1, workers)
     env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
+    if strip_pythonpath:
+        env.pop("PYTHONPATH", None)
     started = time.monotonic()
     results: list[dict] = []
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
@@ -79,7 +82,12 @@ def run_parallel(
     if executed != expected:
         raise ValueError("Executed test file set differs from discovered files")
     failures = [
-        {"file": r["file"], "returncode": r["returncode"], "elapsed_seconds": r["elapsed_seconds"]}
+        {
+            "file": r["file"],
+            "returncode": r["returncode"],
+            "elapsed_seconds": r["elapsed_seconds"],
+            "output": r["output"][-2000:],
+        }
         for r in sorted(results, key=lambda item: item["file"])
         if r["returncode"] != 0
     ]
@@ -105,12 +113,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pattern", default="test_*.py", help="Test file glob pattern")
     parser.add_argument("--workers", type=int, default=None, help="Maximum concurrent subprocesses")
     parser.add_argument("--no-isolated", action="store_true", help="Do not pass -I to test subprocesses")
+    parser.add_argument("--strip-pythonpath", action="store_true", help="Remove PYTHONPATH from subprocess env")
     args = parser.parse_args(argv)
     summary = run_parallel(
         args.root,
         pattern=args.pattern,
         workers=args.workers,
         isolated=not args.no_isolated,
+        strip_pythonpath=args.strip_pythonpath,
     )
     return 0 if summary["ok"] else 1
 
