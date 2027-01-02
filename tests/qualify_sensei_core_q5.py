@@ -365,6 +365,9 @@ def _verify_wheel_archive(wheel_path: Path, dist_name: str, expected_pin: dict[s
                     "wheel_version_mismatch",
                     f"{dist_name} version mismatch: expected {expected_pin['version']}, got {versions}",
                 )
+            wheel_meta_name = dist_info_prefix + "WHEEL"
+            if wheel_meta_name not in archive.namelist():
+                raise QualificationError("wheel_metadata_invalid", f"{dist_name} wheel missing WHEEL")
             record_name = dist_info_prefix + "RECORD"
             if record_name not in archive.namelist():
                 raise QualificationError("wheel_record_missing", f"{dist_name} wheel missing RECORD")
@@ -842,7 +845,36 @@ def validate_effect_observation(
                 f"nonzero {phase} effect {category}={value} in {scenario}",
             )
         validated[category] = value
+    diagnostics = observation.get("diagnostics")
+    if diagnostics is not None:
+        if not isinstance(diagnostics, dict):
+            raise QualificationError(
+                "invalid_effect_observation",
+                f"malformed effect diagnostics for {scenario}:{phase}",
+            )
+        intent_writes = diagnostics.get("dispatch_intent_writes", 0)
+        if not _is_nonneg_int(intent_writes):
+            raise QualificationError(
+                "invalid_effect_observation",
+                f"invalid dispatch_intent_writes for {scenario}:{phase}",
+            )
+        if require_zero and intent_writes != 0:
+            raise QualificationError(
+                f"{phase}_nonzero_writes",
+                f"nonzero {phase} dispatch_intent_writes={intent_writes} in {scenario}",
+            )
     return validated
+
+
+def _results_equivalent(
+    expected: Any, observed: Any, *, expected_status: str | None = None
+) -> bool:
+    """Explicit non-null canonical digest + status equivalence check for replay/restart."""
+    if not isinstance(expected, dict) or not isinstance(observed, dict):
+        return False
+    if expected_status is not None and observed.get("status") != expected_status:
+        return False
+    return digest(expected) == digest(observed)
 
 
 def _make_subject(
@@ -1386,7 +1418,16 @@ class _InstalledEffectObserver:
     def __init__(self, watch_dirs, *, exclude_dirs=()):
         self.watch_dirs = [Path(d) for d in watch_dirs]
         self.exclude_dirs = [Path(d) for d in exclude_dirs]
-        self.counts = {"dispatches": 0, "charges": 0, "tests": 0, "approvals": 0}
+        # Track logical dispatch calls separately from checkpoint intent file writes
+        # so one logical dispatch is never double-counted; intent writes are also
+        # captured by filesystem snapshot diffing (`writes`) and exposed separately.
+        self.counts = {
+            "dispatch_calls": 0,
+            "dispatch_intent_writes": 0,
+            "charges": 0,
+            "tests": 0,
+            "approvals": 0,
+        }
         self._installed = False
         self._originals = {}
 
@@ -1404,7 +1445,7 @@ class _InstalledEffectObserver:
 
         orig_call_stage = _qa_transport.call_stage_model
         def wrapped_call_stage(*args, **kwargs):
-            obs.counts["dispatches"] += 1
+            obs.counts["dispatch_calls"] += 1
             res = orig_call_stage(*args, **kwargs)
             if isinstance(res, dict):
                 usage = res.get("usage")
@@ -1418,7 +1459,7 @@ class _InstalledEffectObserver:
 
         orig_native_run = _qa_native_cli.run_bounded
         def wrapped_native_run(*args, **kwargs):
-            obs.counts["dispatches"] += 1
+            obs.counts["dispatch_calls"] += 1
             return orig_native_run(*args, **kwargs)
         _qa_native_cli.run_bounded = wrapped_native_run
         self._originals["native_run_bounded"] = orig_native_run
@@ -1426,7 +1467,7 @@ class _InstalledEffectObserver:
         orig_cp_write = _qa_cp._write_record
         def wrapped_cp_write(root, name, record):
             if name == "retry-dispatch.json":
-                obs.counts["dispatches"] += 1
+                obs.counts["dispatch_intent_writes"] += 1
             return orig_cp_write(root, name, record)
         _qa_cp._write_record = wrapped_cp_write
         self._originals["cp_write_record"] = orig_cp_write
@@ -1464,11 +1505,15 @@ class _InstalledEffectObserver:
             box["observation"] = {
                 "observer_available": True,
                 "effects": {
-                    "dispatches": self.counts["dispatches"] - before_counts["dispatches"],
+                    "dispatches": self.counts["dispatch_calls"] - before_counts["dispatch_calls"],
                     "charges": self.counts["charges"] - before_counts["charges"],
                     "tests": self.counts["tests"] - before_counts["tests"],
                     "approvals": self.counts["approvals"] - before_counts["approvals"],
                     "writes": writes,
+                },
+                "diagnostics": {
+                    "dispatch_calls": self.counts["dispatch_calls"] - before_counts["dispatch_calls"],
+                    "dispatch_intent_writes": self.counts["dispatch_intent_writes"] - before_counts["dispatch_intent_writes"],
                 },
             }
 
@@ -1840,7 +1885,17 @@ def exercise_boundary():
     raise SystemExit(f"unknown scenario {{scenario}}")
 
 watch_dirs = [hold_parent, state_dir, *cand_roots.values()]
-observer = _InstalledEffectObserver(watch_dirs, exclude_dirs=[observer_dir])
+exclude_dirs = [observer_dir]
+# Isolate any knowledge-snapshot intake parent directory outside business roots so
+# read-only intake state never collides with watched business/workspace roots, while
+# any unauthorized write to hold_parent, state_dir, or cand_roots is still caught.
+if cfg["snap_path"]:
+    snap_parent = Path(cfg["snap_path"]).resolve().parent
+    business_roots = [Path(r).resolve() for r in (hold_parent, state_dir, *cand_roots.values())]
+    if any(snap_parent.is_relative_to(br) or br.is_relative_to(snap_parent) for br in business_roots):
+        raise SystemExit(f"snap_path parent overlaps watched business root: {{snap_parent}}")
+    exclude_dirs.append(snap_parent)
+observer = _InstalledEffectObserver(watch_dirs, exclude_dirs=exclude_dirs)
 observer.install()
 
 if cfg["restart_only"]:
@@ -2039,8 +2094,19 @@ def _run_numeric_scenario(
     s_init_eff = validate_effect_observation(
         s_worker["initial_observation"], phase="standalone_initial", scenario=scenario, require_zero=False
     )
-    if s_init_eff["tests"] < 1:
-        raise QualificationError("effect_observer_missed_execution", f"{scenario} standalone initial tests=0")
+    s_init_diag = s_worker["initial_observation"].get("diagnostics") or {}
+    if (
+        s_init_eff["tests"] != 1
+        or s_init_eff["dispatches"] != 0
+        or s_init_eff["charges"] != 0
+        or s_init_eff["approvals"] != 0
+        or s_init_eff["writes"] < 2
+        or s_init_diag.get("dispatch_intent_writes") != 1
+    ):
+        raise QualificationError(
+            "effect_observer_unexpected_initial_counts",
+            f"{scenario} standalone initial effects={s_init_eff} diag={s_init_diag}",
+        )
     if s_obs["status"] != EXPECTED_DECISIONS[scenario]:
         raise QualificationError("standalone_unexpected_status", f"{scenario}: {s_obs['status']}")
 
@@ -2089,8 +2155,19 @@ def _run_numeric_scenario(
     i_init_eff = validate_effect_observation(
         i_worker["initial_observation"], phase="integrated_initial", scenario=scenario, require_zero=False
     )
-    if i_init_eff["tests"] < 1:
-        raise QualificationError("effect_observer_missed_execution", f"{scenario} integrated initial tests=0")
+    i_init_diag = i_worker["initial_observation"].get("diagnostics") or {}
+    if (
+        i_init_eff["tests"] != 1
+        or i_init_eff["dispatches"] != 0
+        or i_init_eff["charges"] != 0
+        or i_init_eff["approvals"] != 0
+        or i_init_eff["writes"] < 2
+        or i_init_diag.get("dispatch_intent_writes") != 1
+    ):
+        raise QualificationError(
+            "effect_observer_unexpected_initial_counts",
+            f"{scenario} integrated initial effects={i_init_eff} diag={i_init_diag}",
+        )
     if i_obs["status"] != EXPECTED_DECISIONS[scenario]:
         raise QualificationError("integrated_unexpected_status", f"{scenario}: {i_obs['status']}")
 
@@ -2101,7 +2178,9 @@ def _run_numeric_scenario(
     replay_effects = validate_effect_observation(
         replay_obs_raw, phase="replay", scenario=scenario, require_zero=True
     )
-    same_proc_replay_ok = i_worker["replay_result"] == i_obs
+    same_proc_replay_ok = _results_equivalent(
+        i_obs, i_worker["replay_result"], expected_status=EXPECTED_DECISIONS[scenario]
+    )
 
     # 5) Fresh-process restart observation across all 5 categories
     restart_worker = _run_observed_numeric_restart(
@@ -2123,7 +2202,9 @@ def _run_numeric_scenario(
     restart_effects = validate_effect_observation(
         restart_obs_raw, phase="restart", scenario=scenario, require_zero=True
     )
-    fresh_proc_restart_ok = restart_worker["restart_result"] == i_obs
+    fresh_proc_restart_ok = _results_equivalent(
+        i_obs, restart_worker["restart_result"], expected_status=EXPECTED_DECISIONS[scenario]
+    )
     replay_ok = same_proc_replay_ok and fresh_proc_restart_ok
 
     # 6) Corrupt/missing receipt hold + immutable restoration via real installed CLI
@@ -2563,9 +2644,10 @@ def _run_negative_scenario(
     i_obs = i_worker["result"]
     rb_obs = rb_worker["result"]
 
-    # Validate initial negative executions had zero side effects across all 5 categories
+    # Validate initial negative executions (standalone, integrated, and rollback) had zero side effects
     validate_effect_observation(s_worker["initial_observation"], phase="standalone_initial", scenario=scenario, require_zero=True)
     validate_effect_observation(i_worker["initial_observation"], phase="integrated_initial", scenario=scenario, require_zero=True)
+    validate_effect_observation(rb_worker["initial_observation"], phase="rollback_initial", scenario=scenario, require_zero=True)
 
     # Validate same-process replay & fresh-process restart observations (fail-closed)
     replay_obs_raw = _apply_observer_hook(
@@ -2581,7 +2663,13 @@ def _run_negative_scenario(
         restart_obs_raw, phase="restart", scenario=scenario, require_zero=True
     )
     validate_effect_observation(
+        s_worker["missing_receipt_observation"], phase="standalone_missing_receipt", scenario=scenario, require_zero=True
+    )
+    validate_effect_observation(
         i_worker["missing_receipt_observation"], phase="missing_receipt", scenario=scenario, require_zero=True
+    )
+    validate_effect_observation(
+        rb_worker["missing_receipt_observation"], phase="rollback_missing_receipt", scenario=scenario, require_zero=True
     )
 
     # Verify exact expected refusal semantics per negative scenario
@@ -2609,14 +2697,31 @@ def _run_negative_scenario(
         if not (s_obs.get("status") == "blocked" and i_obs.get("status") == "blocked"):
             raise QualificationError("negative_hold_failed", f"forged_approval: s={s_obs} i={i_obs}")
 
+    def _held_missing_receipt(worker_out: dict[str, Any]) -> bool:
+        mr = worker_out.get("missing_receipt_result")
+        return (
+            isinstance(mr, dict)
+            and mr.get("status") == "incomplete"
+            and mr.get("reason") in ("retry_reconciliation_required", "retry_checkpoint_unavailable")
+            and not worker_out.get("absent_cp_exists", True)
+        )
+
     miss_res = i_worker["missing_receipt_result"]
     missing_receipt_hold_ok = (
-        miss_res.get("status") == "incomplete"
-        and miss_res.get("reason") in ("retry_reconciliation_required", "retry_checkpoint_unavailable")
-        and not i_worker["absent_cp_exists"]
+        _held_missing_receipt(s_worker)
+        and _held_missing_receipt(i_worker)
+        and _held_missing_receipt(rb_worker)
     )
-    replay_ok = i_worker["replay_result"] == i_obs and rest_worker["restart_result"] == i_obs
-    rollback_ok = rb_obs == s_obs and not rb_worker["hold_cp_exists"]
+    expected_i_status = i_obs.get("status") if isinstance(i_obs, dict) else None
+    replay_ok = (
+        _results_equivalent(i_obs, i_worker["replay_result"], expected_status=expected_i_status)
+        and _results_equivalent(i_obs, rest_worker["restart_result"], expected_status=expected_i_status)
+    )
+    expected_s_status = s_obs.get("status") if isinstance(s_obs, dict) else None
+    rollback_ok = (
+        _results_equivalent(s_obs, rb_obs, expected_status=expected_s_status)
+        and not rb_worker["hold_cp_exists"]
+    )
     isolated_ok = len({p.stat().st_ino for p in (s_state, i_state, rb_state)}) == 3
 
     s_receipt = digest({
@@ -3161,6 +3266,11 @@ def qualify(
         except AssertionError as exc:
             raise QualificationError("output_validation_failed", str(exc)) from None
 
+        # Promote rows atomically BEFORE proof so a mid-write crash can never leave an orphan proof.
+        rows_bytes = canon_lf(rows)
+        _write_atomic(out_rows, rows_bytes)
+        rows_sha = sha256_bytes(rows_bytes)
+
         proof_written = False
         proof_sha = None
         if out_proof is not None:
@@ -3170,10 +3280,6 @@ def qualify(
             _write_atomic(out_proof, proof_bytes)
             proof_written = True
             proof_sha = sha256_bytes(proof_bytes)
-
-        rows_bytes = canon_lf(rows)
-        _write_atomic(out_rows, rows_bytes)
-        rows_sha = sha256_bytes(rows_bytes)
 
         final_status = "passed" if is_full_qual else "diagnostic_partial"
         _write_diagnostic_report(

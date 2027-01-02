@@ -308,6 +308,76 @@ class QualifySenseiCoreQ5Tests(unittest.TestCase):
                     q5.validate_effect_observation(injected, phase=phase, scenario="feasible")
                 self.assertEqual(ctx.exception.code, f"{phase}_nonzero_{cat}")
 
+        # Nonzero dispatch_intent_writes in diagnostics also blocks replay/restart
+        injected_intent = {
+            "observer_available": True,
+            "effects": dict(q5.EFFECTS_ZERO),
+            "diagnostics": {"dispatch_calls": 0, "dispatch_intent_writes": 1},
+        }
+        with self.assertRaises(q5.QualificationError) as ctx:
+            q5.validate_effect_observation(injected_intent, phase="replay", scenario="feasible")
+        self.assertEqual(ctx.exception.code, "replay_nonzero_writes")
+
+        # Equivalence helper requires non-null dicts with matching canonical digest and status
+        self.assertTrue(q5._results_equivalent({"status": "passed", "a": 1}, {"a": 1, "status": "passed"}, expected_status="passed"))
+        self.assertFalse(q5._results_equivalent({"status": "passed"}, None, expected_status="passed"))
+        self.assertFalse(q5._results_equivalent(None, {"status": "passed"}, expected_status="passed"))
+        self.assertFalse(q5._results_equivalent({"status": "passed"}, {"status": "failed"}, expected_status="passed"))
+
+    def test_verify_wheel_archive_rejects_missing_wheel_wrong_product_and_record_defects(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Wrong METADATA Name -> wheel_product_mismatch
+            wrong_prod, wrong_sha = _make_package_wheel(root, "other-pkg", "1.0.0", {"other_pkg/__init__.py": b""})
+            with self.assertRaises(q5.QualificationError) as ctx:
+                q5._verify_wheel_archive(wrong_prod, "qa-sensei", {"revision": "a" * 40, "version": "1.0.0", "sha256": wrong_sha})
+            self.assertEqual(ctx.exception.code, "wheel_product_mismatch")
+
+            # 2) Missing .dist-info/WHEEL -> wheel_metadata_invalid
+            no_wheel_meta = root / "qa_sensei-1.0.0-py3-none-any.whl"
+            meta = b"Metadata-Version: 2.1\nName: qa-sensei\nVersion: 1.0.0\n"
+            rec = f"qa_sensei-1.0.0.dist-info/METADATA,sha256={urlsafe_b64encode(hashlib.sha256(meta).digest()).rstrip(b'=').decode()},{len(meta)}\nqa_sensei-1.0.0.dist-info/RECORD,,\n".encode()
+            with zipfile.ZipFile(no_wheel_meta, "w") as zf:
+                zf.writestr("qa_sensei-1.0.0.dist-info/METADATA", meta)
+                zf.writestr("qa_sensei-1.0.0.dist-info/RECORD", rec)
+            with self.assertRaises(q5.QualificationError) as ctx:
+                q5._verify_wheel_archive(no_wheel_meta, "qa-sensei", {"revision": "a" * 40, "version": "1.0.0", "sha256": sha256_bytes(no_wheel_meta.read_bytes())})
+            self.assertEqual(ctx.exception.code, "wheel_metadata_invalid")
+
+            # 3) RECORD sha256 mismatch -> wheel_record_mismatch
+            bad_rec = root / "qa_sensei-1.0.1-py3-none-any.whl"
+            whl_meta = b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+            meta2 = b"Metadata-Version: 2.1\nName: qa-sensei\nVersion: 1.0.1\n"
+            bad_rec_bytes = (
+                f"qa_sensei-1.0.1.dist-info/METADATA,sha256=AAAA,{len(meta2)}\n"
+                f"qa_sensei-1.0.1.dist-info/WHEEL,sha256={urlsafe_b64encode(hashlib.sha256(whl_meta).digest()).rstrip(b'=').decode()},{len(whl_meta)}\n"
+                "qa_sensei-1.0.1.dist-info/RECORD,,\n"
+            ).encode()
+            with zipfile.ZipFile(bad_rec, "w") as zf:
+                zf.writestr("qa_sensei-1.0.1.dist-info/METADATA", meta2)
+                zf.writestr("qa_sensei-1.0.1.dist-info/WHEEL", whl_meta)
+                zf.writestr("qa_sensei-1.0.1.dist-info/RECORD", bad_rec_bytes)
+            with self.assertRaises(q5.QualificationError) as ctx:
+                q5._verify_wheel_archive(bad_rec, "qa-sensei", {"revision": "a" * 40, "version": "1.0.1", "sha256": sha256_bytes(bad_rec.read_bytes())})
+            self.assertEqual(ctx.exception.code, "wheel_record_mismatch")
+
+            # 4) Extra unrecorded member -> wheel_record_incomplete
+            extra_mem = root / "qa_sensei-1.0.2-py3-none-any.whl"
+            meta3 = b"Metadata-Version: 2.1\nName: qa-sensei\nVersion: 1.0.2\n"
+            rec3 = (
+                f"qa_sensei-1.0.2.dist-info/METADATA,sha256={urlsafe_b64encode(hashlib.sha256(meta3).digest()).rstrip(b'=').decode()},{len(meta3)}\n"
+                f"qa_sensei-1.0.2.dist-info/WHEEL,sha256={urlsafe_b64encode(hashlib.sha256(whl_meta).digest()).rstrip(b'=').decode()},{len(whl_meta)}\n"
+                "qa_sensei-1.0.2.dist-info/RECORD,,\n"
+            ).encode()
+            with zipfile.ZipFile(extra_mem, "w") as zf:
+                zf.writestr("qa_sensei-1.0.2.dist-info/METADATA", meta3)
+                zf.writestr("qa_sensei-1.0.2.dist-info/WHEEL", whl_meta)
+                zf.writestr("qa_sensei-1.0.2.dist-info/RECORD", rec3)
+                zf.writestr("sneaky.py", b"print('unrecorded')\n")
+            with self.assertRaises(q5.QualificationError) as ctx:
+                q5._verify_wheel_archive(extra_mem, "qa-sensei", {"revision": "a" * 40, "version": "1.0.2", "sha256": sha256_bytes(extra_mem.read_bytes())})
+            self.assertEqual(ctx.exception.code, "wheel_record_incomplete")
+
     def test_static_probe_safety_cap_and_unsupported_checks_unit(self):
         from types import SimpleNamespace
         from qasensei_v2.architecture import retry_probe
