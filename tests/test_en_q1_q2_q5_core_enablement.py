@@ -628,11 +628,21 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
             self.assertEqual(sha256_bytes((R6_DIR / "mapping.json").read_bytes()), R6_MAPPING_SHA256)
             self.assertEqual(sha256_bytes((R6_DIR / "approval.json").read_bytes()), R6_APPROVAL_SHA256)
 
-            # Public checkpoint_admitted_mode validates intent binding and refuses stale/mismatched subjects.
+            # Public checkpoint_admitted_mode requires explicit admitted_mode == 'enabled' + matching binding.
             self.assertEqual(retry_checkpoint.checkpoint_admitted_mode(cp_e0, subj_sha, 5), "enabled")
             self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(cp_e0, "f" * 64, 5))
             self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(cp_e0, subj_sha, 3))
             self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(cp_s0, subj_sha, 3))
+            # A standalone checkpoint WITH snapshot_sha256 (not admitted via --core-mode enabled) returns None.
+            cp_snap_only = root / "cp-snap-standalone"
+            adm_snap = arch_intake.admit_knowledge(root / "snapshot.json", root / "grant.json", root / "roots.json")
+            retry_checkpoint.checkpoint_retry_impact(
+                cp_snap_only, subject, subj_sha, max_checks=5, knowledge=adm_snap, resume=False
+            )
+            snap_intent = json.loads((cp_snap_only / "retry-dispatch.json").read_bytes())
+            self.assertIsNotNone(snap_intent["binding"]["snapshot_sha256"])
+            self.assertNotIn("admitted_mode", snap_intent["binding"])
+            self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(cp_snap_only, subj_sha, 5))
             # Tampered intent checksum is ignored (never mis-admits a different subject).
             tampered_cp = root / "cp-tampered-intent"
             tampered_cp.mkdir()

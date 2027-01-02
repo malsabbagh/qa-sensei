@@ -421,6 +421,7 @@ class RuntimeObservationENQ4Tests(unittest.TestCase):
         }
         summary_only = summarize_events([base_ev])
         self.assertEqual(summary_only["effects"]["tests"], 1)
+        self.assertEqual(len(summary_only["test_entries"]), summary_only["effects"]["tests"])
 
         exec_ev = {
             **base_ev,
@@ -430,6 +431,9 @@ class RuntimeObservationENQ4Tests(unittest.TestCase):
         }
         paired = summarize_events([exec_ev, base_ev])
         self.assertEqual(paired["effects"]["tests"], 1)
+        self.assertEqual(len(paired["test_entries"]), paired["effects"]["tests"])
+        self.assertEqual(paired["test_entries"][0]["attempts"], 3)
+        self.assertEqual(paired["test_entries"][0]["verdict"], "passed")
 
     @unittest.skipUnless(os.name == "posix", "native CLI fixture requires POSIX")
     def test_native_cli_dispatch_observer_counts_once_on_protected_and_direct_paths(self):
@@ -477,8 +481,28 @@ class RuntimeObservationENQ4Tests(unittest.TestCase):
                     run_workflow(root / "prot-cli", None, planner_config=cfg)
             self.assertEqual(prot_box["observation"]["effects"]["dispatches"], 1)
 
-            # 2. Direct native_cli.call with caller-supplied before_launch hook also records 1 dispatch.
+            # 2. Standalone call_stage_model native_cli dispatch also records exactly 1 dispatch.
+            from qasensei_v2.planner.transport import call_stage_model
+
             admitted = resolve_stage_route(cfg, "acceptance", env=os.environ)
+            with session.observe(label="standalone_stage_native_cli") as stage_box:
+                call_stage_model(
+                    stage="acceptance",
+                    request_id="req-cli-obs",
+                    operation_id="op-cli-obs",
+                    attempt_id="att-cli-obs",
+                    subject={"repo": "example/qa", "base": "a" * 40, "head": None,
+                             "source_id": "s1", "content_sha256": "b" * 64},
+                    route=admitted,
+                    system_prompt="Return JSON.",
+                    projected_input={"check": True},
+                    payload_schema="qa-fixture/1",
+                    prompt_version="fixture/1",
+                    validator=lambda obj: obj,
+                )
+            self.assertEqual(stage_box["observation"]["effects"]["dispatches"], 1)
+
+            # 3. Direct native_cli.call with caller-supplied before_launch hook also records 1 dispatch.
             hook_ran = []
             with session.observe(label="direct_native_cli") as direct_box:
                 native_cli.call(

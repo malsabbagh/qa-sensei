@@ -913,5 +913,6 @@ def run_qa_retry_impact_with_core(
     else:
         result = checkpoint_retry_impact(
             checkpoint_dir, subject, subject_sha, max_checks=max_checks, knowledge=knowledge, resume=resume,
+            admitted_mode="enabled" if effective_mode == "enabled" else None,
         )
     return {"passed": 0, "failed": 1, "incomplete": 2}[result["status"]], result

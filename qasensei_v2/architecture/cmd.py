@@ -110,6 +110,7 @@ def _retry_impact(args, *, core_invocation=None):
     from .retry_impact import preview_retry_impact, run_retry_impact
 
     knowledge = getattr(args, "knowledge", None)
+    effective_admitted_mode = None
     if core_invocation is not None:
         from ..core_activation import CoreInvocation, is_standalone_noop, resolve_qa_activation
 
@@ -195,6 +196,7 @@ def _retry_impact(args, *, core_invocation=None):
                 if knowledge.status != "verified":
                     emit(knowledge.summary())
                     return 2
+                effective_admitted_mode = "enabled"
 
     if knowledge is not None and knowledge.status != "verified":
         emit(knowledge.summary())
@@ -221,8 +223,10 @@ def _retry_impact(args, *, core_invocation=None):
         result = run_retry_impact(subject, args.subject_sha256, **options)
     else:
         from .retry_checkpoint import checkpoint_retry_impact
-        result = checkpoint_retry_impact(args.checkpoint_dir, subject, args.subject_sha256, resume=args.resume,
-                                         **options)
+        result = checkpoint_retry_impact(
+            args.checkpoint_dir, subject, args.subject_sha256, resume=args.resume,
+            admitted_mode=effective_admitted_mode, **options,
+        )
     if args.out is not None:
         write_exclusive(args.out, canon(result))
         record_runtime_event(

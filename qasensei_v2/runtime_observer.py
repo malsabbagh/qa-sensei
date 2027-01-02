@@ -421,8 +421,8 @@ def summarize_events(
     test_entries: list[dict[str, Any]] = []
     attributed: dict[str, dict[str, Any]] = {}
     process_trace: list[dict[str, Any]] = []
-    exec_test_ops: set[tuple[str | None, str | None]] = set()
-    summary_test_ops: set[tuple[str | None, str | None]] = set()
+    exec_index_by_op: dict[tuple[str | None, str | None], int] = {}
+    summary_index_by_op: dict[tuple[str | None, str | None], int] = {}
 
     for ev in events:
         cat = ev["category"]
@@ -430,13 +430,64 @@ def summarize_events(
         if cat in COUNTER_KEY_FOR_CATEGORY:
             if cat == "test_entry":
                 op_key = (ev.get("operation_id"), ev.get("subject_sha256"))
-                # Count native execution entries directly; reconcile summary-only
-                # entries below so neither double-counting nor silent omission occurs.
+                entry = {
+                    "event_id": ev["event_id"],
+                    "pid": ev["pid"],
+                    "ppid": ev["ppid"],
+                    "boundary": ev["boundary"],
+                    "operation_id": ev.get("operation_id"),
+                    "parent_operation_id": ev.get("parent_operation_id"),
+                    "subject_sha256": ev.get("subject_sha256"),
+                    "phase": details.get("phase", "execution"),
+                    "verdict": details.get("verdict"),
+                    "status": details.get("status"),
+                    "attempts": details.get("attempts"),
+                    "final_error_preserved": details.get("final_error_preserved"),
+                    "first_call_success": details.get("first_call_success"),
+                    "observed_obligations": details.get("observed_obligations", []),
+                    "skipped_obligations": details.get("skipped_obligations", []),
+                    "missing_obligations": details.get("missing_obligations", []),
+                    "plan_sha256": details.get("plan_sha256"),
+                    "oracle_sha256": details.get("oracle_sha256"),
+                }
                 if details.get("phase") == "retry_impact_summary":
-                    summary_test_ops.add(op_key)
+                    if op_key in exec_index_by_op:
+                        target = test_entries[exec_index_by_op[op_key]]
+                        target.update({
+                            "phase": "retry_impact_summary",
+                            "execution_phase": target.get("phase"),
+                            "status": entry["status"],
+                            "attempts": entry["attempts"],
+                            "final_error_preserved": entry["final_error_preserved"],
+                            "first_call_success": entry["first_call_success"],
+                            "observed_obligations": entry["observed_obligations"] or target["observed_obligations"],
+                            "skipped_obligations": entry["skipped_obligations"] or target["skipped_obligations"],
+                            "missing_obligations": entry["missing_obligations"] or target["missing_obligations"],
+                            "plan_sha256": entry["plan_sha256"] or target["plan_sha256"],
+                            "oracle_sha256": entry["oracle_sha256"] or target["oracle_sha256"],
+                        })
+                        summary_index_by_op[op_key] = exec_index_by_op[op_key]
+                    elif op_key in summary_index_by_op:
+                        test_entries[summary_index_by_op[op_key]].update(entry)
+                    else:
+                        summary_index_by_op[op_key] = len(test_entries)
+                        test_entries.append(entry)
+                        effect_counts["tests"] += 1
                 else:
-                    exec_test_ops.add(op_key)
-                    effect_counts["tests"] += 1
+                    if op_key in summary_index_by_op and op_key not in exec_index_by_op:
+                        target = test_entries[summary_index_by_op[op_key]]
+                        target["execution_phase"] = entry["phase"]
+                        if target.get("verdict") is None:
+                            target["verdict"] = entry["verdict"]
+                        if target.get("plan_sha256") is None:
+                            target["plan_sha256"] = entry["plan_sha256"]
+                        if target.get("oracle_sha256") is None:
+                            target["oracle_sha256"] = entry["oracle_sha256"]
+                        exec_index_by_op[op_key] = summary_index_by_op[op_key]
+                    else:
+                        exec_index_by_op[op_key] = len(test_entries)
+                        test_entries.append(entry)
+                        effect_counts["tests"] += 1
             elif cat == "charge":
                 outcome = details.get("outcome", "acknowledged")
                 if outcome != "not_sent":
@@ -465,28 +516,6 @@ def summarize_events(
         elif cat in lifecycle_counts:
             lifecycle_counts[cat] += 1
 
-        if cat == "test_entry":
-            test_entries.append({
-                "event_id": ev["event_id"],
-                "pid": ev["pid"],
-                "ppid": ev["ppid"],
-                "boundary": ev["boundary"],
-                "operation_id": ev.get("operation_id"),
-                "parent_operation_id": ev.get("parent_operation_id"),
-                "subject_sha256": ev.get("subject_sha256"),
-                "phase": details.get("phase", "execution"),
-                "verdict": details.get("verdict"),
-                "status": details.get("status"),
-                "attempts": details.get("attempts"),
-                "final_error_preserved": details.get("final_error_preserved"),
-                "first_call_success": details.get("first_call_success"),
-                "observed_obligations": details.get("observed_obligations", []),
-                "skipped_obligations": details.get("skipped_obligations", []),
-                "missing_obligations": details.get("missing_obligations", []),
-                "plan_sha256": details.get("plan_sha256"),
-                "oracle_sha256": details.get("oracle_sha256"),
-            })
-
         attr_key = f"{ev.get('subject_sha256') or 'unpinned'}::{ev.get('operation_id') or 'unattributed'}"
         bucket = attributed.setdefault(attr_key, {
             "subject_sha256": ev.get("subject_sha256"),
@@ -507,9 +536,6 @@ def summarize_events(
             "subject_sha256": ev.get("subject_sha256"),
             "stage": ev.get("stage"),
         })
-
-    # Count any summary-only test_entry operation that lacked a separate native execution event.
-    effect_counts["tests"] += len(summary_test_ops - exec_test_ops)
 
     if fs_write_delta is not None:
         effect_counts["writes"] = max(effect_counts["writes"], int(fs_write_delta))

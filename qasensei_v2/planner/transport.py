@@ -357,7 +357,7 @@ def _default_transport_call(
     wire_limit=None,
     before_send=None,
     on_acknowledged=None,
-    dispatch_recorded=None,
+    claim_dispatch_event=None,
 ) -> tuple[str, str, dict]:
     # The wire tuple can carry provider usage even when not complete. Callers
     # must inspect finish_reason before treating its text as a planner result.
@@ -373,7 +373,7 @@ def _default_transport_call(
             route,
             messages,
             **({"before_launch": before_send} if before_send else {}),
-            _dispatch_recorded=dispatch_recorded,
+            _claim_dispatch_event=claim_dispatch_event,
         )
 
     url, body = _http_payload(route, messages)
@@ -819,8 +819,16 @@ def call_stage_model(
             dispatch_recorded = False
             charge_recorded = False
 
+            def claim_dispatch_event() -> bool:
+                """Return True if already emitted; otherwise claim emission and return False."""
+                nonlocal dispatch_recorded
+                if dispatch_recorded:
+                    return True
+                dispatch_recorded = True
+                return False
+
             def record_send():
-                nonlocal dispatched, dispatch_recorded, calls, repairs
+                nonlocal dispatched, calls, repairs
                 if protected_task is not None:
                     protected_task.reserve_call_slot()
                 if selected is not None:
@@ -841,20 +849,20 @@ def call_stage_model(
                 calls += 1
                 execution["packet_digests"].append(packet_digest)
                 dispatched = True
-                dispatch_recorded = True
-                record_runtime_event(
-                    "dispatch",
-                    boundary="qasensei_v2.planner.transport.call_stage_model",
-                    operation_id=operation_id,
-                    subject_sha256=normalized_sha(subject),
-                    stage=stage,
-                    details={
-                        "attempt_id": attempt_id,
-                        "provider": route.get("provider"),
-                        "request_sha256": wire_binding or packet_digest,
-                        "route_sha256": route_sha256,
-                    },
-                )
+                if not claim_dispatch_event():
+                    record_runtime_event(
+                        "dispatch",
+                        boundary="qasensei_v2.planner.transport.call_stage_model",
+                        operation_id=operation_id,
+                        subject_sha256=normalized_sha(subject),
+                        stage=stage,
+                        details={
+                            "attempt_id": attempt_id,
+                            "provider": route.get("provider"),
+                            "request_sha256": wire_binding or packet_digest,
+                            "route_sha256": route_sha256,
+                        },
+                    )
 
             def acknowledge_http():
                 nonlocal http_acknowledged
@@ -890,7 +898,7 @@ def call_stage_model(
                     raw_content, obs_model, call_usage = _default_transport_call(
                         admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit,
                         before_send=record_send, on_acknowledged=acknowledge_http,
-                        dispatch_recorded=lambda: dispatch_recorded,
+                        claim_dispatch_event=claim_dispatch_event,
                     )
                     if not dispatched:
                         raise QAError("native delivery hook was not reached", code="route_boundary_hold")
@@ -898,7 +906,7 @@ def call_stage_model(
                     record_send()
                     if sender is _default_transport_call:
                         raw_content, obs_model, call_usage = _default_transport_call(
-                            admitted, messages, dispatch_recorded=lambda: dispatch_recorded,
+                            admitted, messages, claim_dispatch_event=claim_dispatch_event,
                         )
                     else:
                         raw_content, obs_model, call_usage = sender(admitted, messages)
@@ -908,7 +916,7 @@ def call_stage_model(
                     raw_content, obs_model, call_usage = _default_transport_call(
                         admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit,
                         before_send=record_send,
-                        dispatch_recorded=lambda: dispatch_recorded,
+                        claim_dispatch_event=claim_dispatch_event,
                     )
             except QAError as exc:
                 if selected is not None and dispatched:

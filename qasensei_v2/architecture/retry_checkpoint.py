@@ -29,11 +29,14 @@ def _hold(reason, *, error=None):
     return outcome
 
 
-def _binding(subject_sha, max_checks, knowledge):
-    return {"role": "qa", "subject_sha256": subject_sha, "policy_digest": _POLICY_SHA, "max_checks": max_checks,
-            "snapshot_sha256": knowledge.digest if knowledge else None,
-            "scope_digest": knowledge.scope_digest if knowledge else None,
-            "grant_sha256": knowledge.grant_digest if knowledge else None}
+def _binding(subject_sha, max_checks, knowledge, *, admitted_mode=None):
+    binding = {"role": "qa", "subject_sha256": subject_sha, "policy_digest": _POLICY_SHA, "max_checks": max_checks,
+               "snapshot_sha256": knowledge.digest if knowledge else None,
+               "scope_digest": knowledge.scope_digest if knowledge else None,
+               "grant_sha256": knowledge.grant_digest if knowledge else None}
+    if admitted_mode is not None:
+        binding["admitted_mode"] = admitted_mode
+    return binding
 
 
 def _record_bytes(record):
@@ -172,17 +175,18 @@ def checkpoint_admitted_mode(root, subject_sha, max_checks):
         or binding.get("max_checks") != max_checks
     ):
         return None
-    return "enabled" if binding.get("snapshot_sha256") is not None else None
+    return "enabled" if binding.get("admitted_mode") == "enabled" else None
 
 
-def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowledge=None, resume=False):
+def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowledge=None, resume=False,
+                            admitted_mode=None):
     """Start a new verification or read its original terminal checkpoint without dispatch."""
     try:
         if sha256_bytes(canon(subject)) != subject_sha:
             return _hold("missing_or_stale_subject")
         if knowledge is not None and (knowledge.status != "verified" or not knowledge.grant_digest):
             return _hold("knowledge_" + knowledge.status if knowledge.status != "verified" else "missing_grant")
-        binding = _binding(subject_sha, max_checks, knowledge)
+        binding = _binding(subject_sha, max_checks, knowledge, admitted_mode=admitted_mode)
         operation = "retry-" + normalized_sha(binding)
         given = Path(root)
         if not given.is_absolute() or given.name in ("", ".", "..") or given.is_symlink():

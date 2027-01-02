@@ -258,7 +258,7 @@ def stdin_payload(route, messages):
     return (messages[0]["content"] + "\n\n" + messages[1]["content"] + "\n").encode("utf-8")
 
 
-def call(route, messages, *, before_launch=None, _dispatch_recorded=None):
+def call(route, messages, *, before_launch=None, _claim_dispatch_event=None):
     if current_privacy() is not None:
         raise PrivacyRefusal("native CLI workspace and provider wire are not verifiable")
     profile = route["_native_cli"]
@@ -287,7 +287,8 @@ def call(route, messages, *, before_launch=None, _dispatch_recorded=None):
         def launch_hook():
             if before_launch is not None:
                 before_launch()
-            if not (callable(_dispatch_recorded) and _dispatch_recorded()):
+            already = callable(_claim_dispatch_event) and _claim_dispatch_event()
+            if not already:
                 record_runtime_event(
                     "dispatch",
                     boundary="qasensei_v2.planner.native_cli.call",
