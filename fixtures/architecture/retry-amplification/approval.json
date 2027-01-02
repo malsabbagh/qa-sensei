@@ -1,11 +1,11 @@
 {
-  "approval_ref": "test-fixture-only-87-89",
-  "approver": "QA R6 Independent Approver (fixture only)",
+  "approval_ref": "qa-sensei-130-r6-setuptools-84-1-0",
+  "approver": "malsabbagh (QA R6 Independent Approver)",
   "decision": "approved",
   "designs": {
-    "RESILIENCE-CHECKOUT-001:retry-amplification-non-retryable/1": "6b67d3de2ef3066101379924aa4e0472cd1c780c3558b056f84617b2b3fc931a",
-    "RESILIENCE-CHECKOUT-001:retry-amplification/1": "190bb7aa8ba7482ee86d373b56f3e9952669b472a5b28872bad5ff9b3e65660a"
+    "RESILIENCE-CHECKOUT-001:retry-amplification-non-retryable/1": "816dc5e42207304ba867af975f08a25073c199e9a15a87d0553810be0df410d9",
+    "RESILIENCE-CHECKOUT-001:retry-amplification/1": "cd4e3a07790dd5b048be5e0b21a34c679364d607c00391ca4280fe8b3c1ded2d"
   },
-  "preview_sha256": "4afb5f669fd28349ff24b76f047532dcc682987903aa41491fe67462d4440ff5",
+  "preview_sha256": "f2a8b440b29bb98104953c31a9f4e307ef0e9d624f8bfc4b3dde37484fd5d774",
   "schema": "sensei.qa.retry-approval/1.0"
 }

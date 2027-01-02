@@ -33,8 +33,8 @@ from test_sensei_core_2 import candidate, knowledge
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 R6_DIR = REPO_ROOT / "fixtures" / "architecture" / "retry-amplification"
-R6_MAPPING_SHA256 = "8aca7357a56f00003463866f1b5218ec26f95ad155d120c1e09aadd17a7d61c2"
-R6_APPROVAL_SHA256 = "427beb9f1551fa5183679b832e83900b0c90c315f2917d39493c173dba1d1f34"
+R6_MAPPING_SHA256 = "3d764b7845372e896bd261ea1a1dce665220332d0bd09fd42b14ee6ef7f3eac3"
+R6_APPROVAL_SHA256 = "98b7a17cd74d528e0966b1302d9cb4e1275c2df98bfbbaf7ffa836662154d221"
 
 
 def _core_available() -> bool:

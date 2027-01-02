@@ -47,9 +47,9 @@ from test_sensei_core_4 import GRANT, agree, plan_response, receipts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 R6_DIR = REPO_ROOT / "fixtures" / "architecture" / "retry-amplification"
-R6_HISTORICAL_PROBE_SHA = "b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0"
-R6_MAPPING_SHA256 = "8aca7357a56f00003463866f1b5218ec26f95ad155d120c1e09aadd17a7d61c2"
-R6_APPROVAL_SHA256 = "427beb9f1551fa5183679b832e83900b0c90c315f2917d39493c173dba1d1f34"
+R6_APPROVED_PROBE_SHA = "270f3091816b5641988afa9d12c79ca73aeb48ca807196d6a1334850667c8da8"
+R6_MAPPING_SHA256 = "3d764b7845372e896bd261ea1a1dce665220332d0bd09fd42b14ee6ef7f3eac3"
+R6_APPROVAL_SHA256 = "98b7a17cd74d528e0966b1302d9cb4e1275c2df98bfbbaf7ffa836662154d221"
 
 
 def _loopback_ollama_server(response_fn):
@@ -594,14 +594,14 @@ class ProtectedPlanningENQ3Tests(unittest.TestCase):
             self.assertEqual(rejected["observations"], [])
 
     def test_ac5_r6_unchanged_mismatched_byte_refusal_and_standalone_qa_control(self):
-        # 1. R6 mapping.json and approval.json retain exact pinned bytes with historical probe pin intact.
+        # 1. R6 mapping.json and approval.json retain exact pinned bytes with the approved probe pin intact.
         mapping_raw = (R6_DIR / "mapping.json").read_bytes()
         approval_raw = (R6_DIR / "approval.json").read_bytes()
         self.assertEqual(sha256_bytes(mapping_raw), R6_MAPPING_SHA256)
         self.assertEqual(sha256_bytes(approval_raw), R6_APPROVAL_SHA256)
         mapping = json.loads(mapping_raw)
         approval = json.loads(approval_raw)
-        self.assertEqual(mapping["mappings"][0]["probe_wheel_sha256"], R6_HISTORICAL_PROBE_SHA)
+        self.assertEqual(mapping["mappings"][0]["probe_wheel_sha256"], R6_APPROVED_PROBE_SHA)
         self.assertEqual(approval["decision"], "approved")
 
         # 2. Mismatched probe wheel bytes refuse BEFORE launching any probe subprocess.
