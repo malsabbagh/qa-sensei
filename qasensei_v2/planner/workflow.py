@@ -733,6 +733,13 @@ def explain_workflow_recipe(
         require_credentials=False,
         shared_config=shared_config, invocation=invocation, env=env,
     )
+    from ..runtime_observer import record_runtime_event
+
+    record_runtime_event(
+        "planning",
+        boundary="qasensei_v2.planner.workflow.explain_workflow_recipe",
+        details={"recipe_id": resolved["recipe_id"], "effective_recipe_sha256": resolved["effective_recipe_sha256"]},
+    )
     return {
         "schema": WORKFLOW_PLAN_SCHEMA,
         "recipe_id": resolved["recipe_id"],
@@ -2346,6 +2353,11 @@ def run_planning_workflow(
     mode: str = "live",
 ) -> dict:
     """Execute `qa-default/1` + optional overlay with provenance, per-stage manifests & resume."""
+    from .protected_host import current_protected_task
+
+    protected = current_protected_task()
+    if protected is not None:
+        protected.verify_out_dir(out_dir)
     if current_route_boundary() is not None and (out_dir is None or mode != "live"
                                                 or transport_fn not in (None, _default_transport_call)):
         raise QAError("selected route requires a durable native workflow", code="route_boundary_hold")

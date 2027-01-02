@@ -53,8 +53,11 @@ def route_boundary(resolve: RouteResolver, *, grant_sha256: str):
 
 def resolution_request(route):
     from .routing import _validate_base_url, route_identity
+    from ..outbound_privacy import check_route_input
 
     endpoint, cli = route.get("base_url"), route.get("native_cli")
+    options = route.get("request_options", {})
+    check_route_input(options)
     if cli:
         if endpoint is not None:
             raise QAError("selected native CLI cannot declare an API endpoint", code="route_boundary_hold")
@@ -70,7 +73,7 @@ def resolution_request(route):
         "schema": "sensei.qa.route-resolution/1", "stage": route["stage"],
         "provider": route["provider"], "model": route["model"],
         "transport": "cli" if cli else "api", "endpoint_profile": endpoint or cli,
-        "origin": origin, "options": route.get("request_options", {}),
+        "origin": origin, "options": options,
         "required_capabilities": ["structured_json"], "route_sha256": normalized_sha(route_identity(route)),
     }
 

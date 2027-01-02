@@ -372,6 +372,16 @@ class StageAttempt:
             writer = write_atomic if replace else write_exclusive
             writer(str(self.path), data, root=self.root)
             _sync_run_ancestry(self.path.parent, self.root)
+            from ..runtime_observer import record_runtime_event
+
+            record_runtime_event(
+                "external_write",
+                boundary="qasensei_v2.planner.attempts.StageAttempt._write",
+                operation_id=body["binding"].get("operation_id"),
+                stage=body["binding"].get("stage_id"),
+                target_path=self.path,
+                details={"status": body.get("status"), "attempt_id": self.attempt_id},
+            )
         except QAError as exc:
             if exc.code != "output_exists" or body["status"] != "dispatch_intent":
                 raise

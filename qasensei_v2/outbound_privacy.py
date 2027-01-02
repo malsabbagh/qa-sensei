@@ -55,12 +55,22 @@ _OPAQUE_CHANNELS = frozenset({
     "file_id", "file_url", "image_url", "inline_data", "workspace_mount",
 })
 
+# QA's HTTP planner offers no executable tool loop. Tool declarations or calls
+# cannot cross a protected or route-bounded planner send boundary.
+_UNSUPPORTED_TOOLS = frozenset({
+    "tools", "tool_choice", "tool_definitions", "tool_calls",
+    "functions", "function_call", "mcp_servers", "executable_tools",
+})
+
 
 def _check_inline(value):
     if isinstance(value, dict):
         for k, v in value.items():
-            if k.lower().replace("-", "_") in _OPAQUE_CHANNELS and v is not None:
+            norm = k.lower().replace("-", "_")
+            if norm in _OPAQUE_CHANNELS and v is not None:
                 raise PrivacyRefusal("planner attachments need a separately verified reader")
+            if norm in _UNSUPPORTED_TOOLS and v is not None:
+                raise PrivacyRefusal("unsupported tool channel is refused on protected QA planner boundary")
             _check_inline(v)
     elif isinstance(value, list):
         for item in value:
@@ -173,6 +183,14 @@ def check_model_input(packet):
     """Refuse opaque inputs before native casting, hashing or request assembly."""
     _snapshot(packet)
     _check_inline(packet)
+
+
+def check_route_input(packet):
+    """Refuse opaque inputs and unsupported tools on a route-bounded send."""
+    try:
+        check_model_input(packet)
+    except PrivacyRefusal as exc:
+        raise QAError(str(exc), code="route_boundary_hold") from None
 
 
 def authorize_artifact(kind, *, destination=_SHARED_ARTIFACT):

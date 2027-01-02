@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ..common import (CAP, QAError, canon, emit, loads_strict, normalized_sha, read_regular,
                       sha256_bytes, write_exclusive)
+from ..runtime_observer import record_runtime_event
 from .design import freeze, preview
 from .execution import run, verify
 from .intake import admit_knowledge, inventory, pinned, require
@@ -78,6 +79,11 @@ def dispatch(argv, parser_class):
             require(all(path is not None for path in paths), "all knowledge inputs are required")
             admission = admit_knowledge(*paths)
             if args.operation == "snapshot-preview" or admission.status != "verified":
+                record_runtime_event(
+                    "file_inspection" if args.operation == "snapshot-preview" else "refusal",
+                    boundary="qasensei_v2.architecture.cmd.dispatch",
+                    details={"operation": args.operation, "status": admission.status},
+                )
                 emit(admission.summary())
                 return 0 if admission.status == "verified" else 2
             if args.operation == "preview" and args.approved_baseline != admission.policy_digest:
@@ -121,12 +127,21 @@ def _retry_impact(args):
                                          **options)
     if args.out is not None:
         write_exclusive(args.out, canon(result))
+        record_runtime_event(
+            "external_write",
+            boundary="qasensei_v2.architecture.cmd._retry_impact",
+            subject_sha256=args.subject_sha256,
+            target_path=args.out,
+            details={"kind": "retry_impact_observation"},
+        )
     emit(result)
     return {"passed": 0, "failed": 1, "incomplete": 2}[result["status"]]
 
 
 def _invoke(args):
     if args.operation == "retry-verify":
+        record_runtime_event("file_inspection", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "retry-verify"})
         return verify_retry(args.index, args.index_sha256, args.frozen_sha256,
                             loads_strict(read_regular(args.snapshot)), args.stage)
     if args.operation == "retry-run":
@@ -135,6 +150,8 @@ def _invoke(args):
         return run_retry(args.out, frozen, args.frozen_sha256, subject, args.subject_sha256,
                          _audit(args), rule_id=args.rule_id, mode=args.mode)
     if args.operation == "retry-preview":
+        record_runtime_event("planning", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "retry-preview"})
         base = loads_strict(read_regular(args.baseline))
         mapping = loads_strict(read_regular(args.mapping))
         plan = preview_retry(base, args.approved_baseline, mapping)
@@ -146,8 +163,12 @@ def _invoke(args):
         raw = canon(freeze_retry(base, args.approved_baseline, mapping, approval))
         require(len(raw) <= CAP, "frozen retry design exceeds handoff limit")
         write_exclusive(args.out, raw)
+        record_runtime_event("external_write", boundary="qasensei_v2.architecture.cmd._invoke",
+                             target_path=args.out, details={"kind": "retry_freeze"})
         return {"frozen_sha256": sha256_bytes(raw)}
     if args.operation == "verify":
+        record_runtime_event("file_inspection", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "verify"})
         return verify(args.index, args.index_sha256, args.frozen_sha256,
                       loads_strict(read_regular(args.snapshot)), args.stage)
     if args.operation == "run":
@@ -155,6 +176,8 @@ def _invoke(args):
         subject = pinned(args.subject, args.subject_sha256)
         return run(args.out, frozen, args.frozen_sha256, subject, args.subject_sha256, _audit(args))
     if args.operation == "inventory":
+        record_runtime_event("file_inspection", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "inventory"})
         audit = _audit(args)
         request = audit["request"]
         base = (loads_strict(read_regular(args.baseline)) if args.baseline
@@ -163,6 +186,8 @@ def _invoke(args):
     base = loads_strict(read_regular(args.baseline))
     mapping = loads_strict(read_regular(args.mapping))
     if args.operation == "preview":
+        record_runtime_event("planning", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "preview"})
         plan = preview(base, args.approved_baseline, mapping)
         result = {"preview": plan, "preview_sha256": normalized_sha(plan)}
         if hasattr(args, "knowledge"):
@@ -172,4 +197,6 @@ def _invoke(args):
     raw = canon(freeze(base, args.approved_baseline, mapping, approval))
     require(len(raw) <= CAP, "frozen design exceeds handoff limit")
     write_exclusive(args.out, raw)
+    record_runtime_event("external_write", boundary="qasensei_v2.architecture.cmd._invoke",
+                         target_path=args.out, details={"kind": "architecture_freeze"})
     return {"frozen_sha256": sha256_bytes(raw)}

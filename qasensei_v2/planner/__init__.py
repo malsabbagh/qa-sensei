@@ -50,6 +50,13 @@ from .transport import (
     call_stage_model,
     replay_stage_artifact,
 )
+from .protected_host import (
+    PLANNING_VS_OFFLINE_SUPPORT,
+    ProtectedTaskScope,
+    collect_task_usage,
+    current_protected_task,
+    protected_planning_task,
+)
 from .workflow import (
     ADVICE_KIND,
     ADVICE_SCHEMA,
@@ -129,4 +136,9 @@ __all__ = [
     "validate_advice_output",
     "verify_stage_manifest",
     "verify_workflow_manifest",
+    "PLANNING_VS_OFFLINE_SUPPORT",
+    "ProtectedTaskScope",
+    "collect_task_usage",
+    "current_protected_task",
+    "protected_planning_task",
 ]

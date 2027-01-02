@@ -227,8 +227,13 @@ def preview_retry(base, approved, mapping):
     }
 
 
-def freeze_retry(base, approved, mapping, approval):
+def freeze_retry(base, approved, mapping, approval, *, _verifying=False):
     """Freeze an independently approved R6 retry oracle before observing any candidate."""
+    from ..planner.route_boundary import current_route_boundary
+    from ..runtime_observer import record_runtime_event, suppress_approval_observation
+
+    if not _verifying and current_route_boundary() is not None:
+        raise QAError("route boundary cannot authorize retry probe approval", code="route_boundary_hold")
     plan = preview_retry(base, approved, mapping)
     closed(approval, "schema preview_sha256 approver approval_ref decision designs", RETRY_APPROVAL)
     require(approval["preview_sha256"] == digest(plan) and approval["decision"] == "approved"
@@ -237,28 +242,36 @@ def freeze_retry(base, approved, mapping, approval):
     require(approval["designs"] == {k: d["design_sha256"] for k, d in plan["designs"].items()},
             "stale retry design approval")
     oracles = {}
-    for key, design in plan["designs"].items():
-        native = {k: approval[k] for k in ("approver", "approval_ref", "decision")}
-        native.update(schema="sensei.qa.oracle-approval/1.0", design_sha256=approval["designs"][key])
-        raw, _ = oracle_freeze(design["inventory"], design["draft"], native, POLICY, plan["catalog"])
-        oracle = loads_strict(raw)
-        require(all(c["expected"] == design["draft"]["checks"][0]["expected"]
-                    for c in oracle["checks"]), "unsupported expectation normalization")
-        oracles[key] = oracle
-    return {
+    with suppress_approval_observation():
+        for key, design in plan["designs"].items():
+            native = {k: approval[k] for k in ("approver", "approval_ref", "decision")}
+            native.update(schema="sensei.qa.oracle-approval/1.0", design_sha256=approval["designs"][key])
+            raw, _ = oracle_freeze(design["inventory"], design["draft"], native, POLICY, plan["catalog"])
+            oracle = loads_strict(raw)
+            require(all(c["expected"] == design["draft"]["checks"][0]["expected"]
+                        for c in oracle["checks"]), "unsupported expectation normalization")
+            oracles[key] = oracle
+    frozen = {
         "schema": RETRY_FROZEN,
         "baseline": base,
         "mapping": mapping,
         "approval": approval,
         "oracles": oracles,
     }
+    if not _verifying:
+        record_runtime_event(
+            "approval",
+            boundary="qasensei_v2.architecture.retry.freeze_retry",
+            details={"kind": "retry_freeze", "frozen_sha256": sha256_bytes(canon(frozen))},
+        )
+    return frozen
 
 
 def verify_frozen_retry(frozen):
     """Reconstruct and verify a frozen R6 oracle strictly from its approved baseline."""
     closed(frozen, "schema baseline mapping approval oracles", RETRY_FROZEN)
     base = frozen["baseline"]
-    rebuilt = freeze_retry(base, digest(base), frozen["mapping"], frozen["approval"])
+    rebuilt = freeze_retry(base, digest(base), frozen["mapping"], frozen["approval"], _verifying=True)
     require(canon(rebuilt) == canon(frozen), "frozen retry oracle mismatch")
     return {f"{m['rule_id']}:{m['fixture']}": m for m in frozen["mapping"]["mappings"]}
 
@@ -741,6 +754,10 @@ def _execute_or_verify(ctx, frozen, root, *, execute):
 
 def run_retry(root, frozen, frozen_sha, subject, subject_sha, audit, *, rule_id=None, mode="retryable_503"):
     """Run an isolated R6 retry-amplification check and emit a pinned evidence index."""
+    from ..planner.route_boundary import current_route_boundary
+
+    if current_route_boundary() is not None:
+        raise QAError("route boundary cannot authorize retry probe execution", code="route_boundary_hold")
     require(mode in MODE_SPECS, f"unsupported mode: {mode}")
     items = verify_frozen_retry(frozen)
     require(sha256_bytes(canon(frozen)) == frozen_sha, "noncanonical frozen retry handoff")

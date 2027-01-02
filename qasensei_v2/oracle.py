@@ -1575,6 +1575,17 @@ def oracle_freeze(
     if ack_out is not None:
         write_exclusive(ack_out, canon(ack_dict))
 
+    from .runtime_observer import record_runtime_event
+
+    record_runtime_event(
+        "approval",
+        boundary="qasensei_v2.oracle.oracle_freeze",
+        details={
+            "kind": "oracle_freeze",
+            "oracle_sha256": oracle_sha256,
+            "design_sha256": preview["design_sha256"],
+        },
+    )
     return oracle_bytes, ack_dict
 
 

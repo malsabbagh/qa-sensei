@@ -26,12 +26,18 @@ from .common import (
 from . import evidence
 from .local_sanitizer import privacy_task
 from .outbound_privacy import PrivacyRefusal, authorize_artifact, current_privacy, screen_artifact
+from .planner.route_boundary import current_route_boundary
+from .runtime_observer import record_runtime_event
 
 
 _PRIVACY_COMMANDS = frozenset({
     "plan-workflow", "plan-acceptance", "plan-verification", "plan-integration", "plan-formal",
     "plan-prioritize", "explain-failure", "planner-replay", "planner-validate-config",
     "workflow-explain", "report", "export", "verify-export", "gate",
+})
+
+_ROUTE_BOUNDARY_COMMANDS = frozenset({
+    "plan-workflow", "workflow-explain", "planner-validate-config", "planner-replay",
 })
 
 
@@ -1094,6 +1100,11 @@ def _cmd_plan_workflow(rest):
         load_workflow_overlay,
         run_planning_workflow,
     )
+    from .planner.protected_host import current_protected_task
+
+    protected = current_protected_task()
+    if protected is not None:
+        protected.verify_out_dir(args.out_dir)
 
     config, route_kwargs = _planner_route_inputs(args)
     story = loads_strict(read_regular(args.story, limit=CAP))
@@ -1448,6 +1459,15 @@ def _dispatch_v2(argv):
         rest = argv[1:]
         if current_privacy() is not None and cmd not in _PRIVACY_COMMANDS:
             raise PrivacyRefusal("QA command has no verified shared-output boundary")
+        if current_route_boundary() is not None and cmd not in _ROUTE_BOUNDARY_COMMANDS:
+            raise QAError(
+                f"QA command '{cmd}' is not a supported routed planning workflow",
+                code="route_boundary_hold",
+            )
+        if cmd in ("planner-validate-config",):
+            record_runtime_event("planning", boundary="qasensei_v2.cli._dispatch_v2", details={"command": cmd})
+        elif cmd in ("planner-replay", "report", "verify-export"):
+            record_runtime_event("file_inspection", boundary="qasensei_v2.cli._dispatch_v2", details={"command": cmd})
         if cmd == "architecture":
             from .architecture.cmd import dispatch
             return dispatch(rest, _V2Parser)
