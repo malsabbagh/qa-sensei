@@ -271,7 +271,7 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
                 ["--core-explain", "--json", "--core-profile", str(dup_key_profile)],
                 block_core=True,
             )
-            self.assertEqual(dup_prof_proc.returncode, 1)
+            self.assertEqual(dup_prof_proc.returncode, 2)
             self.assertEqual(json.loads(dup_prof_proc.stdout)["reason_code"], "duplicate_key")
 
             bad_field_profile = root / "unknown-field.json"
@@ -280,7 +280,7 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
                 ["--core-explain", "--json", "--core-profile", str(bad_field_profile)],
                 block_core=True,
             )
-            self.assertEqual(bad_field_proc.returncode, 1)
+            self.assertEqual(bad_field_proc.returncode, 2)
             self.assertEqual(json.loads(bad_field_proc.stdout)["reason_code"], "unknown_field")
 
     def test_en_q1_non_executing_retry_impact_preview_and_zero_effects(self):
@@ -624,6 +624,32 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
             self.assertIn(dg.returncode, (1, 2))
             self.assertEqual(dg_box["observation"]["effects"]["tests"], 0)
 
+            # Matching max_checks=5: both bare --resume and --core-mode standalone --resume refuse downgrade
+            # with exit 1, reason_code=admitted_downgrade_forbidden, zero test execution, zero sensei_core import.
+            for dg_label, dg_flags in (
+                ("bare", []),
+                ("standalone", ["--core-mode", "standalone"]),
+            ):
+                with self.subTest(downgrade_resume=dg_label), session.observe(
+                    label=f"R0_downgrade_{dg_label}"
+                ) as dg_match_box:
+                    dg_match = _run_qa_subprocess(
+                        ["architecture", "retry-impact", *dg_flags,
+                         "--subject", str(subj_path), "--subject-sha256", subj_sha,
+                         "--max-checks", "5", "--checkpoint-dir", str(cp_e0), "--resume"],
+                        block_core=True,
+                        extra_env=observer_subprocess_env(),
+                    )
+                self.assertEqual(dg_match.returncode, 1, dg_match.stdout + dg_match.stderr)
+                dg_doc = json.loads(dg_match.stdout)
+                self.assertEqual(dg_doc["status"], "refused")
+                self.assertEqual(dg_doc["reason_code"], "admitted_downgrade_forbidden")
+                self.assertEqual(dg_doc["requested_mode"], "standalone")
+                self.assertEqual(dg_doc["effective_mode"], "standalone")
+                self.assertFalse(dg_doc["effects_occurred"])
+                self.assertFalse(dg_doc["authorization_granted"])
+                self.assertEqual(dg_match_box["observation"]["effects"]["tests"], 0)
+
             # R6 mapping and approval retain exact pinned bytes throughout all 8 activation cases.
             self.assertEqual(sha256_bytes((R6_DIR / "mapping.json").read_bytes()), R6_MAPPING_SHA256)
             self.assertEqual(sha256_bytes((R6_DIR / "approval.json").read_bytes()), R6_APPROVAL_SHA256)
@@ -781,6 +807,213 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
                 emitted = json.loads(out_mock.call_args.args[1])
                 self.assertEqual(emitted["mode"], "preview")
                 self.assertEqual(emitted["model_calls_dispatched"], 0)
+
+    def test_offline_profile_exit_codes_and_admitted_resume_downgrade_no_core_import(self):
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            cases = [
+                ("unsupported_schema", json.dumps({"schema": "sensei.activation/999"}), 2, "unsupported_schema"),
+                ("invalid_json", "{not-json", 2, "invalid_profile"),
+                ("non_object", "[]", 2, "invalid_profile"),
+                ("unknown_field", json.dumps({"schema": ACTIVATION_PROFILE_SCHEMA, "extra": 1}), 2, "unknown_field"),
+                (
+                    "duplicate_key",
+                    '{"schema":"sensei.activation/1","schema":"sensei.activation/1"}',
+                    2,
+                    "duplicate_key",
+                ),
+                (
+                    "invalid_defaults_mode",
+                    json.dumps({"schema": ACTIVATION_PROFILE_SCHEMA, "defaults": {"mode": "turbo"}}),
+                    2,
+                    "invalid_mode",
+                ),
+                (
+                    "invalid_product_mode",
+                    json.dumps({
+                        "schema": ACTIVATION_PROFILE_SCHEMA,
+                        "products": {"qa-sensei": {"mode": "turbo"}},
+                    }),
+                    2,
+                    "invalid_mode",
+                ),
+                (
+                    "invalid_workflow_mode",
+                    json.dumps({
+                        "schema": ACTIVATION_PROFILE_SCHEMA,
+                        "products": {"qa-sensei": {"workflows": {"retry-impact": {"mode": "turbo"}}}},
+                    }),
+                    2,
+                    "invalid_mode",
+                ),
+            ]
+            for label, payload, expected_code, expected_reason in cases:
+                with self.subTest(profile_case=label):
+                    p = root / f"{label}.json"
+                    p.write_text(payload, encoding="utf-8")
+                    proc = _run_qa_subprocess(
+                        ["--core-explain", "--json", "--core-profile", str(p)],
+                        block_core=True,
+                    )
+                    self.assertEqual(proc.returncode, expected_code, proc.stdout + proc.stderr)
+                    doc = json.loads(proc.stdout)
+                    self.assertEqual(doc["status"], "refused")
+                    self.assertEqual(doc["reason_code"], expected_reason)
+                    self.assertEqual(doc["exit_code"], expected_code)
+
+            # Unreadable/missing profile stays exit 1.
+            missing_proc = _run_qa_subprocess(
+                ["--core-explain", "--json", "--core-profile", str(root / "does-not-exist.json")],
+                block_core=True,
+            )
+            self.assertEqual(missing_proc.returncode, 1, missing_proc.stdout + missing_proc.stderr)
+            missing_doc = json.loads(missing_proc.stdout)
+            self.assertEqual(missing_doc["status"], "refused")
+            self.assertEqual(missing_doc["reason_code"], "unreadable_profile")
+            self.assertEqual(missing_doc["exit_code"], 1)
+
+            # Direct resolve_qa_activation guard: zero sensei_core import attempt on admitted downgrade.
+            class _ForbidCoreImport:
+                def find_spec(self, name, path=None, target=None):
+                    if name == "sensei_core" or name.startswith("sensei_core."):
+                        raise AssertionError(f"unexpected sensei_core import attempt: {name}")
+                    return None
+
+            saved_modules = {
+                k: sys.modules.pop(k)
+                for k in list(sys.modules)
+                if k == "sensei_core" or k.startswith("sensei_core.")
+            }
+            finder = _ForbidCoreImport()
+            sys.meta_path.insert(0, finder)
+            try:
+                for admitted in ("preview", "enabled"):
+                    for core_mode in (None, "standalone"):
+                        with self.subTest(admitted=admitted, core_mode=core_mode):
+                            doc = resolve_qa_activation(
+                                CoreInvocation(
+                                    core_mode=core_mode,
+                                    workflow="retry-impact",
+                                    admitted_mode=admitted,
+                                )
+                            )
+                            self.assertEqual(doc["status"], "refused")
+                            self.assertEqual(doc["reason_code"], "admitted_downgrade_forbidden")
+                            self.assertEqual(doc["exit_code"], 1)
+                            self.assertEqual(doc["requested_mode"], "standalone")
+                            self.assertEqual(doc["effective_mode"], "standalone")
+                            self.assertFalse(doc["effects_occurred"])
+                            self.assertFalse(doc["authorization_granted"])
+            finally:
+                sys.meta_path.remove(finder)
+                sys.modules.update(saved_modules)
+
+            # Ordinary standalone --resume (admitted_mode None) still replays unchanged with zero sensei_core import,
+            # and bare/standalone --resume against an enabled checkpoint refuses with zero sensei_core import.
+            subject = candidate(root / "resume-subj", (3, 1, 3), service_before=3)
+            snap_tuple = knowledge(subject)
+            subj_path, subj_sha, opts = _write_inputs(root, subject, snap_tuple)
+            cp_standalone = root / "cp-standalone"
+            cp_enabled = root / "cp-enabled"
+            obs_dir = root / "obs"
+            obs_dir.mkdir()
+            session = RuntimeObservationSession(obs_dir / "resume.jsonl", watch_dirs=(cp_standalone, cp_enabled))
+
+            s_init = _run_qa_subprocess(
+                ["architecture", "retry-impact", "--subject", str(subj_path), "--subject-sha256", subj_sha,
+                 "--max-checks", "5", "--checkpoint-dir", str(cp_standalone)],
+                block_core=True,
+                extra_env=observer_subprocess_env(),
+            )
+            self.assertEqual(s_init.returncode, 1, s_init.stdout + s_init.stderr)
+            s_init_doc = json.loads(s_init.stdout)
+
+            for label, flags in (("bare", []), ("standalone", ["--core-mode", "standalone"])):
+                with self.subTest(standalone_resume=label), session.observe(
+                    label=f"standalone_resume_{label}"
+                ) as s_box:
+                    s_res = _run_qa_subprocess(
+                        ["architecture", "retry-impact", *flags,
+                         "--subject", str(subj_path), "--subject-sha256", subj_sha,
+                         "--max-checks", "5", "--checkpoint-dir", str(cp_standalone), "--resume"],
+                        block_core=True,
+                        extra_env=observer_subprocess_env(),
+                    )
+                self.assertEqual(s_res.returncode, 1, s_res.stdout + s_res.stderr)
+                self.assertEqual(json.loads(s_res.stdout), s_init_doc)
+                self.assertEqual(s_box["observation"]["effects"]["tests"], 0)
+                self.assertEqual(s_box["observation"]["lifecycle_counts"]["checkpoint_readback"], 1)
+
+            e_init = _run_qa_subprocess(
+                ["architecture", "retry-impact", "--core-mode", "enabled", *opts,
+                 "--checkpoint-dir", str(cp_enabled)],
+                fake_compatible_core=True,
+                extra_env=observer_subprocess_env(),
+            )
+            self.assertEqual(e_init.returncode, 1, e_init.stdout + e_init.stderr)
+
+            # Verify cmd._retry_impact reads checkpoint_admitted_mode at most once and never imports sensei_core.
+            from argparse import Namespace
+            from qasensei_v2.architecture import cmd as arch_cmd
+
+            args = Namespace(
+                subject=str(subj_path),
+                subject_sha256=subj_sha,
+                max_checks=5,
+                checkpoint_dir=cp_enabled,
+                resume=True,
+                out=None,
+            )
+            real_check = retry_checkpoint.checkpoint_admitted_mode
+            with (
+                patch.object(retry_checkpoint, "checkpoint_admitted_mode", wraps=real_check) as check_mock,
+                patch("qasensei_v2.architecture.cmd.emit") as emit_mock,
+                patch("qasensei_v2.architecture.retry_impact.run_retry_impact") as run_mock,
+            ):
+                saved_modules = {
+                    k: sys.modules.pop(k)
+                    for k in list(sys.modules)
+                    if k == "sensei_core" or k.startswith("sensei_core.")
+                }
+                finder = _ForbidCoreImport()
+                sys.meta_path.insert(0, finder)
+                try:
+                    rc = arch_cmd._retry_impact(args, core_invocation=None)
+                finally:
+                    sys.meta_path.remove(finder)
+                    sys.modules.update(saved_modules)
+            self.assertEqual(rc, 1)
+            self.assertEqual(check_mock.call_count, 1)
+            run_mock.assert_not_called()
+            emitted = emit_mock.call_args.args[0]
+            self.assertEqual(emitted["status"], "refused")
+            self.assertEqual(emitted["reason_code"], "admitted_downgrade_forbidden")
+            self.assertFalse(emitted["effects_occurred"])
+            self.assertFalse(emitted["authorization_granted"])
+
+            # Same single-read check when core_invocation is already non-None (e.g. --core-mode enabled --resume).
+            with (
+                patch.object(retry_checkpoint, "checkpoint_admitted_mode", wraps=real_check) as check_mock,
+                patch("qasensei_v2.architecture.cmd.emit") as emit_mock,
+                patch("qasensei_v2.core_activation.resolve_qa_activation", return_value={
+                    "status": "refused",
+                    "reason_code": "admitted_downgrade_forbidden",
+                    "exit_code": 1,
+                    "requested_mode": "standalone",
+                    "effective_mode": "standalone",
+                    "effects_occurred": False,
+                    "authorization_granted": False,
+                }) as act_mock,
+            ):
+                rc2 = arch_cmd._retry_impact(
+                    args,
+                    core_invocation=CoreInvocation(core_mode="enabled", workflow="retry-impact"),
+                )
+            self.assertEqual(rc2, 1)
+            self.assertEqual(check_mock.call_count, 1)
+            self.assertEqual(act_mock.call_args.args[0].admitted_mode, "enabled")
+            emitted2 = emit_mock.call_args.args[0]
+            self.assertEqual(emitted2["reason_code"], "admitted_downgrade_forbidden")
 
 
 if __name__ == "__main__":
