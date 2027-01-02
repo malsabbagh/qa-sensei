@@ -55,12 +55,22 @@ _OPAQUE_CHANNELS = frozenset({
     "file_id", "file_url", "image_url", "inline_data", "workspace_mount",
 })
 
+# QA's HTTP planner offers no executable tool loop. Tool declarations or calls
+# cannot cross a protected or route-bounded planner send boundary.
+_UNSUPPORTED_TOOLS = frozenset({
+    "tools", "tool_choice", "tool_definitions", "tool_calls",
+    "functions", "function_call", "mcp_servers", "executable_tools",
+})
+
 
 def _check_inline(value):
     if isinstance(value, dict):
         for k, v in value.items():
-            if k.lower().replace("-", "_") in _OPAQUE_CHANNELS and v is not None:
+            norm = k.lower().replace("-", "_")
+            if norm in _OPAQUE_CHANNELS and v is not None:
                 raise PrivacyRefusal("planner attachments need a separately verified reader")
+            if norm in _UNSUPPORTED_TOOLS and v is not None:
+                raise PrivacyRefusal("unsupported tool channel is refused on protected QA planner boundary")
             _check_inline(v)
     elif isinstance(value, list):
         for item in value:
@@ -169,10 +179,42 @@ def outbound_privacy(session: PrivacySession, require_clean: CleanVerifier, *,
         _active.reset(token)
 
 
+def check_unsupported_tools(value):
+    """Refuse unsupported tool loop declarations across all QA planner sends."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and k.lower().replace("-", "_") in _UNSUPPORTED_TOOLS and v is not None:
+                if current_privacy() is not None:
+                    raise PrivacyRefusal("unsupported tool channel is refused on protected QA planner boundary")
+                raise QAError(
+                    "unsupported tool channel is refused on QA planner boundary",
+                    code="route_boundary_hold",
+                )
+            check_unsupported_tools(v)
+    elif isinstance(value, list):
+        for item in value:
+            check_unsupported_tools(item)
+
+
 def check_model_input(packet):
     """Refuse opaque inputs before native casting, hashing or request assembly."""
     _snapshot(packet)
     _check_inline(packet)
+
+
+def check_route_input(packet):
+    """Refuse opaque inputs and unsupported tools on a route-bounded send.
+
+    Preserves `PrivacyRefusal` whenever outbound privacy is active so privacy
+    signals are never downgraded to a generic route-boundary error.
+    """
+    if current_privacy() is not None:
+        check_model_input(packet)
+        return
+    try:
+        check_model_input(packet)
+    except PrivacyRefusal as exc:
+        raise QAError(str(exc), code="route_boundary_hold") from None
 
 
 def authorize_artifact(kind, *, destination=_SHARED_ARTIFACT):

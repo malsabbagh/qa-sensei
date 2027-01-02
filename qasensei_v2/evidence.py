@@ -42,6 +42,7 @@ from .common import (
 from . import provenance
 from .oracle import PLAN_SCHEMA
 from .outbound_privacy import PrivacyRefusal, authorize_artifact, current_privacy, screen_artifact
+from .runtime_observer import record_runtime_event
 
 MARKER_SCHEMA = "sensei.qa.marker/2.0"
 RECEIPT_SCHEMA = "sensei.qa.receipt/2.0"
@@ -568,6 +569,26 @@ def run_v2_plan(plan_path, plan_sha256, out_bundle, captures_dir=None, runner_ov
             error=pre_dispatch_reason,
             execution_phase="pre_dispatch_refused",
         )
+        record_runtime_event(
+            "refusal",
+            boundary="qasensei_v2.evidence.run_v2_plan",
+            operation_id=plan.get("operation_id"),
+            subject_sha256=plan.get("subject_digest"),
+            details={
+                "reason": pre_dispatch_reason,
+                "plan_sha256": actual_plan_sha,
+                "oracle_sha256": plan.get("oracle_sha256"),
+                "missing_obligations": [spec["id"] for spec in check_specs if spec.get("required", True)],
+            },
+        )
+        record_runtime_event(
+            "external_write",
+            boundary="qasensei_v2.evidence.run_v2_plan",
+            operation_id=plan.get("operation_id"),
+            subject_sha256=plan.get("subject_digest"),
+            target_path=out_bundle,
+            details={"kind": "bundle_pre_dispatch_refused"},
+        )
         return receipt_obj, 3
 
     # Dispatch runner.
@@ -595,6 +616,26 @@ def run_v2_plan(plan_path, plan_sha256, out_bundle, captures_dir=None, runner_ov
                 declared_captures=declared_captures,
                 error=str(exc),
                 execution_phase="pre_dispatch_refused",
+            )
+            record_runtime_event(
+                "refusal",
+                boundary="qasensei_v2.evidence.run_v2_plan",
+                operation_id=plan.get("operation_id"),
+                subject_sha256=plan.get("subject_digest"),
+                details={
+                    "reason": str(exc),
+                    "plan_sha256": actual_plan_sha,
+                    "oracle_sha256": plan.get("oracle_sha256"),
+                    "missing_obligations": [spec["id"] for spec in check_specs if spec.get("required", True)],
+                },
+            )
+            record_runtime_event(
+                "external_write",
+                boundary="qasensei_v2.evidence.run_v2_plan",
+                operation_id=plan.get("operation_id"),
+                subject_sha256=plan.get("subject_digest"),
+                target_path=out_bundle,
+                details={"kind": "bundle_pre_dispatch_refused"},
             )
             return receipt_obj, 3
         raise
@@ -661,6 +702,34 @@ def run_v2_plan(plan_path, plan_sha256, out_bundle, captures_dir=None, runner_ov
         declared_captures=declared_captures,
         error=raw_result.get("error"),
         execution_phase="completed",
+    )
+    skipped_obs = [c["id"] for c in checks if c.get("status") == "skipped"]
+    missing_obs = [c["id"] for c in checks if c.get("status") in ("blocked", "not_run", "flaky")]
+    observed_obs = [c["id"] for c in checks if c.get("status") in ("passed", "failed")]
+    record_runtime_event(
+        "test_entry",
+        boundary="qasensei_v2.evidence.run_v2_plan",
+        operation_id=plan.get("operation_id"),
+        subject_sha256=plan.get("subject_digest"),
+        stage=plan.get("stage"),
+        details={
+            "phase": "native_plan_execution",
+            "verdict": receipt_obj.get("verdict"),
+            "check_count": len(checks),
+            "observed_obligations": observed_obs,
+            "skipped_obligations": skipped_obs,
+            "missing_obligations": missing_obs,
+            "plan_sha256": actual_plan_sha,
+            "oracle_sha256": plan.get("oracle_sha256"),
+        },
+    )
+    record_runtime_event(
+        "external_write",
+        boundary="qasensei_v2.evidence.run_v2_plan",
+        operation_id=plan.get("operation_id"),
+        subject_sha256=plan.get("subject_digest"),
+        target_path=out_bundle,
+        details={"kind": "bundle_completed", "plan_sha256": actual_plan_sha},
     )
     return receipt_obj, 0
 
@@ -1616,6 +1685,14 @@ def export_v2(
     write_exclusive(report_path, report_bytes, mode=0o600)
     authorize_artifact("export-handoff")
     write_exclusive(export_path, export_bytes, mode=0o600)
+    record_runtime_event(
+        "external_write",
+        boundary="qasensei_v2.evidence.export_v2",
+        operation_id=export_obj.get("operation_id"),
+        subject_sha256=export_obj.get("subject_digest"),
+        target_path=export_path,
+        details={"kind": "export_v2", "oracle_sha256": export_obj.get("oracle_sha256")},
+    )
     return export_bytes, export_obj, report_bytes, report_obj
 
 

@@ -779,7 +779,10 @@ def main(argv=None):
         from qasensei_v2.cli import is_v2_invocation, dispatch_v2
         if is_v2_invocation(raw_argv):
             return dispatch_v2(raw_argv)
-    p = AP(prog='qa-sensei')
+    p = AP(
+        prog='qa-sensei',
+        epilog='Optional Sensei Core controls (v2/architecture/planner): --core-profile PATH, --core-mode standalone|preview|enabled, --core-explain [--json]. Standalone remains the default with zero Core import.',
+    )
     sub = p.add_subparsers(dest='cmd', required=True)
     x = sub.add_parser('plan')
     x.add_argument('--spec', required=True)

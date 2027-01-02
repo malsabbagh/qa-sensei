@@ -1,7 +1,7 @@
 """Candidate-blind adapter from reviewed mappings to the existing native planner."""
 import re
 
-from ..common import S64, canon, loads_strict, normalized_sha as digest
+from ..common import S64, canon, loads_strict, normalized_sha as digest, sha256_bytes
 from ..oracle import oracle_freeze, oracle_preview
 from ..planner.acceptance import ACCEPTANCE_PLAN_SCHEMA, validate_acceptance_plan
 from ..planner.compiler import compile_plans_to_native
@@ -147,7 +147,9 @@ def preview(base, approved, mapping):
             "unmapped_rule_ids": sorted(rules.keys() - items.keys())}
 
 
-def freeze(base, approved, mapping, approval):
+def freeze(base, approved, mapping, approval, *, _verifying=False):
+    from ..runtime_observer import record_runtime_event, suppress_approval_observation
+
     plan = preview(base, approved, mapping)
     closed(approval, "schema preview_sha256 approver approval_ref decision designs",
            "sensei.qa.architecture-approval/1.0")
@@ -157,22 +159,30 @@ def freeze(base, approved, mapping, approval):
     require(approval["designs"] == {rid: d["design_sha256"] for rid, d in plan["designs"].items()},
             "stale design approval")
     oracles = {}
-    for rid, design in plan["designs"].items():
-        native = {key: approval[key] for key in ("approver", "approval_ref", "decision")}
-        native.update(schema="sensei.qa.oracle-approval/1.0", design_sha256=approval["designs"][rid])
-        raw, _ = oracle_freeze(design["inventory"], design["draft"], native, POLICY, plan["catalog"])
-        oracle = loads_strict(raw)
-        require(all(c["expected"] == design["draft"]["checks"][0]["expected"]
-                    for c in oracle["checks"]), "unsupported expectation normalization")
-        oracles[rid] = oracle
-    return {"schema": "sensei.qa.architecture-frozen/1.0", "baseline": base, "mapping": mapping,
-            "approval": approval, "oracles": oracles}
+    with suppress_approval_observation():
+        for rid, design in plan["designs"].items():
+            native = {key: approval[key] for key in ("approver", "approval_ref", "decision")}
+            native.update(schema="sensei.qa.oracle-approval/1.0", design_sha256=approval["designs"][rid])
+            raw, _ = oracle_freeze(design["inventory"], design["draft"], native, POLICY, plan["catalog"])
+            oracle = loads_strict(raw)
+            require(all(c["expected"] == design["draft"]["checks"][0]["expected"]
+                        for c in oracle["checks"]), "unsupported expectation normalization")
+            oracles[rid] = oracle
+    frozen = {"schema": "sensei.qa.architecture-frozen/1.0", "baseline": base, "mapping": mapping,
+              "approval": approval, "oracles": oracles}
+    if not _verifying:
+        record_runtime_event(
+            "approval",
+            boundary="qasensei_v2.architecture.design.freeze",
+            details={"kind": "architecture_freeze", "frozen_sha256": sha256_bytes(canon(frozen))},
+        )
+    return frozen
 
 
 def verify_frozen(frozen):
     closed(frozen, "schema baseline mapping approval oracles", "sensei.qa.architecture-frozen/1.0")
     base = frozen["baseline"]
-    rebuilt = freeze(base, digest(base), frozen["mapping"], frozen["approval"])
+    rebuilt = freeze(base, digest(base), frozen["mapping"], frozen["approval"], _verifying=True)
     require(canon(rebuilt) == canon(frozen), "frozen native oracle mismatch")
     return unique(frozen["mapping"]["mappings"], "rule_id")
 

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from ..common import (CAP, QAError, canon, emit, loads_strict, normalized_sha, read_regular,
                       sha256_bytes, write_exclusive)
+from ..runtime_observer import record_runtime_event
 from .design import freeze, preview
 from .execution import run, verify
 from .intake import admit_knowledge, inventory, pinned, require
@@ -21,7 +22,7 @@ def _audit(args):
     return result
 
 
-def dispatch(argv, parser_class):
+def dispatch(argv, parser_class, *, core_invocation=None):
     parser = parser_class(prog="qa-sensei architecture", allow_abbrev=False)
     commands = parser.add_subparsers(dest="operation", required=True)
     for op in ("inventory", "preview", "snapshot-preview", "freeze", "run", "verify",
@@ -55,6 +56,10 @@ def dispatch(argv, parser_class):
             sub.add_argument("--subject", required=True)
             sub.add_argument("--subject-sha256", required=True)
         if op == "retry-impact":
+            sub.epilog = (
+                "Optional Sensei Core flags: --core-profile PATH, --core-mode standalone|preview|enabled, "
+                "--core-explain [--json]. Preview never runs probes or writes checkpoints; R6 approval stays independent."
+            )
             sub.add_argument("--subject", required=True)
             sub.add_argument("--subject-sha256", required=True)
             sub.add_argument("--max-checks", type=int, default=5)
@@ -77,15 +82,23 @@ def dispatch(argv, parser_class):
         if any(path is not None for path in paths):
             require(all(path is not None for path in paths), "all knowledge inputs are required")
             admission = admit_knowledge(*paths)
-            if args.operation == "snapshot-preview" or admission.status != "verified":
+            if args.operation == "retry-impact" and core_invocation is not None:
+                args.knowledge = admission
+            elif args.operation == "snapshot-preview" or admission.status != "verified":
+                record_runtime_event(
+                    "file_inspection" if args.operation == "snapshot-preview" else "refusal",
+                    boundary="qasensei_v2.architecture.cmd.dispatch",
+                    details={"operation": args.operation, "status": admission.status},
+                )
                 emit(admission.summary())
                 return 0 if admission.status == "verified" else 2
-            if args.operation == "preview" and args.approved_baseline != admission.policy_digest:
+            elif args.operation == "preview" and args.approved_baseline != admission.policy_digest:
                 emit({"status": "denied", "reason": "approved_baseline_mismatch"})
                 return 2
-            args.knowledge = admission
+            else:
+                args.knowledge = admission
     if args.operation == "retry-impact":
-        return _retry_impact(args)
+        return _retry_impact(args, core_invocation=core_invocation)
     try:
         emit(_invoke(args))
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
@@ -93,8 +106,101 @@ def dispatch(argv, parser_class):
     return 0
 
 
-def _retry_impact(args):
-    from .retry_impact import run_retry_impact
+def _retry_impact(args, *, core_invocation=None):
+    from .retry_impact import preview_retry_impact, run_retry_impact
+
+    knowledge = getattr(args, "knowledge", None)
+    effective_admitted_mode = None
+    if core_invocation is not None:
+        from ..core_activation import CoreInvocation, is_standalone_noop, resolve_qa_activation
+
+        if not is_standalone_noop(core_invocation):
+            subject_loaded = None
+            source_state = "verified"
+            try:
+                subject_loaded = pinned(args.subject, args.subject_sha256)
+            except (QAError, OSError):
+                source_state = "stale"
+            grant_state = "unspecified"
+            coverage = "unknown"
+            if knowledge is not None:
+                if knowledge.status == "verified":
+                    grant_state = "valid"
+                    coverage = "complete" if knowledge.omissions == 0 else "incomplete"
+                elif knowledge.status == "denied":
+                    grant_state = "revoked"
+                    coverage = "incomplete"
+                else:
+                    grant_state = "stale"
+                    coverage = "incomplete"
+            admitted_mode = core_invocation.admitted_mode
+            if args.resume and args.checkpoint_dir is not None and admitted_mode is None:
+                from .retry_checkpoint import checkpoint_admitted_mode
+
+                admitted_mode = checkpoint_admitted_mode(
+                    args.checkpoint_dir, args.subject_sha256, args.max_checks
+                )
+            enriched = CoreInvocation(
+                core_profile=core_invocation.core_profile,
+                core_mode=core_invocation.core_mode,
+                core_explain=False,
+                as_json=core_invocation.as_json,
+                workflow="retry-impact",
+                route_class="offline",
+                admitted_mode=admitted_mode,
+                grant_state=grant_state,
+                source_state=source_state,
+                coverage=coverage,
+                expected_capability_digest=core_invocation.expected_capability_digest,
+            )
+            activation = resolve_qa_activation(enriched)
+            if activation["status"] != "ready":
+                record_runtime_event(
+                    "refusal",
+                    boundary="qasensei_v2.architecture.cmd._retry_impact",
+                    subject_sha256=args.subject_sha256,
+                    details={"reason_code": activation["reason_code"]},
+                )
+                emit(activation)
+                return int(activation["exit_code"])
+            if activation["effective_mode"] == "preview":
+                if subject_loaded is None:
+                    doc = {
+                        "schema": "sensei.qa.client-retry-preview/1.0",
+                        "mode": "preview",
+                        "status": "hold",
+                        "reason": "missing_or_stale_subject",
+                        "effects_occurred": False,
+                        "authorization_granted": False,
+                        "core_activation": {
+                            "effective_mode": activation["effective_mode"],
+                            "status": activation["status"],
+                            "reason_code": activation["reason_code"],
+                        },
+                    }
+                    emit(doc)
+                    return 2
+                doc = preview_retry_impact(
+                    subject_loaded,
+                    args.subject_sha256,
+                    max_checks=args.max_checks,
+                    knowledge=knowledge,
+                    core_activation=activation,
+                )
+                emit(doc)
+                return 0 if doc["status"] == "ready" else 2
+            if activation["effective_mode"] == "enabled":
+                if knowledge is None:
+                    emit({"status": "incomplete", "reason": "missing_verified_knowledge_scope"})
+                    return 2
+                if knowledge.status != "verified":
+                    emit(knowledge.summary())
+                    return 2
+                effective_admitted_mode = "enabled"
+
+    if knowledge is not None and knowledge.status != "verified":
+        emit(knowledge.summary())
+        return 2
 
     require(not args.resume or (args.checkpoint_dir is not None and args.out is None),
             "retry resume requires checkpoint-dir and emits to stdout")
@@ -112,21 +218,32 @@ def _retry_impact(args):
             isinstance(row, dict) and isinstance(row.get("root"), str)
             and not output.is_relative_to(Path(row["root"]).resolve()) for row in rows.values()
         ), "observation output must be outside runtime source")
-    options = {"max_checks": args.max_checks, "knowledge": getattr(args, "knowledge", None)}
+    options = {"max_checks": args.max_checks, "knowledge": knowledge}
     if args.checkpoint_dir is None:
         result = run_retry_impact(subject, args.subject_sha256, **options)
     else:
         from .retry_checkpoint import checkpoint_retry_impact
-        result = checkpoint_retry_impact(args.checkpoint_dir, subject, args.subject_sha256, resume=args.resume,
-                                         **options)
+        result = checkpoint_retry_impact(
+            args.checkpoint_dir, subject, args.subject_sha256, resume=args.resume,
+            admitted_mode=effective_admitted_mode, **options,
+        )
     if args.out is not None:
         write_exclusive(args.out, canon(result))
+        record_runtime_event(
+            "external_write",
+            boundary="qasensei_v2.architecture.cmd._retry_impact",
+            subject_sha256=args.subject_sha256,
+            target_path=args.out,
+            details={"kind": "retry_impact_observation"},
+        )
     emit(result)
     return {"passed": 0, "failed": 1, "incomplete": 2}[result["status"]]
 
 
 def _invoke(args):
     if args.operation == "retry-verify":
+        record_runtime_event("file_inspection", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "retry-verify"})
         return verify_retry(args.index, args.index_sha256, args.frozen_sha256,
                             loads_strict(read_regular(args.snapshot)), args.stage)
     if args.operation == "retry-run":
@@ -135,6 +252,8 @@ def _invoke(args):
         return run_retry(args.out, frozen, args.frozen_sha256, subject, args.subject_sha256,
                          _audit(args), rule_id=args.rule_id, mode=args.mode)
     if args.operation == "retry-preview":
+        record_runtime_event("planning", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "retry-preview"})
         base = loads_strict(read_regular(args.baseline))
         mapping = loads_strict(read_regular(args.mapping))
         plan = preview_retry(base, args.approved_baseline, mapping)
@@ -146,8 +265,12 @@ def _invoke(args):
         raw = canon(freeze_retry(base, args.approved_baseline, mapping, approval))
         require(len(raw) <= CAP, "frozen retry design exceeds handoff limit")
         write_exclusive(args.out, raw)
+        record_runtime_event("external_write", boundary="qasensei_v2.architecture.cmd._invoke",
+                             target_path=args.out, details={"kind": "retry_freeze"})
         return {"frozen_sha256": sha256_bytes(raw)}
     if args.operation == "verify":
+        record_runtime_event("file_inspection", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "verify"})
         return verify(args.index, args.index_sha256, args.frozen_sha256,
                       loads_strict(read_regular(args.snapshot)), args.stage)
     if args.operation == "run":
@@ -155,6 +278,8 @@ def _invoke(args):
         subject = pinned(args.subject, args.subject_sha256)
         return run(args.out, frozen, args.frozen_sha256, subject, args.subject_sha256, _audit(args))
     if args.operation == "inventory":
+        record_runtime_event("file_inspection", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "inventory"})
         audit = _audit(args)
         request = audit["request"]
         base = (loads_strict(read_regular(args.baseline)) if args.baseline
@@ -163,6 +288,8 @@ def _invoke(args):
     base = loads_strict(read_regular(args.baseline))
     mapping = loads_strict(read_regular(args.mapping))
     if args.operation == "preview":
+        record_runtime_event("planning", boundary="qasensei_v2.architecture.cmd._invoke",
+                             details={"operation": "preview"})
         plan = preview(base, args.approved_baseline, mapping)
         result = {"preview": plan, "preview_sha256": normalized_sha(plan)}
         if hasattr(args, "knowledge"):
@@ -172,4 +299,6 @@ def _invoke(args):
     raw = canon(freeze(base, args.approved_baseline, mapping, approval))
     require(len(raw) <= CAP, "frozen design exceeds handoff limit")
     write_exclusive(args.out, raw)
+    record_runtime_event("external_write", boundary="qasensei_v2.architecture.cmd._invoke",
+                         target_path=args.out, details={"kind": "architecture_freeze"})
     return {"frozen_sha256": sha256_bytes(raw)}

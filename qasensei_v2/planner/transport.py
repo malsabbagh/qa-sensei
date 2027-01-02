@@ -24,8 +24,12 @@ from urllib.parse import quote, unquote, urlsplit
 
 from ..common import CAP, QAError, canon_no_lf, loads_strict, normalized_sha, read_regular, sha256_bytes
 from ..api_profiles import NATIVE_API_PROFILES
-from ..outbound_privacy import PrivacyRefusal, check_model_input, current_privacy, screen_artifact
+from ..outbound_privacy import (
+    PrivacyRefusal, check_model_input, check_route_input, check_unsupported_tools, current_privacy, screen_artifact,
+)
+from ..runtime_observer import record_runtime_event
 from .batches import BatchPolicy, partition_input
+from .protected_host import current_protected_task
 from .route_boundary import current_route_boundary, validate_selected_route
 from .usage_receipts import usage_record
 from .budgets import resolve_budget
@@ -83,6 +87,8 @@ def _extract_ollama_response(body: dict, requested_model: str) -> tuple[str, str
     }
     usage["finish_reason"] = (_finish_reason(body, "done_reason")
                               if body.get("done", True) is True else "incomplete")
+    if msg.get("tool_calls") or msg.get("function_call"):
+        usage["finish_reason"] = "incomplete"
     return msg.get("content") or "", observed, usage
 
 
@@ -128,7 +134,7 @@ def _extract_openai_response(body: dict, requested_model: str) -> tuple[str, str
             if type(value) is int and value >= 0:
                 usage.update({name: value, overlap: True})
     usage["finish_reason"] = _finish_reason(choices[0], "finish_reason")
-    if msg.get("refusal") or msg.get("tool_calls") or body.get("status") in ("failed", "incomplete"):
+    if msg.get("refusal") or msg.get("tool_calls") or msg.get("function_call") or body.get("status") in ("failed", "incomplete"):
         usage["finish_reason"] = "incomplete"
     return msg.get("content") or "", observed, usage
 
@@ -353,6 +359,7 @@ def _default_transport_call(
     wire_limit=None,
     before_send=None,
     on_acknowledged=None,
+    claim_dispatch_event=None,
 ) -> tuple[str, str, dict]:
     # The wire tuple can carry provider usage even when not complete. Callers
     # must inspect finish_reason before treating its text as a planner result.
@@ -364,7 +371,12 @@ def _default_transport_call(
         from .native_cli import call
 
         qualified_request_options(route)
-        return call(route, messages, **({"before_launch": before_send} if before_send else {}))
+        return call(
+            route,
+            messages,
+            **({"before_launch": before_send} if before_send else {}),
+            _claim_dispatch_event=claim_dispatch_event,
+        )
 
     url, body = _http_payload(route, messages)
     headers = dict(_HTTP_HEADERS)
@@ -550,9 +562,12 @@ def call_stage_model(
         )
     privacy = current_privacy()
     selected = current_route_boundary()
+    protected_task = current_protected_task()
+    check_unsupported_tools({"projected_input": projected_input, "qualified_skills": qualified_skill_texts or []})
     if selected is not None:
         if not isinstance(transport_fn, _BoundStageSender) or not require_sanitizer:
             raise QAError("selected route requires one sealed native reservation", code="route_boundary_hold")
+        check_route_input({"projected_input": projected_input, "qualified_skills": qualified_skill_texts or []})
         validate_selected_route(route)
     if privacy is not None:
         if "_native_cli" in route or route["provider"] in {"codex", "gemini-cli", "muse"}:
@@ -562,6 +577,11 @@ def call_stage_model(
         if not require_sanitizer:
             raise PrivacyRefusal("outbound privacy requires QA native sanitization")
         check_model_input({"projected_input": projected_input, "qualified_skills": qualified_skill_texts or []})
+    if protected_task is not None and protected_task.max_calls is not None and protected_task.calls_used >= protected_task.max_calls:
+        raise QAError(
+            f"protected planning task '{protected_task.task_id}' has no remaining call budget",
+            code="insufficient_call_budget",
+        )
     options = qualified_request_options(route)
     # Bind the requested wire setting, not an assertion about provider behavior.
     evidence = {"reasoning": {**route["reasoning_capability"], **options}} if options else {}
@@ -799,9 +819,21 @@ def call_stage_model(
             admitted["timeout_seconds"] = min(remaining, effective["timeout_seconds"])
             dispatched = False
             http_acknowledged = False
+            dispatch_recorded = False
+            charge_recorded = False
+
+            def claim_dispatch_event() -> bool:
+                """Return True if already emitted; otherwise claim emission and return False."""
+                nonlocal dispatch_recorded
+                if dispatch_recorded:
+                    return True
+                dispatch_recorded = True
+                return False
 
             def record_send():
                 nonlocal dispatched, calls, repairs
+                if protected_task is not None:
+                    protected_task.reserve_call_slot()
                 if selected is not None:
                     if current_route_boundary() is not selected:
                         raise QAError("selected route grant changed", code="route_boundary_hold")
@@ -820,16 +852,48 @@ def call_stage_model(
                 calls += 1
                 execution["packet_digests"].append(packet_digest)
                 dispatched = True
+                if not claim_dispatch_event():
+                    record_runtime_event(
+                        "dispatch",
+                        boundary="qasensei_v2.planner.transport.call_stage_model",
+                        operation_id=operation_id,
+                        subject_sha256=normalized_sha(subject),
+                        stage=stage,
+                        details={
+                            "attempt_id": attempt_id,
+                            "provider": route.get("provider"),
+                            "request_sha256": wire_binding or packet_digest,
+                            "route_sha256": route_sha256,
+                        },
+                    )
 
             def acknowledge_http():
                 nonlocal http_acknowledged
                 http_acknowledged = True
 
             def finish_dispatch(outcome, usage=None):
-                transport_fn.finish(usage_record(
+                nonlocal charge_recorded
+                rec = usage_record(
                     subject=subject, operation=operation_id, stage=stage, attempt=attempt_id,
                     request=request_id, route=route, usage=usage, outcome=outcome,
-                ))
+                )
+                transport_fn.finish(rec)
+                if not charge_recorded:
+                    charge_recorded = True
+                    record_runtime_event(
+                        "charge",
+                        boundary="qasensei_v2.planner.transport.call_stage_model",
+                        operation_id=operation_id,
+                        subject_sha256=normalized_sha(subject),
+                        stage=stage,
+                        details={
+                            "attempt_id": attempt_id,
+                            "outcome": rec["outcome"],
+                            "unit_basis": rec["unit_basis"],
+                            "units": rec["units"],
+                            "estimated_cost_usd": None,
+                        },
+                    )
 
             try:
                 if selected is not None:
@@ -837,18 +901,25 @@ def call_stage_model(
                     raw_content, obs_model, call_usage = _default_transport_call(
                         admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit,
                         before_send=record_send, on_acknowledged=acknowledge_http,
+                        claim_dispatch_event=claim_dispatch_event,
                     )
                     if not dispatched:
                         raise QAError("native delivery hook was not reached", code="route_boundary_hold")
                 elif privacy is None:
                     record_send()
-                    raw_content, obs_model, call_usage = sender(admitted, messages)
+                    if sender is _default_transport_call:
+                        raw_content, obs_model, call_usage = _default_transport_call(
+                            admitted, messages, claim_dispatch_event=claim_dispatch_event,
+                        )
+                    else:
+                        raw_content, obs_model, call_usage = sender(admitted, messages)
                 else:
                     if current_privacy() is not privacy:
                         raise PrivacyRefusal("HTTP privacy task binding changed")
                     raw_content, obs_model, call_usage = _default_transport_call(
                         admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit,
                         before_send=record_send,
+                        claim_dispatch_event=claim_dispatch_event,
                     )
             except QAError as exc:
                 if selected is not None and dispatched:
@@ -891,6 +962,26 @@ def call_stage_model(
                 # The transport returned an observation. Stage validation below
                 # decides usability independently of delivery and usage.
                 finish_dispatch("acknowledged", call_usage)
+            if not charge_recorded:
+                charge_recorded = True
+                rec = usage_record(
+                    subject=subject, operation=operation_id, stage=stage, attempt=attempt_id,
+                    request=request_id, route=route, usage=call_usage, outcome="acknowledged",
+                )
+                record_runtime_event(
+                    "charge",
+                    boundary="qasensei_v2.planner.transport.call_stage_model",
+                    operation_id=operation_id,
+                    subject_sha256=normalized_sha(subject),
+                    stage=stage,
+                    details={
+                        "attempt_id": attempt_id,
+                        "outcome": rec["outcome"],
+                        "unit_basis": rec["unit_basis"],
+                        "units": rec["units"],
+                        "estimated_cost_usd": None,
+                    },
+                )
             observed_model = obs_model if (isinstance(obs_model, str) and obs_model) else "unknown"
             usage_acc = _merge_usage(usage_acc, call_usage)
             reason = call_usage.get("finish_reason", "unspecified")

@@ -258,7 +258,7 @@ def stdin_payload(route, messages):
     return (messages[0]["content"] + "\n\n" + messages[1]["content"] + "\n").encode("utf-8")
 
 
-def call(route, messages, *, before_launch=None):
+def call(route, messages, *, before_launch=None, _claim_dispatch_event=None):
     if current_privacy() is not None:
         raise PrivacyRefusal("native CLI workspace and provider wire are not verifiable")
     profile = route["_native_cli"]
@@ -282,9 +282,23 @@ def call(route, messages, *, before_launch=None):
                 "--prompt", "Use only the supplied input. Return one JSON object without tools."]
         # Gemini uses stderr for CLI diagnostics, including on successful runs.
         # The machine contract is exit status plus the complete stdout envelope.
+        from ..runtime_observer import record_runtime_event
+
+        def launch_hook():
+            if before_launch is not None:
+                before_launch()
+            already = callable(_claim_dispatch_event) and _claim_dispatch_event()
+            if not already:
+                record_runtime_event(
+                    "dispatch",
+                    boundary="qasensei_v2.planner.native_cli.call",
+                    stage=route.get("stage"),
+                    details={"provider": provider, "model": route.get("model")},
+                )
+
         raw, status, failure = run_bounded(argv, cwd=cwd, env=_env(cwd, key), payload=stdin_payload(route, messages),
                  deadline=deadline, cap=route["budget"]["effective"]["max_response_bytes"],
-                 **({"before_launch": before_launch} if before_launch else {}))
+                 before_launch=launch_hook)
     if failure == "response_byte_limit":
         raise QAError("Gemini CLI output exceeded the admitted response size", code="response_too_large")
     if status or failure:

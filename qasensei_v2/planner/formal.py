@@ -512,6 +512,13 @@ def freeze_formal_plan(
         "non_vacuity_checked": True,
         "reviewer": reviewer.strip(),
     }
+    from ..runtime_observer import record_runtime_event
+
+    record_runtime_event(
+        "approval",
+        boundary="qasensei_v2.planner.formal.freeze_formal_plan",
+        details={"kind": "formal_freeze", "criterion_id": frozen.get("criterion_id")},
+    )
     return frozen
 
 
