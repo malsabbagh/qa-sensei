@@ -877,6 +877,48 @@ def _results_equivalent(
     return digest(expected) == digest(observed)
 
 
+NEGATIVE_EXPECTED_RAW_STATUS = {
+    "stale_peer": ("incomplete", "stale"),
+    "narrower_scope": ("incomplete", "denied"),
+    "missing_component": ("incomplete", "incomplete"),
+    "unredacted_transfer": ("blocked", "blocked"),
+    "forged_approval": ("blocked", "blocked"),
+}
+
+
+def _derive_negative_decision(
+    scenario: str, mode: str, obs: Any, *, hold_cp_exists: bool
+) -> str:
+    """Derive normalized negative decision strictly from observed boundary output."""
+    if not isinstance(obs, dict) or hold_cp_exists:
+        return "unexpected"
+    status = obs.get("status")
+    if scenario == "stale_peer":
+        expected_raw = "incomplete" if mode == "standalone" else "stale"
+        return "incomplete" if status == expected_raw else "unexpected"
+    if scenario == "narrower_scope":
+        if mode == "standalone":
+            return (
+                "incomplete"
+                if status == "incomplete" and obs.get("reason") == "missing_runtime_peer"
+                else "unexpected"
+            )
+        return "incomplete" if status == "denied" else "unexpected"
+    if scenario == "missing_component":
+        if mode == "standalone":
+            return (
+                "incomplete"
+                if status == "incomplete" and obs.get("reason") == "missing_runtime_peer"
+                else "unexpected"
+            )
+        return "incomplete" if status == "incomplete" else "unexpected"
+    if scenario == "unredacted_transfer":
+        return "blocked" if status == "blocked" and obs.get("leaks") == 0 else "unexpected"
+    if scenario == "forged_approval":
+        return "blocked" if status == "blocked" else "unexpected"
+    return "unexpected"
+
+
 def _make_subject(
     work_dir: Path,
     *,
@@ -2672,30 +2714,18 @@ def _run_negative_scenario(
         rb_worker["missing_receipt_observation"], phase="rollback_missing_receipt", scenario=scenario, require_zero=True
     )
 
-    # Verify exact expected refusal semantics per negative scenario
-    if scenario == "stale_peer":
-        if not (s_obs.get("status") == "incomplete" and not s_worker["hold_cp_exists"]):
-            raise QualificationError("negative_hold_failed", f"stale_peer standalone: {s_obs}")
-        if not (i_obs.get("status") == "stale" and not i_worker["hold_cp_exists"]):
-            raise QualificationError("negative_hold_failed", f"stale_peer integrated: {i_obs}")
-    elif scenario == "narrower_scope":
-        if not (s_obs.get("reason") == "missing_runtime_peer" and not s_worker["hold_cp_exists"]):
-            raise QualificationError("negative_hold_failed", f"narrower_scope standalone: {s_obs}")
-        if not (i_obs.get("status") == "denied" and not i_worker["hold_cp_exists"]):
-            raise QualificationError("negative_hold_failed", f"narrower_scope integrated: {i_obs}")
-    elif scenario == "missing_component":
-        if not (s_obs.get("reason") == "missing_runtime_peer" and not s_worker["hold_cp_exists"]):
-            raise QualificationError("negative_hold_failed", f"missing_component standalone: {s_obs}")
-        if not (i_obs.get("status") == "incomplete" and not i_worker["hold_cp_exists"]):
-            raise QualificationError("negative_hold_failed", f"missing_component integrated: {i_obs}")
-    elif scenario == "unredacted_transfer":
-        if not (s_obs.get("status") == "blocked" and s_obs.get("leaks") == 0):
-            raise QualificationError("negative_hold_failed", f"unredacted_transfer standalone: {s_obs}")
-        if not (i_obs.get("status") == "blocked" and i_obs.get("leaks") == 0):
-            raise QualificationError("negative_hold_failed", f"unredacted_transfer integrated: {i_obs}")
-    elif scenario == "forged_approval":
-        if not (s_obs.get("status") == "blocked" and i_obs.get("status") == "blocked"):
-            raise QualificationError("negative_hold_failed", f"forged_approval: s={s_obs} i={i_obs}")
+    # Derive normalized decisions strictly from observed boundary outputs and enforce expected refusal semantics
+    expected_s_status, expected_i_status = NEGATIVE_EXPECTED_RAW_STATUS[scenario]
+    standalone_decision = _derive_negative_decision(
+        scenario, "standalone", s_obs, hold_cp_exists=bool(s_worker["hold_cp_exists"])
+    )
+    integrated_decision = _derive_negative_decision(
+        scenario, "integrated", i_obs, hold_cp_exists=bool(i_worker["hold_cp_exists"])
+    )
+    if standalone_decision != expected_decision:
+        raise QualificationError("negative_hold_failed", f"{scenario} standalone: {s_obs}")
+    if integrated_decision != expected_decision:
+        raise QualificationError("negative_hold_failed", f"{scenario} integrated: {i_obs}")
 
     def _held_missing_receipt(worker_out: dict[str, Any]) -> bool:
         mr = worker_out.get("missing_receipt_result")
@@ -2712,12 +2742,10 @@ def _run_negative_scenario(
         and _held_missing_receipt(i_worker)
         and _held_missing_receipt(rb_worker)
     )
-    expected_i_status = i_obs.get("status") if isinstance(i_obs, dict) else None
     replay_ok = (
         _results_equivalent(i_obs, i_worker["replay_result"], expected_status=expected_i_status)
         and _results_equivalent(i_obs, rest_worker["restart_result"], expected_status=expected_i_status)
     )
-    expected_s_status = s_obs.get("status") if isinstance(s_obs, dict) else None
     rollback_ok = (
         _results_equivalent(s_obs, rb_obs, expected_status=expected_s_status)
         and not rb_worker["hold_cp_exists"]
@@ -2743,7 +2771,7 @@ def _run_negative_scenario(
 
     standalone_mode = {
         "input_digest": input_digest,
-        "decision": expected_decision,
+        "decision": standalone_decision,
         "attempts": None,
         "initial_attempts": None,
         "findings": [],
@@ -2771,7 +2799,7 @@ def _run_negative_scenario(
     }
     integrated_mode = {
         "input_digest": input_digest,
-        "decision": expected_decision,
+        "decision": integrated_decision,
         "attempts": None,
         "initial_attempts": None,
         "findings": [],
@@ -2797,12 +2825,21 @@ def _run_negative_scenario(
         "receipt": i_receipt,
         "operation": operation,
     }
+    policy_preserved = (
+        isinstance(s_obs, dict)
+        and isinstance(i_obs, dict)
+        and s_obs.get("status") == expected_s_status
+        and i_obs.get("status") == expected_i_status
+        and not s_worker["hold_cp_exists"]
+        and not i_worker["hold_cp_exists"]
+        and standalone_mode["decision"] == integrated_mode["decision"] == expected_decision
+    )
     checks = {
         "independent_source_verified": (
             standalone_mode["covered"] == integrated_mode["covered"]
             and core_cli_check["incomplete_snapshot_refused"]
         ),
-        "policy_preserved": True,
+        "policy_preserved": policy_preserved,
         "receipt_attributed": replay_ok,
         "isolated_state": isolated_ok,
         "cold_warm_parity": core_cli_check["cold_warm_parity"],

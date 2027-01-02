@@ -324,6 +324,17 @@ class QualifySenseiCoreQ5Tests(unittest.TestCase):
         self.assertFalse(q5._results_equivalent(None, {"status": "passed"}, expected_status="passed"))
         self.assertFalse(q5._results_equivalent({"status": "passed"}, {"status": "failed"}, expected_status="passed"))
 
+        # Negative decision derivation strictly validates observed status, reason, leaks, and absent hold_cp
+        self.assertEqual(q5._derive_negative_decision("stale_peer", "standalone", {"status": "incomplete"}, hold_cp_exists=False), "incomplete")
+        self.assertEqual(q5._derive_negative_decision("stale_peer", "integrated", {"status": "stale"}, hold_cp_exists=False), "incomplete")
+        self.assertEqual(q5._derive_negative_decision("stale_peer", "integrated", {"status": "stale"}, hold_cp_exists=True), "unexpected")
+        self.assertEqual(q5._derive_negative_decision("narrower_scope", "standalone", {"status": "incomplete", "reason": "missing_runtime_peer"}, hold_cp_exists=False), "incomplete")
+        self.assertEqual(q5._derive_negative_decision("narrower_scope", "integrated", {"status": "denied"}, hold_cp_exists=False), "incomplete")
+        self.assertEqual(q5._derive_negative_decision("unredacted_transfer", "integrated", {"status": "blocked", "leaks": 0}, hold_cp_exists=False), "blocked")
+        self.assertEqual(q5._derive_negative_decision("unredacted_transfer", "integrated", {"status": "blocked", "leaks": 1}, hold_cp_exists=False), "unexpected")
+        self.assertEqual(q5._derive_negative_decision("forged_approval", "standalone", {"status": "blocked"}, hold_cp_exists=False), "blocked")
+        self.assertEqual(q5._derive_negative_decision("forged_approval", "integrated", {"status": "passed"}, hold_cp_exists=False), "unexpected")
+
     def test_verify_wheel_archive_rejects_missing_wheel_wrong_product_and_record_defects(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
