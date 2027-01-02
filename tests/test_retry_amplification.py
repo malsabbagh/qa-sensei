@@ -358,23 +358,82 @@ class R6OracleAndTraceTests(unittest.TestCase):
         with self.assertRaises(QAError):
             verify_frozen_retry(bad_frozen)
 
-    def test_patched_builder_probe_is_held_until_independent_approval(self):
+    def test_approved_patched_builder_probe_and_refusals(self):
         lock = (RETRY_FIX / "builder-requirements.txt").read_text(encoding="utf-8")
         self.assertIn("setuptools==84.1.0\n", lock)
+        approved_probe_sha = "270f3091816b5641988afa9d12c79ca73aeb48ca807196d6a1334850667c8da8"
+        obsolete_probe_sha = "b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0"
         approved_pins = {row["probe_wheel_sha256"] for row in self.mapping["mappings"]}
-        self.assertEqual(approved_pins, {
-            "b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0"
-        })
-        patched_probe_sha = "270f3091816b5641988afa9d12c79ca73aeb48ca807196d6a1334850667c8da8"
-        with self.assertRaisesRegex(ValueError, "failed before execution"):
-            require_reproduced_probe(approved_pins, patched_probe_sha, patched_probe_sha,
-                                     {"setuptools": "84.1.0"})
+        self.assertEqual(approved_pins, {approved_probe_sha})
+        require_reproduced_probe(approved_pins, approved_probe_sha, approved_probe_sha,
+                                 {"setuptools": "84.1.0"})
 
+        plan = preview_retry(self.base, self.base_sha, self.mapping)
+        self.assertEqual(
+            digest(plan),
+            "f2a8b440b29bb98104953c31a9f4e307ef0e9d624f8bfc4b3dde37484fd5d774",
+        )
+        self.assertEqual(self.approval["preview_sha256"], digest(plan))
+        self.assertEqual(
+            self.approval["designs"],
+            {
+                "RESILIENCE-CHECKOUT-001:retry-amplification/1": (
+                    "cd4e3a07790dd5b048be5e0b21a34c679364d607c00391ca4280fe8b3c1ded2d"
+                ),
+                "RESILIENCE-CHECKOUT-001:retry-amplification-non-retryable/1": (
+                    "816dc5e42207304ba867af975f08a25073c199e9a15a87d0553810be0df410d9"
+                ),
+            },
+        )
+        frozen = freeze_retry(self.base, self.base_sha, self.mapping, self.approval)
+        verify_frozen_retry(frozen)
+
+        # Mismatched probe bytes (including obsolete setuptools 84.0.0 output) refuse before execution.
+        for first, repeat in (
+            (obsolete_probe_sha, obsolete_probe_sha),
+            (approved_probe_sha, obsolete_probe_sha),
+            ("0" * 64, "0" * 64),
+        ):
+            with self.subTest(first=first, repeat=repeat), self.assertRaisesRegex(
+                ValueError, "failed before execution",
+            ):
+                require_reproduced_probe(approved_pins, first, repeat, {"setuptools": "84.1.0"})
+
+        # Stale approval (old preview_sha256 / old design digests) is strictly refused.
+        stale_approval = {
+            "schema": "sensei.qa.retry-approval/1.0",
+            "approval_ref": "test-fixture-only-87-89",
+            "approver": "QA R6 Independent Approver (fixture only)",
+            "decision": "approved",
+            "preview_sha256": "4afb5f669fd28349ff24b76f047532dcc682987903aa41491fe67462d4440ff5",
+            "designs": {
+                "RESILIENCE-CHECKOUT-001:retry-amplification-non-retryable/1": (
+                    "6b67d3de2ef3066101379924aa4e0472cd1c780c3558b056f84617b2b3fc931a"
+                ),
+                "RESILIENCE-CHECKOUT-001:retry-amplification/1": (
+                    "190bb7aa8ba7482ee86d373b56f3e9952669b472a5b28872bad5ff9b3e65660a"
+                ),
+            },
+        }
+        with self.assertRaisesRegex(QAError, "independent exact preview approval required"):
+            freeze_retry(self.base, self.base_sha, self.mapping, stale_approval)
+
+        # Matching preview_sha256 paired with stale design digests is strictly refused.
+        stale_designs_approval = dict(self.approval, designs=stale_approval["designs"])
+        with self.assertRaisesRegex(QAError, "stale retry design approval"):
+            freeze_retry(self.base, self.base_sha, self.mapping, stale_designs_approval)
+
+        # Unapproved probe pin substitution in mapping is strictly refused.
         unapproved_mapping = deepcopy(self.mapping)
         for row in unapproved_mapping["mappings"]:
-            row["probe_wheel_sha256"] = patched_probe_sha
+            row["probe_wheel_sha256"] = obsolete_probe_sha
         with self.assertRaisesRegex(QAError, "independent exact preview approval required"):
             freeze_retry(self.base, self.base_sha, unapproved_mapping, self.approval)
+
+        # Self-approval (approver == mapping author) is strictly refused.
+        self_approval = dict(self.approval, approver=self.mapping["author"])
+        with self.assertRaisesRegex(QAError, "independent exact preview approval required"):
+            freeze_retry(self.base, self.base_sha, self.mapping, self_approval)
 
     def test_validate_trace_pass_fail_incomplete_and_controls(self):
         rid = bind_request_id("a" * 64, "b" * 64, "RESILIENCE-CHECKOUT-001", "retryable_503", "pre_merge")
