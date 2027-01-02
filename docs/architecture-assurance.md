@@ -361,3 +361,43 @@ absolute CLI path when running `test_sensei_core_5.py`. The optional tests
 exercise cold and warm export, cache removal, stale source, and a read-only
 workspace v1 checkpoint comparison. QA requires no producer on its default
 installation path.
+
+## Core activation modes (`standalone`, `preview`, `enabled`)
+
+QA exposes optional Sensei Core activation flags (`--core-profile PATH`,
+`--core-mode standalone|preview|enabled`, and `--core-explain [--json]`) on the
+installed `qa-sensei` launcher and equivalent typed library entry point
+(`qasensei_v2.core_activation.run_qa_retry_impact_with_core` /
+`resolve_qa_activation`). `sensei-core` remains strictly optional: unchanged
+standalone commands and `--core-mode standalone` never import `sensei_core`.
+
+### Runnable synthetic examples per mode
+
+```sh
+# 1. Read-only diagnostic (opens no credentials, performs zero effects, grants no authority)
+qa-sensei --core-explain --json --core-mode preview --core-workflow retry-impact
+
+# 2. Standalone (default — works with or without sensei-core installed)
+qa-sensei architecture retry-impact \
+  --subject subject.json --subject-sha256 "$SUBJECT_SHA256" --max-checks 3
+
+# 3. Preview (resolves impact, mandatory IDs, missing coverage and expected cost with 0 probe runs)
+qa-sensei architecture retry-impact --core-mode preview \
+  --subject subject.json --subject-sha256 "$SUBJECT_SHA256" --max-checks 5 \
+  --knowledge-snapshot snapshot.json --knowledge-grant grant.json --knowledge-roots roots.json
+
+# 4. Enabled (requires compatible sensei-core build, pinned subject and verified scope)
+qa-sensei architecture retry-impact --core-profile activation-profile.json --core-mode enabled \
+  --subject subject.json --subject-sha256 "$SUBJECT_SHA256" --max-checks 5 \
+  --knowledge-snapshot snapshot.json --knowledge-grant grant.json --knowledge-roots roots.json \
+  --checkpoint-dir /private/qa-retry-checkpoint
+```
+
+### Exit behavior, refusal recovery, and rollback
+
+- **Exit `0`:** `standalone` / `enabled` passed, `preview` ready, or `--core-explain` ready.
+- **Exit `1`:** Witnessed behavioral mismatch (`retry-impact` failed, e.g., 9 observed attempts against ceiling 3) OR structured Core activation hold/refusal (`core_absent`, `incompatible_build`, `unsupported_capability`, `stale_grant`, `admitted_downgrade_forbidden`).
+- **Exit `2`:** Invalid CLI arguments, missing/mismatched subject SHA-256, incomplete evidence, or missing/corrupt checkpoint records.
+- **Refusal recovery:** A missing or incompatible Core build, stale/revoked grant, or corrupt checkpoint record holds before executing any probe or writing intent. Restore the original immutable checkpoint files to replay an admitted run (`--resume`); never delete `retry-dispatch.json` to force a retry.
+- **Rollback to standalone:** Omit `--core-mode` / `--core-profile` (or pass `--core-mode standalone`) for **new** operations. Deleting only disposable producer/index caches preserves immutable native checkpoints; previously admitted enabled operations remain bound to their original grant, receipts, and protection and cannot be downgraded to standalone on `--resume`.
+- **Independent R6 approval (`#130`):** Changing `--core-mode`, editing an activation profile, or running Q5 can never approve or execute unreviewed R6 probe bytes. R6 mapping and approval remain independently held.

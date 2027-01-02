@@ -22,7 +22,7 @@ def _audit(args):
     return result
 
 
-def dispatch(argv, parser_class):
+def dispatch(argv, parser_class, *, core_invocation=None):
     parser = parser_class(prog="qa-sensei architecture", allow_abbrev=False)
     commands = parser.add_subparsers(dest="operation", required=True)
     for op in ("inventory", "preview", "snapshot-preview", "freeze", "run", "verify",
@@ -56,6 +56,10 @@ def dispatch(argv, parser_class):
             sub.add_argument("--subject", required=True)
             sub.add_argument("--subject-sha256", required=True)
         if op == "retry-impact":
+            sub.epilog = (
+                "Optional Sensei Core flags: --core-profile PATH, --core-mode standalone|preview|enabled, "
+                "--core-explain [--json]. Preview never runs probes or writes checkpoints; R6 approval stays independent."
+            )
             sub.add_argument("--subject", required=True)
             sub.add_argument("--subject-sha256", required=True)
             sub.add_argument("--max-checks", type=int, default=5)
@@ -78,7 +82,9 @@ def dispatch(argv, parser_class):
         if any(path is not None for path in paths):
             require(all(path is not None for path in paths), "all knowledge inputs are required")
             admission = admit_knowledge(*paths)
-            if args.operation == "snapshot-preview" or admission.status != "verified":
+            if args.operation == "retry-impact" and core_invocation is not None:
+                args.knowledge = admission
+            elif args.operation == "snapshot-preview" or admission.status != "verified":
                 record_runtime_event(
                     "file_inspection" if args.operation == "snapshot-preview" else "refusal",
                     boundary="qasensei_v2.architecture.cmd.dispatch",
@@ -86,12 +92,13 @@ def dispatch(argv, parser_class):
                 )
                 emit(admission.summary())
                 return 0 if admission.status == "verified" else 2
-            if args.operation == "preview" and args.approved_baseline != admission.policy_digest:
+            elif args.operation == "preview" and args.approved_baseline != admission.policy_digest:
                 emit({"status": "denied", "reason": "approved_baseline_mismatch"})
                 return 2
-            args.knowledge = admission
+            else:
+                args.knowledge = admission
     if args.operation == "retry-impact":
-        return _retry_impact(args)
+        return _retry_impact(args, core_invocation=core_invocation)
     try:
         emit(_invoke(args))
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
@@ -99,8 +106,102 @@ def dispatch(argv, parser_class):
     return 0
 
 
-def _retry_impact(args):
-    from .retry_impact import run_retry_impact
+def _retry_impact(args, *, core_invocation=None):
+    from .retry_impact import preview_retry_impact, run_retry_impact
+
+    knowledge = getattr(args, "knowledge", None)
+    if core_invocation is not None:
+        from ..core_activation import CoreInvocation, is_standalone_noop, resolve_qa_activation
+
+        if not is_standalone_noop(core_invocation):
+            subject_loaded = None
+            source_state = "verified"
+            try:
+                subject_loaded = pinned(args.subject, args.subject_sha256)
+            except (QAError, OSError):
+                source_state = "stale"
+            grant_state = "unspecified"
+            coverage = "unknown"
+            if knowledge is not None:
+                if knowledge.status == "verified":
+                    grant_state = "valid"
+                    coverage = "complete" if knowledge.omissions == 0 else "incomplete"
+                elif knowledge.status == "denied":
+                    grant_state = "revoked"
+                    coverage = "incomplete"
+                else:
+                    grant_state = "stale"
+                    coverage = "incomplete"
+            admitted_mode = core_invocation.admitted_mode
+            if args.resume and args.checkpoint_dir is not None and admitted_mode is None:
+                intent_file = Path(args.checkpoint_dir) / "retry-dispatch.json"
+                if intent_file.is_file() and not intent_file.is_symlink():
+                    try:
+                        saved_intent = loads_strict(read_regular(intent_file))
+                        if (saved_intent.get("binding") or {}).get("snapshot_sha256") is not None:
+                            admitted_mode = "enabled"
+                    except (QAError, OSError):
+                        pass
+            enriched = CoreInvocation(
+                core_profile=core_invocation.core_profile,
+                core_mode=core_invocation.core_mode,
+                core_explain=False,
+                as_json=core_invocation.as_json,
+                workflow="retry-impact",
+                route_class="offline",
+                admitted_mode=admitted_mode,
+                grant_state=grant_state,
+                source_state=source_state,
+                coverage=coverage,
+                expected_capability_digest=core_invocation.expected_capability_digest,
+            )
+            activation = resolve_qa_activation(enriched)
+            if activation["status"] != "ready":
+                record_runtime_event(
+                    "refusal",
+                    boundary="qasensei_v2.architecture.cmd._retry_impact",
+                    subject_sha256=args.subject_sha256,
+                    details={"reason_code": activation["reason_code"]},
+                )
+                emit(activation)
+                return int(activation["exit_code"])
+            if activation["effective_mode"] == "preview":
+                if subject_loaded is None:
+                    doc = {
+                        "schema": "sensei.qa.client-retry-preview/1.0",
+                        "mode": "preview",
+                        "status": "hold",
+                        "reason": "missing_or_stale_subject",
+                        "effects_occurred": False,
+                        "authorization_granted": False,
+                        "core_activation": {
+                            "effective_mode": activation["effective_mode"],
+                            "status": activation["status"],
+                            "reason_code": activation["reason_code"],
+                        },
+                    }
+                    emit(doc)
+                    return 2
+                doc = preview_retry_impact(
+                    subject_loaded,
+                    args.subject_sha256,
+                    max_checks=args.max_checks,
+                    knowledge=knowledge,
+                    core_activation=activation,
+                )
+                emit(doc)
+                return 0 if doc["status"] == "ready" else 2
+            if activation["effective_mode"] == "enabled":
+                if knowledge is None:
+                    emit({"status": "incomplete", "reason": "missing_verified_knowledge_scope"})
+                    return 2
+                if knowledge.status != "verified":
+                    emit(knowledge.summary())
+                    return 2
+
+    if knowledge is not None and knowledge.status != "verified":
+        emit(knowledge.summary())
+        return 2
 
     require(not args.resume or (args.checkpoint_dir is not None and args.out is None),
             "retry resume requires checkpoint-dir and emits to stdout")
@@ -118,7 +219,7 @@ def _retry_impact(args):
             isinstance(row, dict) and isinstance(row.get("root"), str)
             and not output.is_relative_to(Path(row["root"]).resolve()) for row in rows.values()
         ), "observation output must be outside runtime source")
-    options = {"max_checks": args.max_checks, "knowledge": getattr(args, "knowledge", None)}
+    options = {"max_checks": args.max_checks, "knowledge": knowledge}
     if args.checkpoint_dir is None:
         result = run_retry_impact(subject, args.subject_sha256, **options)
     else:

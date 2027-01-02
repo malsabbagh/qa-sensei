@@ -318,6 +318,91 @@ def prepare_retry_impact(subject, subject_sha, max_checks, knowledge):
     return selection, candidates, source_digests, staged, oracle, plan
 
 
+def preview_retry_impact(subject, subject_sha, *, max_checks=5, knowledge=None, core_activation=None):
+    """Non-executing retry-impact preview: resolves selection, mandatory IDs, and coverage with 0 effects."""
+    from ..runtime_observer import record_runtime_event
+
+    base = {
+        "schema": "sensei.qa.client-retry-preview/1.0",
+        "mode": "preview",
+        "policy_digest": _POLICY_SHA,
+        "subject_sha256": subject_sha,
+        "mandatory_test_ids": list(CLIENT_RETRY_REQUIRED),
+        "effects_occurred": False,
+        "authorization_granted": False,
+        "expected_cost": {
+            "provider_calls": 0,
+            "probe_launches": 0,
+            "estimated_cost_usd": "0",
+            "route_class": "offline",
+        },
+        "r6_approval": {
+            "independent": True,
+            "status": "held_independent_review_required",
+            "granted_by_preview": False,
+        },
+    }
+    if core_activation is not None:
+        base["core_activation"] = {
+            "effective_mode": core_activation.get("effective_mode"),
+            "status": core_activation.get("status"),
+            "reason_code": core_activation.get("reason_code"),
+            "capability_digest": core_activation.get("capability_digest"),
+        }
+    try:
+        selection, _candidates, _source_digests, _staged, oracle, plan = prepare_retry_impact(
+            subject, subject_sha, max_checks, knowledge
+        )
+    except _Hold as exc:
+        record_runtime_event(
+            "planning",
+            boundary="qasensei_v2.architecture.retry_impact.preview_retry_impact",
+            subject_sha256=subject_sha,
+            details={"status": "hold", "reason": str(exc)},
+        )
+        return {**base, "status": "hold", "reason": str(exc)}
+    except (QAError, ValueError, TypeError, OSError):
+        record_runtime_event(
+            "planning",
+            boundary="qasensei_v2.architecture.retry_impact.preview_retry_impact",
+            subject_sha256=subject_sha,
+            details={"status": "hold", "reason": "invalid_or_unavailable_pinned_input"},
+        )
+        return {**base, "status": "hold", "reason": "invalid_or_unavailable_pinned_input"}
+
+    oracle_sha = sha256_bytes(canon(oracle))
+    plan_sha = sha256_bytes(canon(plan))
+    record_runtime_event(
+        "planning",
+        boundary="qasensei_v2.architecture.retry_impact.preview_retry_impact",
+        operation_id=plan.get("operation_id"),
+        subject_sha256=subject_sha,
+        details={
+            "status": "ready",
+            "selected_test_ids": selection["selected"],
+            "missing_required_knowledge_edges": selection["missing_required_knowledge_edges"],
+        },
+    )
+    return {
+        **base,
+        "status": "ready",
+        "reason": None,
+        "selection": selection,
+        "selected_test_ids": list(selection["selected"]),
+        "omitted_test_ids": dict(selection["omitted"]),
+        "impacted_components": list(selection["impacted_components"]),
+        "missing_coverage": {
+            "unmapped_dependencies": selection["unmapped_dependencies"],
+            "missing_required_knowledge_edges": selection["missing_required_knowledge_edges"],
+        },
+        "selection_sha256": oracle["selection_sha256"],
+        "frozen_oracle_sha256": oracle_sha,
+        "native_plan_sha256": plan_sha,
+        "knowledge_sha256": oracle["knowledge_sha256"],
+        "knowledge_grant_sha256": oracle["knowledge_grant_sha256"],
+    }
+
+
 def run_retry_impact(subject, subject_sha, *, max_checks=5, knowledge=None):
     """Run an explicitly pinned client-owner pilot through the native installed profile."""
     return _run_prepared_impact(subject, subject_sha, max_checks=max_checks, knowledge=knowledge)

@@ -77,9 +77,13 @@ def _extract_format_values(args):
 
 
 def is_v2_invocation(argv):
-    """Return True if argv targets any QA-Sensei v2 command or --format-routed command."""
+    """Return True if argv targets any QA-Sensei v2 command or --format/--core-routed command."""
     if not argv:
         return False
+    from .core_activation import has_core_flags
+
+    if has_core_flags(argv):
+        return True
     cmd = argv[0]
     rest = argv[1:]
     if cmd == "capabilities":
@@ -1072,6 +1076,60 @@ def _cmd_workflow_explain(rest):
     return 0
 
 
+def _cmd_workflow_explain_from_plan_args(rest, activation):
+    """Non-executing preview for `plan-workflow --core-mode preview`: 0 model calls, 0 writes."""
+    parser = _V2Parser(prog="qa-sensei plan-workflow")
+    _add_planner_route_args(parser)
+    parser.add_argument("--story", default=None)
+    parser.add_argument("--subject", default=None)
+    parser.add_argument("--profiles", default="")
+    parser.add_argument("--workflow", default=None)
+    parser.add_argument("--contracts", default=None)
+    parser.add_argument("--environments", default="")
+    parser.add_argument("--methods", default=None)
+    parser.add_argument("--policy-constraint", action="append", default=[])
+    parser.add_argument("--require-boundary-obligations", action="store_true", default=False)
+    parser.add_argument("--require-landed", action="store_true", default=False)
+    parser.add_argument("--prior-manifest", default=None)
+    parser.add_argument("--stage-dir", default=None)
+    parser.add_argument("--resume", action="store_true", default=False)
+    parser.add_argument("--sensei-dir", default=None)
+    parser.add_argument("--workspace-run-namespace", default=None)
+    parser.add_argument("--request-id", default="req-workflow-1")
+    parser.add_argument("--operation-id", default="op-workflow-1")
+    parser.add_argument("--out-dir", default=None)
+    args = parser.parse_args(rest)
+
+    from .planner.workflow import explain_workflow_recipe, load_workflow_overlay
+
+    overlay = overlay_dir = overlay_sha = None
+    if args.workflow:
+        overlay, overlay_dir, overlay_sha = load_workflow_overlay(args.workflow)
+    planner_cfg, route_kwargs = _planner_route_inputs(args)
+    profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
+    plan = explain_workflow_recipe(
+        overlay=overlay,
+        overlay_dir=overlay_dir,
+        overlay_sha256=overlay_sha,
+        planner_config=planner_cfg,
+        **route_kwargs,
+        qualified_profiles=profiles,
+    )
+    emit({
+        **plan,
+        "mode": "preview",
+        "effects_occurred": False,
+        "authorization_granted": False,
+        "core_activation": {
+            "effective_mode": activation["effective_mode"],
+            "status": activation["status"],
+            "reason_code": activation["reason_code"],
+            "capability_digest": activation.get("capability_digest"),
+        },
+    })
+    return 0
+
+
 def _cmd_plan_workflow(rest):
     parser = _V2Parser(prog="qa-sensei plan-workflow")
     _add_planner_route_args(parser)
@@ -1455,6 +1513,35 @@ def _dispatch_v2(argv):
     try:
         if not argv:
             raise QAError("missing command", code="invalid_arguments")
+        from .core_activation import (
+            extract_core_flags,
+            format_qa_explanation_human,
+            has_core_flags,
+            is_standalone_noop,
+            resolve_qa_activation,
+        )
+
+        core_inv = None
+        if has_core_flags(argv):
+            core_inv, argv = extract_core_flags(argv)
+            if core_inv.core_explain:
+                doc = resolve_qa_activation(core_inv)
+                record_runtime_event(
+                    "planning",
+                    boundary="qasensei_v2.cli._dispatch_v2",
+                    details={"command": "core-explain", "effective_mode": doc.get("effective_mode"),
+                             "status": doc.get("status")},
+                )
+                if core_inv.as_json:
+                    emit(doc)
+                else:
+                    human = format_qa_explanation_human(doc).encode("utf-8")
+                    if current_privacy() is not None:
+                        screen_artifact("cli-stdout", human, text=True)
+                    write_all(sys.stdout.fileno(), human)
+                return int(doc["exit_code"])
+            if not argv:
+                raise QAError("missing command", code="invalid_arguments")
         cmd = argv[0]
         rest = argv[1:]
         if current_privacy() is not None and cmd not in _PRIVACY_COMMANDS:
@@ -1470,7 +1557,17 @@ def _dispatch_v2(argv):
             record_runtime_event("file_inspection", boundary="qasensei_v2.cli._dispatch_v2", details={"command": cmd})
         if cmd == "architecture":
             from .architecture.cmd import dispatch
-            return dispatch(rest, _V2Parser)
+            return dispatch(rest, _V2Parser, core_invocation=core_inv)
+        if core_inv is not None and not is_standalone_noop(core_inv):
+            activation = resolve_qa_activation(core_inv)
+            if activation["status"] != "ready":
+                emit(activation)
+                return int(activation["exit_code"])
+            if activation["effective_mode"] == "preview":
+                if cmd == "plan-workflow":
+                    return _cmd_workflow_explain_from_plan_args(rest, activation)
+                emit(activation)
+                return 0
         if cmd == "capabilities":
             return _cmd_capabilities(rest)
         if cmd == "schema":
