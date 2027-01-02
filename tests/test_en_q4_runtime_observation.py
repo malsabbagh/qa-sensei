@@ -190,7 +190,8 @@ class RuntimeObservationENQ4Tests(unittest.TestCase):
                 )
             obs = box["observation"]
             self.assertGreater(obs["effects"]["dispatches"], 0)
-            self.assertGreater(obs["effects"]["charges"], 2)
+            # Exact 1:1 charge count for each planner dispatch plus 2 synthetic controls (no double-counting).
+            self.assertEqual(obs["effects"]["charges"], obs["effects"]["dispatches"] + 2)
             self.assertGreater(obs["effects"]["writes"], 0)
             # Measured, estimated, and unavailable spend reported separately; cost stays None (unknown).
             self.assertGreater(obs["spend"]["measured_units"]["input"], 0)

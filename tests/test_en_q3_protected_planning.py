@@ -48,6 +48,8 @@ from test_sensei_core_4 import GRANT, agree, plan_response, receipts
 REPO_ROOT = Path(__file__).resolve().parents[1]
 R6_DIR = REPO_ROOT / "fixtures" / "architecture" / "retry-amplification"
 R6_HISTORICAL_PROBE_SHA = "b93c2d10bb305a2c222d902371c7f9ec7b9fece942850b555451eff8d8e938d0"
+R6_MAPPING_SHA256 = "8aca7357a56f00003463866f1b5218ec26f95ad155d120c1e09aadd17a7d61c2"
+R6_APPROVAL_SHA256 = "427beb9f1551fa5183679b832e83900b0c90c315f2917d39493c173dba1d1f34"
 
 
 def _loopback_ollama_server(response_fn):
@@ -400,6 +402,25 @@ class ProtectedPlanningENQ3Tests(unittest.TestCase):
             self.assertEqual(refused.exception.code, "route_boundary_hold")
             self.assertEqual(sent, [])
 
+            # Path-scoped allowed_destinations rejects sibling paths on the exact same origin.
+            sibling_dir = root / "sibling-path-sink"
+            with http_sink(plan_response()) as sib_sent:
+                with protected_planning_task(
+                    task_id="en-q3-sibling-path",
+                    session=OfflineSession("[SIB]"),
+                    require_clean=verify_clean,
+                    authorize=lambda *_: True,
+                    privacy_binding_sha256=BINDING,
+                    resolve_route=agree,
+                    grant_sha256=GRANT,
+                    out_dir=sibling_dir,
+                    policy=POLICY,
+                    allowed_destinations=("http://127.0.0.1:11434/api/other",),
+                ):
+                    with self.assertRaises(PrivacyRefusal):
+                        run_workflow(sibling_dir, None)
+            self.assertEqual(sib_sent, [])
+
             # Custom transport refused under protected task.
             custom_dir = root / "custom-transport"
             with protected_planning_task(
@@ -559,16 +580,15 @@ class ProtectedPlanningENQ3Tests(unittest.TestCase):
             self.assertEqual(rejected["observations"], [])
 
     def test_ac5_r6_unchanged_mismatched_byte_refusal_and_standalone_qa_control(self):
-        # 1. R6 mapping.json and approval.json remain untouched with historical probe pin intact.
-        mapping = json.loads((R6_DIR / "mapping.json").read_bytes())
-        approval = json.loads((R6_DIR / "approval.json").read_bytes())
+        # 1. R6 mapping.json and approval.json retain exact pinned bytes with historical probe pin intact.
+        mapping_raw = (R6_DIR / "mapping.json").read_bytes()
+        approval_raw = (R6_DIR / "approval.json").read_bytes()
+        self.assertEqual(sha256_bytes(mapping_raw), R6_MAPPING_SHA256)
+        self.assertEqual(sha256_bytes(approval_raw), R6_APPROVAL_SHA256)
+        mapping = json.loads(mapping_raw)
+        approval = json.loads(approval_raw)
         self.assertEqual(mapping["mappings"][0]["probe_wheel_sha256"], R6_HISTORICAL_PROBE_SHA)
         self.assertEqual(approval["decision"], "approved")
-        diff = subprocess.run(
-            ["git", "status", "--porcelain", "--", str(R6_DIR / "mapping.json"), str(R6_DIR / "approval.json")],
-            cwd=REPO_ROOT, capture_output=True, text=True, check=True,
-        )
-        self.assertEqual(diff.stdout.strip(), "")
 
         # 2. Mismatched probe wheel bytes refuse BEFORE launching any probe subprocess.
         with TemporaryDirectory() as td:

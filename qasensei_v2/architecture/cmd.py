@@ -134,7 +134,9 @@ def _retry_impact(args, *, core_invocation=None):
                     coverage = "incomplete"
             admitted_mode = core_invocation.admitted_mode
             if args.resume and args.checkpoint_dir is not None and admitted_mode is None:
-                intent_file = Path(args.checkpoint_dir) / "retry-dispatch.json"
+                from .retry_checkpoint import _INTENT
+
+                intent_file = Path(args.checkpoint_dir) / _INTENT
                 if intent_file.is_file() and not intent_file.is_symlink():
                     try:
                         saved_intent = loads_strict(read_regular(intent_file))

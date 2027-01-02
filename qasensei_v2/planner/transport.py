@@ -368,7 +368,12 @@ def _default_transport_call(
         from .native_cli import call
 
         qualified_request_options(route)
-        return call(route, messages, **({"before_launch": before_send} if before_send else {}))
+        return call(
+            route,
+            messages,
+            **({"before_launch": before_send} if before_send else {}),
+            _emit_observer=(before_send is None),
+        )
 
     url, body = _http_payload(route, messages)
     headers = dict(_HTTP_HEADERS)
@@ -810,6 +815,7 @@ def call_stage_model(
             admitted["timeout_seconds"] = min(remaining, effective["timeout_seconds"])
             dispatched = False
             http_acknowledged = False
+            charge_recorded = False
 
             def record_send():
                 nonlocal dispatched, calls, repairs
@@ -852,25 +858,28 @@ def call_stage_model(
                 http_acknowledged = True
 
             def finish_dispatch(outcome, usage=None):
+                nonlocal charge_recorded
                 rec = usage_record(
                     subject=subject, operation=operation_id, stage=stage, attempt=attempt_id,
                     request=request_id, route=route, usage=usage, outcome=outcome,
                 )
                 transport_fn.finish(rec)
-                record_runtime_event(
-                    "charge",
-                    boundary="qasensei_v2.planner.transport.call_stage_model",
-                    operation_id=operation_id,
-                    subject_sha256=normalized_sha(subject),
-                    stage=stage,
-                    details={
-                        "attempt_id": attempt_id,
-                        "outcome": rec["outcome"],
-                        "unit_basis": rec["unit_basis"],
-                        "units": rec["units"],
-                        "estimated_cost_usd": None,
-                    },
-                )
+                if not charge_recorded:
+                    charge_recorded = True
+                    record_runtime_event(
+                        "charge",
+                        boundary="qasensei_v2.planner.transport.call_stage_model",
+                        operation_id=operation_id,
+                        subject_sha256=normalized_sha(subject),
+                        stage=stage,
+                        details={
+                            "attempt_id": attempt_id,
+                            "outcome": rec["outcome"],
+                            "unit_basis": rec["unit_basis"],
+                            "units": rec["units"],
+                            "estimated_cost_usd": None,
+                        },
+                    )
 
             try:
                 if selected is not None:
@@ -932,7 +941,8 @@ def call_stage_model(
                 # The transport returned an observation. Stage validation below
                 # decides usability independently of delivery and usage.
                 finish_dispatch("acknowledged", call_usage)
-            else:
+            if not charge_recorded:
+                charge_recorded = True
                 rec = usage_record(
                     subject=subject, operation=operation_id, stage=stage, attempt=attempt_id,
                     request=request_id, route=route, usage=call_usage, outcome="acknowledged",

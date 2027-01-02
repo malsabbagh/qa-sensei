@@ -207,13 +207,20 @@ def protected_planning_task(
     bound_out = raw_out.parent.resolve() / raw_out.name
 
     allowed_norm: frozenset[str] | None = None
-    allowed_origins: frozenset[str] | None = None
+    allowed_origin_only: frozenset[str] | None = None
+    allowed_origins_for_route: frozenset[str] | None = None
     if allowed_destinations is not None:
         norm = {_normalize_destination(item) for item in allowed_destinations}
         if not norm:
             raise QAError("allowed_destinations cannot be empty when specified", code="route_boundary_hold")
         allowed_norm = frozenset(norm)
-        allowed_origins = frozenset(
+        # Origin-only entries (no path) permit any path on that origin; path-scoped
+        # entries (e.g. http://127.0.0.1:11434/api/chat) permit only that exact path
+        # at HTTP send while permitting their origin during route-compatibility checks.
+        allowed_origin_only = frozenset(
+            item for item in norm if not urlsplit(item).path
+        )
+        allowed_origins_for_route = frozenset(
             f"{urlsplit(item).scheme}://{urlsplit(item).netloc}" for item in norm
         )
 
@@ -224,8 +231,8 @@ def protected_planning_task(
         parsed = urlsplit(norm)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         if origin_only:
-            return origin in (allowed_origins or frozenset())
-        return norm in allowed_norm or origin in allowed_norm
+            return origin in (allowed_origins_for_route or frozenset())
+        return norm in allowed_norm or origin in (allowed_origin_only or frozenset())
 
     def scoped_authorize(kind: str, destination: str) -> bool:
         if destination != "qa-shared-artifact" and not _dest_allowed(destination):

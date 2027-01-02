@@ -1100,7 +1100,12 @@ def _cmd_workflow_explain_from_plan_args(rest, activation):
     parser.add_argument("--out-dir", default=None)
     args = parser.parse_args(rest)
 
+    from .planner.protected_host import current_protected_task
     from .planner.workflow import explain_workflow_recipe, load_workflow_overlay
+
+    protected = current_protected_task()
+    if protected is not None:
+        protected.verify_out_dir(args.out_dir)
 
     overlay = overlay_dir = overlay_sha = None
     if args.workflow:
@@ -1546,6 +1551,8 @@ def _dispatch_v2(argv):
         rest = argv[1:]
         if current_privacy() is not None and cmd not in _PRIVACY_COMMANDS:
             raise PrivacyRefusal("QA command has no verified shared-output boundary")
+        # Offline architecture commands are intentionally excluded from _ROUTE_BOUNDARY_COMMANDS
+        # so route resolution can never be treated as test or R6 probe authority.
         if current_route_boundary() is not None and cmd not in _ROUTE_BOUNDARY_COMMANDS:
             raise QAError(
                 f"QA command '{cmd}' is not a supported routed planning workflow",

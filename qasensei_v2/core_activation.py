@@ -137,7 +137,7 @@ def extract_core_flags(argv: list[str] | tuple[str, ...]) -> tuple[CoreInvocatio
                 raise QAError("duplicate --core-mode flag", code="invalid_arguments")
             seen_mode = True
             if tok == "--core-mode":
-                if i + 1 >= len(tokens):
+                if i + 1 >= len(tokens) or tokens[i + 1].startswith("--"):
                     raise QAError("--core-mode requires standalone|preview|enabled", code="invalid_arguments")
                 mode = tokens[i + 1]
                 i += 2
@@ -408,7 +408,9 @@ def resolve_qa_activation(invocation: CoreInvocation) -> dict[str, Any]:
     """
     wf = invocation.workflow or "retry-impact"
     spec = QA_WORKFLOW_SPECS.get(wf, {"route_class": "offline", "capabilities": ()})
-    route_class = invocation.route_class or spec["route_class"]
+    route_class = invocation.route_class or (
+        "offline" if wf == "plan-workflow" and invocation.core_mode == "preview" else spec["route_class"]
+    )
     req_caps = (
         tuple(invocation.required_capabilities)
         if invocation.required_capabilities is not None
@@ -579,36 +581,36 @@ def format_qa_explanation_human(doc: dict[str, Any]) -> str:
                 + f"r6_approval_status: {doc.get('r6_approval_status', R6_APPROVAL_STATUS)}\n"
             )
 
-    compat = doc["adapter_compatibility"]
-    limits = doc["effective_limits"]
+    compat = doc.get("adapter_compatibility") or {}
+    limits = doc.get("effective_limits") or {}
     lines = [
-        f"schema: {doc['schema']}",
-        f"product: {doc['product']}",
-        f"workflow: {doc['workflow']}",
-        f"route_class: {doc['route_class']}",
-        f"mode: requested={doc['requested_mode']} effective={doc['effective_mode']}",
-        f"core_version: {doc['core_version'] or 'none'}",
-        f"capability_digest: {doc['capability_digest'] or 'none'}",
+        f"schema: {doc.get('schema', DIAGNOSTIC_SCHEMA)}",
+        f"product: {doc.get('product', PRODUCT_ID)}",
+        f"workflow: {doc.get('workflow', 'unknown')}",
+        f"route_class: {doc.get('route_class', 'offline')}",
+        f"mode: requested={doc.get('requested_mode', 'standalone')} effective={doc.get('effective_mode', 'standalone')}",
+        f"core_version: {doc.get('core_version') or 'none'}",
+        f"capability_digest: {doc.get('capability_digest') or 'none'}",
         (
             "adapter_compatibility: "
-            f"status={compat['status']} adapter={compat['adapter_kind']} "
-            f"hooks_verified={str(compat['hooks_verified']).lower()} reason={compat['reason_code']}"
+            f"status={compat.get('status', 'unknown')} adapter={compat.get('adapter_kind', 'absent')} "
+            f"hooks_verified={str(bool(compat.get('hooks_verified', False))).lower()} reason={compat.get('reason_code', 'ok')}"
         ),
-        f"qualification_scope: {doc['qualification_scope']}",
-        f"status: {doc['status']}",
-        f"reason_code: {doc['reason_code']}",
-        f"exit_code: {doc['exit_code']}",
-        f"coverage: {doc['coverage']}",
-        f"cache_decision: {doc['cache_decision']}",
-        f"budget_state: {doc['budget_state']}",
+        f"qualification_scope: {doc.get('qualification_scope', 'offline_only')}",
+        f"status: {doc.get('status', 'hold')}",
+        f"reason_code: {doc.get('reason_code', 'unknown')}",
+        f"exit_code: {doc.get('exit_code', 1)}",
+        f"coverage: {doc.get('coverage', 'unknown')}",
+        f"cache_decision: {doc.get('cache_decision', 'none')}",
+        f"budget_state: {doc.get('budget_state', 'zero')}",
         (
             "limits: "
-            f"allow_network={str(limits['allow_network']).lower()} "
-            f"budget_units={limits['budget_units']} "
-            f"privacy={limits['privacy']} "
-            f"read_roots={limits['read_roots_count']} "
-            f"routes={','.join(limits['allowed_routes']) or 'none'} "
-            f"cache_enabled={str(limits['cache_enabled']).lower()}"
+            f"allow_network={str(bool(limits.get('allow_network', False))).lower()} "
+            f"budget_units={limits.get('budget_units', 0)} "
+            f"privacy={limits.get('privacy', 'standard')} "
+            f"read_roots={limits.get('read_roots_count', 0)} "
+            f"routes={','.join(limits.get('allowed_routes') or []) or 'none'} "
+            f"cache_enabled={str(bool(limits.get('cache_enabled', False))).lower()}"
         ),
     ]
     if doc.get("affected_field"):
@@ -628,10 +630,10 @@ def format_qa_explanation_human(doc: dict[str, Any]) -> str:
         + (", ".join(f"{k}={v[:12]}" for k, v in sorted(fps.items())) if fps else "none")
     )
     lines.extend([
-        f"next_action: {doc['next_action']}",
-        f"authorization_granted: {str(doc['authorization_granted']).lower()}",
-        f"effects_occurred: {str(doc['effects_occurred']).lower()}",
-        f"r6_approval_independent: {str(doc.get('r6_approval_independent', True)).lower()}",
+        f"next_action: {doc.get('next_action', '')}",
+        f"authorization_granted: {str(bool(doc.get('authorization_granted', False))).lower()}",
+        f"effects_occurred: {str(bool(doc.get('effects_occurred', False))).lower()}",
+        f"r6_approval_independent: {str(bool(doc.get('r6_approval_independent', True))).lower()}",
         f"r6_approval_status: {doc.get('r6_approval_status', R6_APPROVAL_STATUS)}",
     ])
     return "\n".join(lines) + "\n"

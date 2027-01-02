@@ -33,6 +33,8 @@ from test_sensei_core_2 import candidate, knowledge
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 R6_DIR = REPO_ROOT / "fixtures" / "architecture" / "retry-amplification"
+R6_MAPPING_SHA256 = "8aca7357a56f00003463866f1b5218ec26f95ad155d120c1e09aadd17a7d61c2"
+R6_APPROVAL_SHA256 = "427beb9f1551fa5183679b832e83900b0c90c315f2917d39493c173dba1d1f34"
 
 
 def _core_available() -> bool:
@@ -622,12 +624,98 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
             self.assertIn(dg.returncode, (1, 2))
             self.assertEqual(dg_box["observation"]["effects"]["tests"], 0)
 
-            # R6 mapping and approval remain untouched throughout all 8 activation cases.
-            diff = subprocess.run(
-                ["git", "status", "--porcelain", "--", str(R6_DIR / "mapping.json"), str(R6_DIR / "approval.json")],
-                cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+            # R6 mapping and approval retain exact pinned bytes throughout all 8 activation cases.
+            self.assertEqual(sha256_bytes((R6_DIR / "mapping.json").read_bytes()), R6_MAPPING_SHA256)
+            self.assertEqual(sha256_bytes((R6_DIR / "approval.json").read_bytes()), R6_APPROVAL_SHA256)
+            # Admitted-downgrade check uses retry_checkpoint._INTENT constant directly.
+            self.assertEqual(retry_checkpoint._INTENT, "retry-dispatch.json")
+
+    def test_en_q1_plan_workflow_preview_out_dir_verification_and_parity(self):
+        from qasensei_v2.planner import protected_planning_task
+        from test_sensei_core_3 import BINDING, POLICY, OfflineSession, verify_clean
+        from test_sensei_core_4 import GRANT, agree
+
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            bound_dir = root / "bound-out"
+            other_dir = root / "other-out"
+
+            # 1. CLI parity between `plan-workflow --core-mode preview` and `workflow-explain` (0 writes).
+            prev_proc = _run_qa_subprocess(
+                [
+                    "plan-workflow", "--core-mode", "preview",
+                    "--profiles", "installed-package/1",
+                    "--out-dir", str(bound_dir),
+                ],
+                fake_compatible_core=True,
             )
-            self.assertEqual(diff.stdout.strip(), "")
+            expl_proc = _run_qa_subprocess(
+                ["workflow-explain", "--profiles", "installed-package/1"],
+                block_core=True,
+            )
+            self.assertEqual(prev_proc.returncode, 0, prev_proc.stdout + prev_proc.stderr)
+            self.assertEqual(expl_proc.returncode, 0, expl_proc.stdout + expl_proc.stderr)
+            prev_doc = json.loads(prev_proc.stdout)
+            expl_doc = json.loads(expl_proc.stdout)
+            self.assertEqual(prev_doc["mode"], "preview")
+            self.assertEqual(prev_doc["model_calls_dispatched"], 0)
+            self.assertFalse(prev_doc["effects_occurred"])
+            self.assertFalse(prev_doc["authorization_granted"])
+            self.assertEqual(prev_doc["effective_recipe_sha256"], expl_doc["effective_recipe_sha256"])
+            self.assertEqual(prev_doc["stages"], expl_doc["stages"])
+            self.assertFalse(bound_dir.exists())
+
+            # 2. Under protected_planning_task, mismatched --out-dir is refused even in preview mode!
+            from qasensei_v2.cli import dispatch_v2
+
+            ready_activation = {
+                "schema": "sensei.activation-explain/1",
+                "product": "qa-sensei",
+                "workflow": "plan-workflow",
+                "route_class": "api",
+                "requested_mode": "preview",
+                "effective_mode": "preview",
+                "status": "ready",
+                "reason_code": "preview_ready",
+                "exit_code": 0,
+                "capability_digest": CORE_CAPABILITY_DIGEST,
+                "authorization_granted": False,
+                "effects_occurred": False,
+            }
+            with (
+                protected_planning_task(
+                    task_id="preview-out-dir-check",
+                    session=OfflineSession("[P]"),
+                    require_clean=verify_clean,
+                    authorize=lambda *_: True,
+                    privacy_binding_sha256=BINDING,
+                    resolve_route=agree,
+                    grant_sha256=GRANT,
+                    out_dir=bound_dir,
+                    policy=POLICY,
+                ),
+                patch("qasensei_v2.core_activation.resolve_qa_activation", return_value=ready_activation),
+                patch("qasensei_v2.cli.write_all") as out_mock,
+            ):
+                bad_code = dispatch_v2([
+                    "plan-workflow", "--core-mode", "preview",
+                    "--profiles", "installed-package/1",
+                    "--out-dir", str(other_dir),
+                ])
+                self.assertEqual(bad_code, 2)
+                self.assertFalse(other_dir.exists())
+
+                out_mock.reset_mock()
+                ok_code = dispatch_v2([
+                    "plan-workflow", "--core-mode", "preview",
+                    "--profiles", "installed-package/1",
+                    "--out-dir", str(bound_dir),
+                ])
+                self.assertEqual(ok_code, 0)
+                self.assertFalse(bound_dir.exists())
+                emitted = json.loads(out_mock.call_args.args[1])
+                self.assertEqual(emitted["mode"], "preview")
+                self.assertEqual(emitted["model_calls_dispatched"], 0)
 
 
 if __name__ == "__main__":
