@@ -65,3 +65,4 @@ include tests/test_sensei_core_1.py
 include tests/test_sensei_core_2.py
 include tests/test_sensei_core_4.py
 include tests/test_sensei_core_5.py
+include tests/qualify_sensei_core_q5.py tests/test_qualify_sensei_core_q5.py

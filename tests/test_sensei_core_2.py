@@ -338,3 +338,251 @@ class RetryImpactTests(unittest.TestCase):
         self.assertEqual(result["selection"]["unmapped_dependencies"], 1)
         self.assertEqual(result["selection"]["selected"], ["RetryBound", "FinalError", "SuccessfulCall", "NonRetryable"])
         self.assertEqual(result["selection"]["omitted"], {"RetryRecovery": "check_budget"})
+
+    def _static_layer_source(self, role, attempts):
+        if role == "gateway":
+            if attempts == 1:
+                return b"from retry_service import service_invoke\n\n\ndef gateway_invoke():\n    return service_invoke()\n"
+            return (
+                "from retry_service import service_invoke\n\n"
+                f"ATTEMPT_LIMIT = {attempts}\n\n\n"
+                "def gateway_invoke():\n"
+                "    for _ in range(ATTEMPT_LIMIT):\n"
+                "        try:\n"
+                "            return service_invoke()\n"
+                "        except TimeoutError:\n"
+                "            pass\n"
+                '    raise TimeoutError("gateway attempts exhausted")\n'
+            ).encode()
+        if role == "service":
+            if attempts == 1:
+                return b"from retry_client import client_invoke\n\n\ndef service_invoke():\n    return client_invoke()\n"
+            return (
+                "from retry_client import client_invoke\n\n"
+                f"ATTEMPT_LIMIT = {attempts}\n\n\n"
+                "def service_invoke():\n"
+                "    for _ in range(ATTEMPT_LIMIT):\n"
+                "        try:\n"
+                "            return client_invoke()\n"
+                "        except TimeoutError:\n"
+                "            pass\n"
+                '    raise TimeoutError("service attempts exhausted")\n'
+            ).encode()
+        return (
+            f"ATTEMPT_LIMIT = {attempts}\n"
+            "FAIL_TERMINAL = True\n\n\n"
+            "def client_invoke():\n"
+            "    for _ in range(ATTEMPT_LIMIT):\n"
+            "        try:\n"
+            "            return transport()\n"
+            "        except TimeoutError:\n"
+            "            pass\n"
+            '    raise TimeoutError("client attempts exhausted")\n\n\n'
+            "def transport():\n"
+            "    if FAIL_TERMINAL:\n"
+            '        raise TimeoutError("terminal failure")\n'
+            '    return "ok"\n'
+        ).encode()
+
+    def _static_candidate(self, work, attempts, *, mix_callback_client=False):
+        work.mkdir()
+        runtime = {}
+        all_wheels = {}
+        for role, count in zip(("gateway", "service", "client"), attempts, strict=True):
+            module = "retry_" + role
+            name = "retry-" + role
+            root = work / role
+            source = layer(count) if (mix_callback_client and role == "client") else self._static_layer_source(role, count)
+            pin = checkout(root, {module + ".py": source})
+            wheel = work / (module + "-1.0-py3-none-any.whl")
+            write_wheel(wheel, name, module, source)
+            wheel_sha = sha256_bytes(wheel.read_bytes())
+            all_wheels[name] = wheel_sha
+            candidate_pin = verify_source_candidate(str(root), pin["commit"], pin["commit"])
+            receipt = {
+                "schema": "sensei.code.build-receipt/1.0", "repository": role, "base_commit": pin["commit"],
+                "commit": pin["commit"], "tree": pin["tree"], "diff_sha256": candidate_pin["diff_sha256"],
+                "output_sha256": wheel_sha, "recipe_sha256": normalized_sha("synthetic-wheel-writer"),
+                "materials_sha256": normalized_sha({"repo_id": role, "commit": pin["commit"], "tree": pin["tree"]}),
+                "builder_id": "synthetic-builder", "builder_profile": "local-synthetic", "producer": "qa-fixture",
+                "stage": "pre_merge", "operation_id": "synthetic-static-" + role, "output_kind": "wheel",
+                "platform": "py3-none-any", "digest_scope": "wheel_archive", "digest_algorithm": "sha256",
+            }
+            runtime[role] = {"repo": role, "root": str(root), "wheel": str(wheel),
+                             "commit": pin["commit"], "tree": pin["tree"], "receipt": receipt}
+        probe_name = "qa-retry-impact-probe"
+        probe = work / "qa_retry_impact_probe-1.0-py3-none-any.whl"
+        probe_source = files("qasensei_v2.architecture").joinpath("retry_probe.py").read_bytes()
+        write_wheel(probe, probe_name, "qa_retry_impact_probe", probe_source, probe=True)
+        all_wheels[probe_name] = sha256_bytes(probe.read_bytes())
+        lock = work / "requirements.lock"
+        lock.write_text("".join(f"{name}==1.0 --hash=sha256:{digest}\n" for name, digest in sorted(all_wheels.items())))
+        return {"schema": "sensei.qa.client-retry-subject/1.0", "policy_digest": normalized_sha(CLIENT_RETRY_POLICY),
+                "runtime": runtime, "probe": {"path": str(probe), "sha256": all_wheels[probe_name]},
+                "lock": {"path": str(lock), "sha256": sha256_bytes(lock.read_bytes())}, "changed": ["service"]}
+
+    def test_static_chain_candidate_counts_leaf_calls_preserves_error_and_success(self):
+        cases = (
+            ("static-27", (3, 3, 3), 27, {"gateway": 3, "service": 9, "client": 27}, "failed", "failed"),
+            ("static-9-gw", (3, 1, 3), 9, {"gateway": 3, "service": 3, "client": 9}, "failed", "failed"),
+            ("static-9-svc", (1, 3, 3), 9, {"gateway": 1, "service": 3, "client": 9}, "failed", "failed"),
+            ("static-3-client", (1, 1, 3), 3, {"gateway": 1, "service": 1, "client": 3}, "passed", "passed"),
+            ("static-3-wrong-owner", (3, 1, 1), 3, {"gateway": 3, "service": 3, "client": 3}, "failed", "failed"),
+        )
+        for name, attempts, expected_count, expected_edges, expected_status, expected_owner in cases:
+            with self.subTest(name=name):
+                subject = self._static_candidate(self.work / name, attempts)
+                result = self.run_pilot(subject, max_checks=3)
+                self.assertEqual(result["status"], expected_status, result)
+                self.assertEqual(result["runtime_owner"], expected_owner, result)
+                self.assertEqual(result["runtime_jitter"], "unverified", result)
+                self.assertEqual(result["limitations"], ["jitter_unverified"])
+                bound, error, success = result["observations"]
+                self.assertEqual(bound["check_id"], "RetryBound")
+                self.assertEqual(bound["attempts"], expected_count)
+                self.assertEqual(bound["layer_calls"], expected_edges)
+                self.assertEqual(error["check_id"], "FinalError")
+                self.assertEqual(error["status"], "passed")
+                self.assertTrue(error["error_preserved"])
+                self.assertEqual(success["check_id"], "SuccessfulCall")
+                self.assertEqual(success["status"], "passed")
+                self.assertTrue(success["success_preserved"])
+                self.assertEqual(success["attempts"], 1)
+
+    def test_static_chain_jitter_stays_unverified_and_mixed_contract_holds(self):
+        subject = self._static_candidate(self.work / "static-jitter", (1, 1, 3))
+        result = self.run_pilot(subject, max_checks=6)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["runtime_jitter"], "incomplete")
+        self.assertIn("jitter_unverified", result["limitations"])
+        self.assertEqual(result["observations"][-1], {
+            "check_id": "RetryJitter", "required": False, "status": "incomplete",
+        })
+
+        mixed = self._static_candidate(self.work / "mixed-contract", (1, 1, 3), mix_callback_client=True)
+        held = self.run_pilot(mixed, max_checks=3)
+        self.assertEqual(held["status"], "incomplete", held)
+        self.assertEqual(held["reason"], "missing_required_observation")
+
+    def test_static_chain_safety_cap_and_unsupported_checks_exit_cleanly(self):
+        from qasensei_v2.architecture import retry_probe
+
+        # Runaway static chain (>128 transport calls) must fail closed as incomplete with exit 2,
+        # never emitting a misleading default trace.
+        runaway = self._static_candidate(self.work / "static-runaway", (6, 6, 4))
+        exits = []
+
+        def record_receipt(bundle, spec, receipt):
+            exits.append((spec["id"], receipt["exit_code"],
+                          (bundle / receipt["stdout"]["path"]).stat().st_size,
+                          (bundle / receipt["stderr"]["path"]).stat().st_size))
+            return _check_receipt(bundle, spec, receipt)
+
+        with patch("qasensei_v2.architecture.retry_impact._check_receipt", side_effect=record_receipt):
+            held = self.run_pilot(runaway, max_checks=3)
+        self.assertEqual(held["status"], "incomplete", held)
+        self.assertEqual(held["reason"], "missing_required_observation")
+        self.assertIn(("RetryBound", 2, 0, 0), exits)
+        self.assertIn(("FinalError", 2, 0, 0), exits)
+
+        # Unsupported static checks (NonRetryable, RetryRecovery) must return exit 2 cleanly,
+        # never raising TypeError on None trace.
+        subject = self._static_candidate(self.work / "static-unsupported", (1, 1, 3))
+        unsupported_exits = []
+
+        def record_unsupported(bundle, spec, receipt):
+            if spec["id"] in ("NonRetryable", "RetryRecovery"):
+                unsupported_exits.append((spec["id"], receipt["exit_code"],
+                                          (bundle / receipt["stdout"]["path"]).stat().st_size,
+                                          (bundle / receipt["stderr"]["path"]).stat().st_size))
+            return _check_receipt(bundle, spec, receipt)
+
+        with patch("qasensei_v2.architecture.retry_impact._check_receipt", side_effect=record_unsupported):
+            result = self.run_pilot(subject, max_checks=5)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(sorted(unsupported_exits), [("NonRetryable", 2, 0, 0), ("RetryRecovery", 2, 0, 0)])
+        self.assertIsNone(retry_probe._exercise_static((None, None, None), "NonRetryable"))
+        self.assertIsNone(retry_probe._exercise_static((None, None, None), "RetryRecovery"))
+
+    def test_static_chain_safety_cap_and_run_probe_direct_in_process(self):
+        import sys
+        import types
+        from qasensei_v2.architecture import retry_probe
+
+        # Build an actual in-process (6, 6, 4) = 144-call static chain from _static_layer_source
+        # and verify _exercise_static disables profiling via sys.setprofile(None) without raising
+        # inside the profile callback, returns None cleanly, and restores sys.getprofile().
+        prefix = Path(sys.prefix).resolve()
+        fake_paths = {}
+        raw_sources = {}
+        loaded = {}
+        for role, count in (("client", 4), ("service", 6), ("gateway", 6)):
+            mod_name = f"retry_{role}"
+            raw = self._static_layer_source(role, count)
+            raw_sources[mod_name] = raw
+            mod = types.ModuleType(mod_name)
+            fake_path = prefix / f"synthetic_{mod_name}.py"
+            mod.__file__ = str(fake_path)
+            fake_paths[mod_name] = fake_path
+            loaded[mod_name] = mod
+
+        with patch.dict(sys.modules, loaded):
+            for role in ("client", "service", "gateway"):
+                mod_name = f"retry_{role}"
+                exec(compile(raw_sources[mod_name], str(fake_paths[mod_name]), "exec"), loaded[mod_name].__dict__)
+            modules = (loaded["retry_gateway"], loaded["retry_service"], loaded["retry_client"])
+
+            real_setprofile = sys.setprofile
+            for check_name in ("RetryBound", "FinalError"):
+                callback_exceptions = []
+                setprofile_calls = []
+
+                def observing_setprofile(fn):
+                    setprofile_calls.append(fn)
+                    if fn is None:
+                        real_setprofile(None)
+                        return
+
+                    def wrapped(frame, event, arg):
+                        try:
+                            return fn(frame, event, arg)
+                        except BaseException as exc:
+                            callback_exceptions.append(exc)
+                            raise
+
+                    real_setprofile(wrapped)
+
+                with patch.object(retry_probe.sys, "setprofile", side_effect=observing_setprofile):
+                    self.assertIsNone(retry_probe._exercise_static(modules, check_name))
+                self.assertEqual(callback_exceptions, [])
+                self.assertGreaterEqual(setprofile_calls.count(None), 2)
+                self.assertIsNone(sys.getprofile())
+                self.assertIs(loaded["retry_client"].FAIL_TERMINAL, True)
+
+            # Verify _run_probe returns clean exit code 2 for runaway chain and unsupported checks.
+            digests = [sha256_bytes(raw_sources[f"retry_{r}"]) for r in ("gateway", "service", "client")]
+            by_file = {str(p): raw_sources[name] for name, p in fake_paths.items()}
+
+            class _FakePath:
+                def __init__(self, p):
+                    self._p = Path(p)
+
+                def resolve(self, strict=False):
+                    return self
+
+                def is_relative_to(self, other):
+                    return self._p.is_relative_to(other)
+
+                def read_bytes(self):
+                    return by_file[str(self._p)]
+
+            with patch.object(retry_probe, "Path", _FakePath):
+                self.assertEqual(retry_probe._run_probe(["RetryBound", "3", "req-cap", *digests]), 2)
+                self.assertEqual(retry_probe._run_probe(["FinalError", "3", "req-cap", *digests]), 2)
+                self.assertEqual(retry_probe._run_probe(["NonRetryable", "3", "req-nr", *digests]), 2)
+                self.assertEqual(retry_probe._run_probe(["RetryRecovery", "3", "req-rr", *digests]), 2)
+                self.assertEqual(
+                    retry_probe._run_probe(["RetryJitter", "3", "req-rj", *digests, '{"base_ms":10,"entropy_bound":5,"samples":[0,4]}']),
+                    2,
+                )
+            self.assertIsNone(sys.getprofile())

@@ -62,35 +62,112 @@ def _exercise(invoke, check, *, entropy=None):
             "error_status": error_status, "error_preserved": preserved, "success_preserved": success}
 
 
+def _is_static_chain(modules):
+    gateway, service, client = modules
+    return (
+        callable(getattr(gateway, "gateway_invoke", None))
+        and callable(getattr(service, "service_invoke", None))
+        and callable(getattr(client, "client_invoke", None))
+        and callable(getattr(client, "transport", None))
+        and isinstance(getattr(client, "FAIL_TERMINAL", None), bool)
+    )
+
+
+def _exercise_static(modules, check):
+    if check not in ("RetryBound", "FinalError", "SuccessfulCall"):
+        return None
+    gateway, service, client = modules
+    service_code = service.service_invoke.__code__
+    client_code = client.client_invoke.__code__
+    leaf_code = client.transport.__code__
+    edges = [0, 0, 0]
+    cap_exceeded = False
+
+    def profile(frame, event, _arg):
+        nonlocal cap_exceeded
+        if event != "call":
+            return
+        code = frame.f_code
+        if code is service_code:
+            idx = 0
+        elif code is client_code:
+            idx = 1
+        elif code is leaf_code:
+            idx = 2
+        else:
+            return
+        edges[idx] += 1
+        if edges[idx] > 128:
+            cap_exceeded = True
+            sys.setprofile(None)
+            return
+
+    original_fail = client.FAIL_TERMINAL
+    previous = sys.getprofile()
+    client.FAIL_TERMINAL = check != "SuccessfulCall"
+    error_status, preserved, success = None, False, False
+    sys.setprofile(profile)
+    try:
+        result = gateway.gateway_invoke()
+        success = result == "ok"
+    except TimeoutError as exc:
+        error_status = 503
+        preserved = bool(str(exc))
+    finally:
+        sys.setprofile(previous)
+        client.FAIL_TERMINAL = original_fail
+    if cap_exceeded or any(edge > 128 for edge in edges):
+        return None
+    return {
+        "count": edges[2],
+        "edges": edges,
+        "delays": [[], [], []],
+        "entropy_bounds": [],
+        "error_status": error_status,
+        "error_preserved": preserved,
+        "success_preserved": success,
+    }
+
+
 def _run_probe(args):
     check, limit, request_id, *sources = args
     if len(sources) != (4 if check == "RetryJitter" else 3):
         return 2
-    invoke = []
+    modules = []
     for expected, module_name in zip(sources[:3], ("retry_gateway", "retry_service", "retry_client"), strict=True):
         module = importlib.import_module(module_name)
         path = Path(module.__file__).resolve(strict=True)
         if not path.is_relative_to(sys.prefix) or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             return 2
-        invoke.append(module.invoke)
+        modules.append(module)
 
     jitter = None
-    if check == "RetryJitter":
-        if "randbelow" not in signature(invoke[2]).parameters:
-            return 2
-        config = json.loads(sources[3])
-        jitter = [_exercise(invoke, check, entropy=draw) for draw in config["samples"]]
-        bound = config["entropy_bound"]
-        base = config["base_ms"]
-        passed = all(
-            sample["edges"] == [1, 1, int(limit)] and sample["error_status"] == 503
-            and sample["error_preserved"] and sample["entropy_bounds"] == [bound] * (int(limit) - 1)
-            and sample["delays"] == [[], [], [base + draw] * (int(limit) - 1)]
-            for sample, draw in zip(jitter, config["samples"], strict=True)
-        )
-        trace = jitter[0]
+    passed = False
+    if all(callable(getattr(module, "invoke", None)) for module in modules):
+        invoke = [module.invoke for module in modules]
+        if check == "RetryJitter":
+            if "randbelow" not in signature(invoke[2]).parameters:
+                return 2
+            config = json.loads(sources[3])
+            jitter = [_exercise(invoke, check, entropy=draw) for draw in config["samples"]]
+            bound = config["entropy_bound"]
+            base = config["base_ms"]
+            passed = all(
+                sample["edges"] == [1, 1, int(limit)] and sample["error_status"] == 503
+                and sample["error_preserved"] and sample["entropy_bounds"] == [bound] * (int(limit) - 1)
+                and sample["delays"] == [[], [], [base + draw] * (int(limit) - 1)]
+                for sample, draw in zip(jitter, config["samples"], strict=True)
+            )
+            trace = jitter[0]
+        else:
+            trace = _exercise(invoke, check)
+    elif _is_static_chain(modules):
+        trace = _exercise_static(modules, check)
     else:
-        trace = _exercise(invoke, check)
+        return 2
+    if trace is None or not 1 <= trace["count"] <= 128 or any(edge > 128 for edge in trace["edges"]):
+        return 2
+    if check != "RetryJitter":
         count = trace["count"]
         if check == "RetryBound":
             passed = count <= int(limit)
@@ -104,8 +181,6 @@ def _run_probe(args):
             passed = trace["success_preserved"] and count == 2
         else:
             return 2
-    if not 1 <= trace["count"] <= 128:
-        return 2
     print(json.dumps({"satisfied": passed}))
     print(json.dumps({"request_id": request_id, "trace": trace, "jitter": jitter}), file=sys.stderr)
     return 0
