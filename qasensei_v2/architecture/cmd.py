@@ -111,6 +111,22 @@ def _retry_impact(args, *, core_invocation=None):
 
     knowledge = getattr(args, "knowledge", None)
     effective_admitted_mode = None
+    if args.resume and args.checkpoint_dir is not None and (
+        core_invocation is None or core_invocation.admitted_mode is None
+    ):
+        from .retry_checkpoint import checkpoint_admitted_mode
+
+        ckpt_mode = checkpoint_admitted_mode(
+            args.checkpoint_dir, args.subject_sha256, args.max_checks
+        )
+        if ckpt_mode is not None:
+            from dataclasses import replace
+            from ..core_activation import CoreInvocation
+
+            if core_invocation is None:
+                core_invocation = CoreInvocation(workflow="retry-impact", admitted_mode=ckpt_mode)
+            else:
+                core_invocation = replace(core_invocation, admitted_mode=ckpt_mode)
     if core_invocation is not None:
         from ..core_activation import CoreInvocation, is_standalone_noop, resolve_qa_activation
 
@@ -134,12 +150,6 @@ def _retry_impact(args, *, core_invocation=None):
                     grant_state = "stale"
                     coverage = "incomplete"
             admitted_mode = core_invocation.admitted_mode
-            if args.resume and args.checkpoint_dir is not None and admitted_mode is None:
-                from .retry_checkpoint import checkpoint_admitted_mode
-
-                admitted_mode = checkpoint_admitted_mode(
-                    args.checkpoint_dir, args.subject_sha256, args.max_checks
-                )
             enriched = CoreInvocation(
                 core_profile=core_invocation.core_profile,
                 core_mode=core_invocation.core_mode,

@@ -226,7 +226,7 @@ def _offline_profile_effective_mode(profile_path: str, workflow: str) -> tuple[s
         return None, {
             "status": "refused",
             "reason_code": code,
-            "exit_code": 1,
+            "exit_code": 2,
             "affected_field": "core_profile",
             "remediation": "Fix malformed JSON or duplicate keys in the activation profile.",
         }
@@ -234,7 +234,7 @@ def _offline_profile_effective_mode(profile_path: str, workflow: str) -> tuple[s
         return None, {
             "status": "refused",
             "reason_code": "invalid_profile",
-            "exit_code": 1,
+            "exit_code": 2,
             "affected_field": "core_profile",
             "remediation": "Activation profile must be a JSON object.",
         }
@@ -242,7 +242,7 @@ def _offline_profile_effective_mode(profile_path: str, workflow: str) -> tuple[s
         return None, {
             "status": "refused",
             "reason_code": "unsupported_schema",
-            "exit_code": 1,
+            "exit_code": 2,
             "affected_field": "schema",
             "remediation": f"Use schema {ACTIVATION_PROFILE_SCHEMA!r}.",
         }
@@ -252,7 +252,7 @@ def _offline_profile_effective_mode(profile_path: str, workflow: str) -> tuple[s
         return None, {
             "status": "refused",
             "reason_code": "unknown_field",
-            "exit_code": 1,
+            "exit_code": 2,
             "affected_field": unknown[0],
             "remediation": "Remove unknown fields from the activation profile.",
         }
@@ -263,7 +263,7 @@ def _offline_profile_effective_mode(profile_path: str, workflow: str) -> tuple[s
             return None, {
                 "status": "refused",
                 "reason_code": "invalid_mode",
-                "exit_code": 1,
+                "exit_code": 2,
                 "affected_field": "defaults.mode",
                 "remediation": "Use standalone, preview, or enabled.",
             }
@@ -277,7 +277,7 @@ def _offline_profile_effective_mode(profile_path: str, workflow: str) -> tuple[s
                     return None, {
                         "status": "refused",
                         "reason_code": "invalid_mode",
-                        "exit_code": 1,
+                        "exit_code": 2,
                         "affected_field": f"products.{PRODUCT_ID}.mode",
                         "remediation": "Use standalone, preview, or enabled.",
                     }
@@ -290,7 +290,7 @@ def _offline_profile_effective_mode(profile_path: str, workflow: str) -> tuple[s
                         return None, {
                             "status": "refused",
                             "reason_code": "invalid_mode",
-                            "exit_code": 1,
+                            "exit_code": 2,
                             "affected_field": f"products.{PRODUCT_ID}.workflows.{workflow}.mode",
                             "remediation": "Use standalone, preview, or enabled.",
                         }
@@ -445,7 +445,10 @@ def resolve_qa_activation(invocation: CoreInvocation) -> dict[str, Any]:
         )
 
     # Check admitted downgrade before anything else so standalone cannot silently downgrade an admitted job.
-    if invocation.admitted_mode in ("preview", "enabled") and invocation.core_mode == "standalone":
+    if invocation.admitted_mode in ("preview", "enabled") and (
+        invocation.core_mode == "standalone"
+        or (invocation.core_mode is None and invocation.core_profile is None)
+    ):
         return _base_explain_doc(
             workflow=wf,
             route_class=route_class,
