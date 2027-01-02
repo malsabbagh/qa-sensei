@@ -627,8 +627,19 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
             # R6 mapping and approval retain exact pinned bytes throughout all 8 activation cases.
             self.assertEqual(sha256_bytes((R6_DIR / "mapping.json").read_bytes()), R6_MAPPING_SHA256)
             self.assertEqual(sha256_bytes((R6_DIR / "approval.json").read_bytes()), R6_APPROVAL_SHA256)
-            # Admitted-downgrade check uses retry_checkpoint._INTENT constant directly.
-            self.assertEqual(retry_checkpoint._INTENT, "retry-dispatch.json")
+
+            # Public checkpoint_admitted_mode validates intent binding and refuses stale/mismatched subjects.
+            self.assertEqual(retry_checkpoint.checkpoint_admitted_mode(cp_e0, subj_sha, 5), "enabled")
+            self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(cp_e0, "f" * 64, 5))
+            self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(cp_e0, subj_sha, 3))
+            self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(cp_s0, subj_sha, 3))
+            # Tampered intent checksum is ignored (never mis-admits a different subject).
+            tampered_cp = root / "cp-tampered-intent"
+            tampered_cp.mkdir()
+            raw_intent = json.loads((cp_e0 / "retry-dispatch.json").read_bytes())
+            raw_intent["binding"]["subject_sha256"] = "e" * 64
+            (tampered_cp / "retry-dispatch.json").write_bytes(canon(raw_intent))
+            self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(tampered_cp, "e" * 64, 5))
 
     def test_en_q1_plan_workflow_preview_out_dir_verification_and_parity(self):
         from qasensei_v2.planner import protected_planning_task

@@ -357,6 +357,7 @@ def _default_transport_call(
     wire_limit=None,
     before_send=None,
     on_acknowledged=None,
+    dispatch_recorded=None,
 ) -> tuple[str, str, dict]:
     # The wire tuple can carry provider usage even when not complete. Callers
     # must inspect finish_reason before treating its text as a planner result.
@@ -372,7 +373,7 @@ def _default_transport_call(
             route,
             messages,
             **({"before_launch": before_send} if before_send else {}),
-            _emit_observer=(before_send is None),
+            _dispatch_recorded=dispatch_recorded,
         )
 
     url, body = _http_payload(route, messages)
@@ -815,10 +816,11 @@ def call_stage_model(
             admitted["timeout_seconds"] = min(remaining, effective["timeout_seconds"])
             dispatched = False
             http_acknowledged = False
+            dispatch_recorded = False
             charge_recorded = False
 
             def record_send():
-                nonlocal dispatched, calls, repairs
+                nonlocal dispatched, dispatch_recorded, calls, repairs
                 if protected_task is not None:
                     protected_task.reserve_call_slot()
                 if selected is not None:
@@ -839,6 +841,7 @@ def call_stage_model(
                 calls += 1
                 execution["packet_digests"].append(packet_digest)
                 dispatched = True
+                dispatch_recorded = True
                 record_runtime_event(
                     "dispatch",
                     boundary="qasensei_v2.planner.transport.call_stage_model",
@@ -887,18 +890,25 @@ def call_stage_model(
                     raw_content, obs_model, call_usage = _default_transport_call(
                         admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit,
                         before_send=record_send, on_acknowledged=acknowledge_http,
+                        dispatch_recorded=lambda: dispatch_recorded,
                     )
                     if not dispatched:
                         raise QAError("native delivery hook was not reached", code="route_boundary_hold")
                 elif privacy is None:
                     record_send()
-                    raw_content, obs_model, call_usage = sender(admitted, messages)
+                    if sender is _default_transport_call:
+                        raw_content, obs_model, call_usage = _default_transport_call(
+                            admitted, messages, dispatch_recorded=lambda: dispatch_recorded,
+                        )
+                    else:
+                        raw_content, obs_model, call_usage = sender(admitted, messages)
                 else:
                     if current_privacy() is not privacy:
                         raise PrivacyRefusal("HTTP privacy task binding changed")
                     raw_content, obs_model, call_usage = _default_transport_call(
                         admitted, messages, wire_binding=wire_binding, wire_limit=wire_limit,
                         before_send=record_send,
+                        dispatch_recorded=lambda: dispatch_recorded,
                     )
             except QAError as exc:
                 if selected is not None and dispatched:

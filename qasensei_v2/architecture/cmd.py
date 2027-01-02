@@ -134,16 +134,11 @@ def _retry_impact(args, *, core_invocation=None):
                     coverage = "incomplete"
             admitted_mode = core_invocation.admitted_mode
             if args.resume and args.checkpoint_dir is not None and admitted_mode is None:
-                from .retry_checkpoint import _INTENT
+                from .retry_checkpoint import checkpoint_admitted_mode
 
-                intent_file = Path(args.checkpoint_dir) / _INTENT
-                if intent_file.is_file() and not intent_file.is_symlink():
-                    try:
-                        saved_intent = loads_strict(read_regular(intent_file))
-                        if (saved_intent.get("binding") or {}).get("snapshot_sha256") is not None:
-                            admitted_mode = "enabled"
-                    except (QAError, OSError):
-                        pass
+                admitted_mode = checkpoint_admitted_mode(
+                    args.checkpoint_dir, args.subject_sha256, args.max_checks
+                )
             enriched = CoreInvocation(
                 core_profile=core_invocation.core_profile,
                 core_mode=core_invocation.core_mode,

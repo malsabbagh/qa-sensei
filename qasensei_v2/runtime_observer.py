@@ -421,14 +421,21 @@ def summarize_events(
     test_entries: list[dict[str, Any]] = []
     attributed: dict[str, dict[str, Any]] = {}
     process_trace: list[dict[str, Any]] = []
+    exec_test_ops: set[tuple[str | None, str | None]] = set()
+    summary_test_ops: set[tuple[str | None, str | None]] = set()
 
     for ev in events:
         cat = ev["category"]
         details = ev.get("details") or {}
         if cat in COUNTER_KEY_FOR_CATEGORY:
             if cat == "test_entry":
-                # Count native execution entries once (sub-observation updates enrich metadata).
-                if details.get("phase") != "retry_impact_summary":
+                op_key = (ev.get("operation_id"), ev.get("subject_sha256"))
+                # Count native execution entries directly; reconcile summary-only
+                # entries below so neither double-counting nor silent omission occurs.
+                if details.get("phase") == "retry_impact_summary":
+                    summary_test_ops.add(op_key)
+                else:
+                    exec_test_ops.add(op_key)
                     effect_counts["tests"] += 1
             elif cat == "charge":
                 outcome = details.get("outcome", "acknowledged")
@@ -500,6 +507,9 @@ def summarize_events(
             "subject_sha256": ev.get("subject_sha256"),
             "stage": ev.get("stage"),
         })
+
+    # Count any summary-only test_entry operation that lacked a separate native execution event.
+    effect_counts["tests"] += len(summary_test_ops - exec_test_ops)
 
     if fs_write_delta is not None:
         effect_counts["writes"] = max(effect_counts["writes"], int(fs_write_delta))

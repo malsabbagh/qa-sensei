@@ -401,6 +401,94 @@ class RuntimeObservationENQ4Tests(unittest.TestCase):
             self.assertFalse(bad_q5_check["matched"])
             self.assertTrue(any(m.startswith("attempts:") for m in bad_q5_check["mismatches"]))
 
+    def test_summary_only_vs_execution_plus_summary_test_entry_counting(self):
+        # RS-3E271B: summary-only retry_impact_summary MUST count as 1 test execution,
+        # while execution + summary for the same (operation_id, subject_sha256) counts as 1 (no double-count).
+        subj_a = "a" * 64
+        base_ev = {
+            "schema": "sensei.qa.runtime-event/1",
+            "event_id": "e1",
+            "ts_ns": 1,
+            "pid": 100,
+            "ppid": 1,
+            "category": "test_entry",
+            "boundary": "qasensei_v2.architecture.retry_impact._run_prepared_impact",
+            "operation_id": "op-summary-only",
+            "parent_operation_id": None,
+            "subject_sha256": subj_a,
+            "stage": None,
+            "details": {"phase": "retry_impact_summary", "status": "passed", "attempts": 3},
+        }
+        summary_only = summarize_events([base_ev])
+        self.assertEqual(summary_only["effects"]["tests"], 1)
+
+        exec_ev = {
+            **base_ev,
+            "event_id": "e0",
+            "boundary": "qasensei_v2.evidence.run_v2_plan",
+            "details": {"phase": "native_plan_execution", "verdict": "passed"},
+        }
+        paired = summarize_events([exec_ev, base_ev])
+        self.assertEqual(paired["effects"]["tests"], 1)
+
+    @unittest.skipUnless(os.name == "posix", "native CLI fixture requires POSIX")
+    def test_native_cli_dispatch_observer_counts_once_on_protected_and_direct_paths(self):
+        # RS-2151FD: both direct native_cli.call(before_launch=...) and protected route_boundary
+        # native_cli dispatch must emit dispatches == 1 (neither 0 nor 2).
+        from unittest.mock import patch as mock_patch
+        from qasensei_v2.planner import native_cli
+        from qasensei_v2.planner.routing import resolve_stage_route
+        from test_planner_stage_manifests_profiles import _planner_config
+
+        with TemporaryDirectory() as td, mock_patch.dict(os.environ, {"GEMINI_CLI_API_KEY": "fixture-only"}):
+            root = Path(td).resolve()
+            binary = root / "gemini"
+            wire = {
+                "response": "{}",
+                "session_id": "local-fixture",
+                "modelVersion": "fixture",
+                "stats": {
+                    "models": {"fixture": {"api": {"totalRequests": 1, "totalErrors": 0},
+                                           "tokens": {"prompt": 2, "candidates": 1, "total": 3}}},
+                    "tools": {"totalCalls": 0},
+                },
+            }
+            binary.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "if '--version' in sys.argv:\n    print('1.2.3')\n"
+                f"else:\n    sys.stdin.buffer.read()\n    print({json.dumps(wire)!r})\n"
+            )
+            binary.chmod(0o700)
+            cfg = {
+                "schema": _planner_config()["schema"],
+                "default_route": {
+                    "provider": "gemini-cli",
+                    "model": "fixture",
+                    "max_retries": 0,
+                    "provider_options": {"gemini-cli": {"executable": str(binary), "version": "1.2.3"}},
+                },
+            }
+            log_path = root / "native-cli-events.jsonl"
+            session = RuntimeObservationSession(log_path)
+
+            # 1. Protected route_boundary native_cli dispatch records exactly 1 dispatch.
+            with session.observe(label="protected_native_cli") as prot_box:
+                with route_boundary(agree, grant_sha256=GRANT):
+                    run_workflow(root / "prot-cli", None, planner_config=cfg)
+            self.assertEqual(prot_box["observation"]["effects"]["dispatches"], 1)
+
+            # 2. Direct native_cli.call with caller-supplied before_launch hook also records 1 dispatch.
+            admitted = resolve_stage_route(cfg, "acceptance", env=os.environ)
+            hook_ran = []
+            with session.observe(label="direct_native_cli") as direct_box:
+                native_cli.call(
+                    admitted,
+                    [{"role": "system", "content": "sys"}, {"role": "user", "content": "{}"}],
+                    before_launch=lambda: hook_ran.append(True),
+                )
+            self.assertEqual(hook_ran, [True])
+            self.assertEqual(direct_box["observation"]["effects"]["dispatches"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
