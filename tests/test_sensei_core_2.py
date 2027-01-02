@@ -510,8 +510,8 @@ class RetryImpactTests(unittest.TestCase):
         from qasensei_v2.architecture import retry_probe
 
         # Build an actual in-process (6, 6, 4) = 144-call static chain from _static_layer_source
-        # and verify _exercise_static catches _ProbeSafetyCapExceeded cleanly without leaking
-        # an unhandled RuntimeError or leaving sys.setprofile installed.
+        # and verify _exercise_static disables profiling via sys.setprofile(None) without raising
+        # inside the profile callback, returns None cleanly, and restores sys.getprofile().
         prefix = Path(sys.prefix).resolve()
         fake_paths = {}
         raw_sources = {}
@@ -532,8 +532,30 @@ class RetryImpactTests(unittest.TestCase):
                 exec(compile(raw_sources[mod_name], str(fake_paths[mod_name]), "exec"), loaded[mod_name].__dict__)
             modules = (loaded["retry_gateway"], loaded["retry_service"], loaded["retry_client"])
 
+            real_setprofile = sys.setprofile
             for check_name in ("RetryBound", "FinalError"):
-                self.assertIsNone(retry_probe._exercise_static(modules, check_name))
+                callback_exceptions = []
+                setprofile_calls = []
+
+                def observing_setprofile(fn):
+                    setprofile_calls.append(fn)
+                    if fn is None:
+                        real_setprofile(None)
+                        return
+
+                    def wrapped(frame, event, arg):
+                        try:
+                            return fn(frame, event, arg)
+                        except BaseException as exc:
+                            callback_exceptions.append(exc)
+                            raise
+
+                    real_setprofile(wrapped)
+
+                with patch.object(retry_probe.sys, "setprofile", side_effect=observing_setprofile):
+                    self.assertIsNone(retry_probe._exercise_static(modules, check_name))
+                self.assertEqual(callback_exceptions, [])
+                self.assertGreaterEqual(setprofile_calls.count(None), 2)
                 self.assertIsNone(sys.getprofile())
                 self.assertIs(loaded["retry_client"].FAIL_TERMINAL, True)
 

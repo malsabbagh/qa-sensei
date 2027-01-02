@@ -137,9 +137,9 @@ def _build_wheel(directory: Path, module_name: str, source_bytes: bytes, *, prob
     return path, sha256_bytes(path.read_bytes())
 
 
-def _dir_snapshot(root: Path) -> dict[str, tuple[bytes, int]]:
+def _dir_snapshot(root: Path) -> dict[str, bytes]:
     return {
-        str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+        str(p.relative_to(root)): p.read_bytes()
         for p in sorted(root.rglob("*"))
         if p.is_file()
     }

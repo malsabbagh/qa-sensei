@@ -62,10 +62,6 @@ def _exercise(invoke, check, *, entropy=None):
             "error_status": error_status, "error_preserved": preserved, "success_preserved": success}
 
 
-class _ProbeSafetyCapExceeded(Exception):
-    """Sentinel raised by the static-chain profiler when a layer exceeds the call cap."""
-
-
 def _is_static_chain(modules):
     gateway, service, client = modules
     return (
@@ -85,8 +81,10 @@ def _exercise_static(modules, check):
     client_code = client.client_invoke.__code__
     leaf_code = client.transport.__code__
     edges = [0, 0, 0]
+    cap_exceeded = False
 
     def profile(frame, event, _arg):
+        nonlocal cap_exceeded
         if event != "call":
             return
         code = frame.f_code
@@ -100,8 +98,9 @@ def _exercise_static(modules, check):
             return
         edges[idx] += 1
         if edges[idx] > 128:
+            cap_exceeded = True
             sys.setprofile(None)
-            raise _ProbeSafetyCapExceeded()
+            return
 
     original_fail = client.FAIL_TERMINAL
     previous = sys.getprofile()
@@ -111,15 +110,13 @@ def _exercise_static(modules, check):
     try:
         result = gateway.gateway_invoke()
         success = result == "ok"
-    except _ProbeSafetyCapExceeded:
-        return None
     except TimeoutError as exc:
         error_status = 503
         preserved = bool(str(exc))
     finally:
         sys.setprofile(previous)
         client.FAIL_TERMINAL = original_fail
-    if any(edge > 128 for edge in edges):
+    if cap_exceeded or any(edge > 128 for edge in edges):
         return None
     return {
         "count": edges[2],
