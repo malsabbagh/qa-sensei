@@ -1,6 +1,7 @@
 name: CLI controls
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -14,6 +15,9 @@ on:
         default: false
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -25,8 +29,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Test repository merge preflight (source only)
-        run: python -I -m unittest discover -s tools -p test_verify_merge_approvals.py -v
+        run: python -I -m unittest discover -s tools -p 'test_*.py' -v
       - name: Bootstrap v1 controls
         run: python -m unittest discover -s . -p test_qasensei.py -v
       - name: Build MIT source and wheel distributions
@@ -55,7 +61,7 @@ jobs:
           wheel_uri="$(python -c 'from pathlib import Path; print(next(Path("dist").glob("*.whl")).resolve().as_uri())')"
           python -m pip install "qa-sensei[routing-yaml] @ $wheel_uri"
           cd "$RUNNER_TEMP"
-          QA_SENSEI_CLI="$(command -v qa-sensei)" python -I -m unittest discover -s qa-test-source/tests -p 'test_*.py' -v
+          QA_SENSEI_CLI="$(command -v qa-sensei)" python -I "$GITHUB_WORKSPACE/tools/run_parallel_unittest.py" --root qa-test-source/tests --workers 4
 
   installed-routing:
     name: Installed QA routing / ${{ matrix.os }}
@@ -69,6 +75,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Build and install YAML-capable CLI from the wheel
         shell: bash
         run: |
