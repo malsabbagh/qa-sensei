@@ -651,6 +651,41 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
             (tampered_cp / "retry-dispatch.json").write_bytes(canon(raw_intent))
             self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(tampered_cp, "e" * 64, 5))
 
+            # RS-90F895: Forged intent with valid self-checksum but missing/mismatched native run.json returns None.
+            forged_cp = root / "cp-forged-no-run"
+            forged_cp.mkdir()
+            forged_body = {k: v for k, v in json.loads((cp_e0 / "retry-dispatch.json").read_bytes()).items()
+                           if k != "record_sha256"}
+            (forged_cp / "retry-dispatch.json").write_bytes(
+                canon({**forged_body, "record_sha256": normalized_sha(forged_body)})
+            )
+            self.assertIsNone(retry_checkpoint.checkpoint_admitted_mode(forged_cp, subj_sha, 5))
+
+            # RS-5E4C0C: Library run_qa_retry_impact_with_core refuses active route_boundary & mismatched subject!
+            from qasensei_v2.planner.route_boundary import route_boundary
+            from test_sensei_core_4 import GRANT, agree
+
+            with patch.object(evidence, "run_v2_plan") as run_mock:
+                with route_boundary(agree, grant_sha256=GRANT):
+                    rb_code, rb_doc = run_qa_retry_impact_with_core(
+                        subject=subject,
+                        subject_sha=subj_sha,
+                        max_checks=5,
+                        invocation=CoreInvocation(core_mode="standalone", workflow="retry-impact"),
+                    )
+                self.assertEqual(rb_code, 2)
+                self.assertEqual(rb_doc["reason"], "route_boundary_not_test_authority")
+
+                mis_code, mis_doc = run_qa_retry_impact_with_core(
+                    subject=subject,
+                    subject_sha="0" * 64,
+                    max_checks=5,
+                    invocation=CoreInvocation(core_mode="standalone", workflow="retry-impact"),
+                )
+                self.assertEqual(mis_code, 2)
+                self.assertEqual(mis_doc["reason"], "missing_or_stale_subject")
+            run_mock.assert_not_called()
+
     def test_en_q1_plan_workflow_preview_out_dir_verification_and_parity(self):
         from qasensei_v2.planner import protected_planning_task
         from test_sensei_core_3 import BINDING, POLICY, OfflineSession, verify_clean
@@ -682,9 +717,18 @@ class CoreEnablementENQ1Q2Q5Tests(unittest.TestCase):
             self.assertEqual(prev_doc["model_calls_dispatched"], 0)
             self.assertFalse(prev_doc["effects_occurred"])
             self.assertFalse(prev_doc["authorization_granted"])
+            self.assertTrue(prev_doc["out_dir_verified"])
+            self.assertFalse(prev_doc["out_dir_written"])
             self.assertEqual(prev_doc["effective_recipe_sha256"], expl_doc["effective_recipe_sha256"])
             self.assertEqual(prev_doc["stages"], expl_doc["stages"])
             self.assertFalse(bound_dir.exists())
+
+            # RS-A37EAE: `plan-workflow --core-mode preview` requires --out-dir (parity with enabled path).
+            missing_out = _run_qa_subprocess(
+                ["plan-workflow", "--core-mode", "preview", "--profiles", "installed-package/1"],
+                fake_compatible_core=True,
+            )
+            self.assertEqual(missing_out.returncode, 2)
 
             # 2. Under protected_planning_task, mismatched --out-dir is refused even in preview mode!
             from qasensei_v2.cli import dispatch_v2

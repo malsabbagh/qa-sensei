@@ -21,7 +21,9 @@ from uuid import uuid4
 from .common import CAP, QAError, S64, canon_no_lf, loads_strict, normalized_sha
 
 EVENT_SCHEMA = "sensei.qa.runtime-event/1"
+SESSION_HEADER_SCHEMA = "sensei.qa.runtime-observer-session/1"
 OBSERVER_LOG_ENV = "SENSEI_QA_OBSERVER_LOG"
+OBSERVER_TOKEN_ENV = "SENSEI_QA_OBSERVER_TOKEN"
 OPERATION_ID_ENV = "SENSEI_QA_OPERATION_ID"
 SUBJECT_SHA_ENV = "SENSEI_QA_SUBJECT_SHA256"
 
@@ -97,8 +99,55 @@ COUNTER_SOURCE_TABLE: tuple[dict[str, Any], ...] = (
 )
 
 _active_log_path: ContextVar[Path | None] = ContextVar("qa_runtime_observer_log", default=None)
+_active_token: ContextVar[str | None] = ContextVar("qa_runtime_observer_token", default=None)
+_active_write_errors: ContextVar[list[str] | None] = ContextVar("qa_runtime_observer_write_errors", default=None)
 _active_operation: ContextVar[dict[str, str | None] | None] = ContextVar("qa_runtime_operation_scope", default=None)
 _suppress_approvals: ContextVar[bool] = ContextVar("qa_runtime_suppress_approvals", default=False)
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _init_session_log(path: Path, token: str) -> None:
+    """Create or verify a private 0600 observer log file bound to `token`."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if st.st_size == 0:
+            header = canon_no_lf({
+                "schema": SESSION_HEADER_SCHEMA,
+                "token_sha256": _token_digest(token),
+            }) + b"\n"
+            view = memoryview(header)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short observer header write")
+                view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _verify_session_header(path: Path, token: str) -> bool:
+    """Verify `path` is an existing regular non-symlink log initialized with `token`."""
+    if not token or not isinstance(token, str):
+        return False
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            return False
+        with open(path, "rb") as fh:
+            first_line = fh.readline(4096)
+        obj = loads_strict(first_line)
+    except (OSError, QAError):
+        return False
+    return (
+        isinstance(obj, dict)
+        and obj.get("schema") == SESSION_HEADER_SCHEMA
+        and obj.get("token_sha256") == _token_digest(token)
+    )
 
 
 def _validated_log_path(raw_path: str | Path | None) -> Path | None:
@@ -128,9 +177,16 @@ def current_observer_log() -> Path | None:
     if bound is not None:
         return bound
     env_val = os.environ.get(OBSERVER_LOG_ENV)
-    if not env_val:
+    env_tok = os.environ.get(OBSERVER_TOKEN_ENV)
+    if not env_val or not env_tok:
         return None
-    return _validated_log_path(env_val)
+    validated = _validated_log_path(env_val)
+    if validated is None:
+        return None
+    # Ambient env MUST match an already-initialized session header token; never create or hijack arbitrary files.
+    if not _verify_session_header(validated, env_tok):
+        return None
+    return validated
 
 
 def observer_active() -> bool:
@@ -138,15 +194,20 @@ def observer_active() -> bool:
 
 
 @contextmanager
-def observe_runtime(log_path: str | Path):
+def observe_runtime(log_path: str | Path, *, token: str | None = None):
     """Bind an explicit private JSONL observer log path for this context and child processes."""
     validated = _validated_log_path(log_path)
     if validated is None:
         raise QAError("observer log path must be an absolute non-symlink path in an existing directory",
                       code="invalid_observer_path")
-    token = _active_log_path.set(validated)
+    session_token = token or uuid4().hex
+    _init_session_log(validated, session_token)
+    path_tok = _active_log_path.set(validated)
+    secret_tok = _active_token.set(session_token)
     prev_env = os.environ.get(OBSERVER_LOG_ENV)
+    prev_tok_env = os.environ.get(OBSERVER_TOKEN_ENV)
     os.environ[OBSERVER_LOG_ENV] = str(validated)
+    os.environ[OBSERVER_TOKEN_ENV] = session_token
     try:
         yield validated
     finally:
@@ -154,7 +215,12 @@ def observe_runtime(log_path: str | Path):
             os.environ.pop(OBSERVER_LOG_ENV, None)
         else:
             os.environ[OBSERVER_LOG_ENV] = prev_env
-        _active_log_path.reset(token)
+        if prev_tok_env is None:
+            os.environ.pop(OBSERVER_TOKEN_ENV, None)
+        else:
+            os.environ[OBSERVER_TOKEN_ENV] = prev_tok_env
+        _active_token.reset(secret_tok)
+        _active_log_path.reset(path_tok)
 
 
 @contextmanager
@@ -193,11 +259,13 @@ def suppress_approval_observation():
 
 
 def observer_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Return environment additions propagating active observer log and operation attribution."""
+    """Return environment additions propagating active observer log, session token, and operation attribution."""
     env = dict(base_env) if base_env is not None else dict(os.environ)
     log_path = current_observer_log()
-    if log_path is not None:
+    token = _active_token.get() or os.environ.get(OBSERVER_TOKEN_ENV)
+    if log_path is not None and token:
         env[OBSERVER_LOG_ENV] = str(log_path)
+        env[OBSERVER_TOKEN_ENV] = token
     scope = _active_operation.get()
     if scope is not None:
         if scope.get("operation_id"):
@@ -296,7 +364,8 @@ def record_runtime_event(
     if len(line) > CAP:
         raise QAError("runtime observer event exceeds size cap", code="invalid_observer_event")
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    # Append ONLY to an existing initialized session log (never O_CREAT arbitrary paths).
+    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(log_path), flags, 0o600)
         try:
@@ -309,7 +378,9 @@ def record_runtime_event(
         finally:
             os.close(fd)
     except OSError:
-        # Observer sink failure is detected fail-closed when the session reads back.
+        err_sink = _active_write_errors.get()
+        if err_sink is not None:
+            err_sink.append("observer_write_failed")
         return None
     return event
 
@@ -363,6 +434,8 @@ def _read_events_from_offset(log_path: Path, offset: int) -> tuple[bool, list[di
             obj = loads_strict(line)
         except QAError:
             return False, [], offset, "observer_log_corrupt_json"
+        if isinstance(obj, dict) and obj.get("schema") == SESSION_HEADER_SCHEMA:
+            continue
         if not isinstance(obj, dict) or obj.get("schema") != EVENT_SCHEMA or obj.get("category") not in ALL_CATEGORIES:
             return False, [], offset, "observer_log_invalid_event"
         events.append(obj)
@@ -574,29 +647,39 @@ class RuntimeObservationSession:
         self.log_path = validated
         self.watch_dirs = tuple(Path(d) for d in watch_dirs)
         self.exclude_paths = tuple([validated, *(Path(p) for p in exclude_paths)])
-        # Ensure the private log file exists cleanly with 0600 before windows begin.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(self.log_path), flags, 0o600)
-        os.close(fd)
+        self._token = uuid4().hex
+        # Ensure the private log file exists cleanly with 0600 and signed session header before windows begin.
+        _init_session_log(self.log_path, self._token)
 
     @contextmanager
     def observe(self, *, label: str = "window"):
         start_offset = self.log_path.stat().st_size if self.log_path.exists() else 0
         before_fs = _snapshot_watched(self.watch_dirs, self.exclude_paths)
         box: dict[str, Any] = {"label": label}
-        with observe_runtime(self.log_path):
+        write_errors: list[str] = []
+        err_tok = _active_write_errors.set(write_errors)
+        with observe_runtime(self.log_path, token=self._token):
             try:
                 yield box
             finally:
+                _active_write_errors.reset(err_tok)
                 after_fs = _snapshot_watched(self.watch_dirs, self.exclude_paths)
                 fs_delta = _diff_snapshots(before_fs, after_fs)
-                ok, events, _, err = _read_events_from_offset(self.log_path, start_offset)
-                box["observation"] = summarize_events(
-                    events if ok else None,
-                    observer_available=ok,
-                    unavailable_reason=err,
-                    fs_write_delta=fs_delta if ok else None,
-                )
+                if write_errors:
+                    box["observation"] = summarize_events(
+                        None,
+                        observer_available=False,
+                        unavailable_reason=write_errors[0],
+                        fs_write_delta=None,
+                    )
+                else:
+                    ok, events, _, err = _read_events_from_offset(self.log_path, start_offset)
+                    box["observation"] = summarize_events(
+                        events if ok else None,
+                        observer_available=ok,
+                        unavailable_reason=err,
+                        fs_write_delta=fs_delta if ok else None,
+                    )
                 box["observation"]["label"] = label
 
 

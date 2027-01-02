@@ -154,28 +154,39 @@ def _execute(*, out_dir, operation_id, subject, binding, knowledge, prepared):
 
 
 def checkpoint_admitted_mode(root, subject_sha, max_checks):
-    """Return 'enabled' only when `root` holds a verified enabled intent for this subject/budget."""
+    """Return 'enabled' only when `root` holds a verified enabled intent bound to this run/subject."""
     try:
         given = Path(root)
         if not given.is_absolute() or given.name in ("", ".", "..") or given.is_symlink():
             return None
         resolved = given.parent.resolve() / given.name
         intent = _read_record(resolved, _INTENT)
+        if intent.get("kind") != "dispatch_intent":
+            return None
+        binding = intent.get("binding")
+        if not isinstance(binding, dict):
+            return None
+        if (
+            binding.get("role") != "qa"
+            or binding.get("subject_sha256") != subject_sha
+            or binding.get("policy_digest") != _POLICY_SHA
+            or binding.get("max_checks") != max_checks
+            or binding.get("admitted_mode") != "enabled"
+        ):
+            return None
+        operation = "retry-" + normalized_sha(binding)
+        verify_private_native_run(resolved, operation)
+        if (resolved / _OUTCOME).exists():
+            saved = _read_record(resolved, _OUTCOME)
+            if (
+                saved.get("kind") != "completed"
+                or saved.get("intent_sha256") != sha256_bytes(canon(intent))
+                or not _matches_observation(intent, saved.get("observation"))
+            ):
+                return None
     except (QAError, OSError, TypeError, ValueError):
         return None
-    if intent.get("kind") != "dispatch_intent":
-        return None
-    binding = intent.get("binding")
-    if not isinstance(binding, dict):
-        return None
-    if (
-        binding.get("role") != "qa"
-        or binding.get("subject_sha256") != subject_sha
-        or binding.get("policy_digest") != _POLICY_SHA
-        or binding.get("max_checks") != max_checks
-    ):
-        return None
-    return "enabled" if binding.get("admitted_mode") == "enabled" else None
+    return "enabled"
 
 
 def checkpoint_retry_impact(root, subject, subject_sha, *, max_checks=5, knowledge=None, resume=False,

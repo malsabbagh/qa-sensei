@@ -24,7 +24,9 @@ from urllib.parse import quote, unquote, urlsplit
 
 from ..common import CAP, QAError, canon_no_lf, loads_strict, normalized_sha, read_regular, sha256_bytes
 from ..api_profiles import NATIVE_API_PROFILES
-from ..outbound_privacy import PrivacyRefusal, check_model_input, check_route_input, current_privacy, screen_artifact
+from ..outbound_privacy import (
+    PrivacyRefusal, check_model_input, check_route_input, check_unsupported_tools, current_privacy, screen_artifact,
+)
 from ..runtime_observer import record_runtime_event
 from .batches import BatchPolicy, partition_input
 from .protected_host import current_protected_task
@@ -561,6 +563,7 @@ def call_stage_model(
     privacy = current_privacy()
     selected = current_route_boundary()
     protected_task = current_protected_task()
+    check_unsupported_tools({"projected_input": projected_input, "qualified_skills": qualified_skill_texts or []})
     if selected is not None:
         if not isinstance(transport_fn, _BoundStageSender) or not require_sanitizer:
             raise QAError("selected route requires one sealed native reservation", code="route_boundary_hold")

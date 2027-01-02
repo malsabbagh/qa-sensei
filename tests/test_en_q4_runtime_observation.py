@@ -513,6 +513,76 @@ class RuntimeObservationENQ4Tests(unittest.TestCase):
             self.assertEqual(hook_ran, [True])
             self.assertEqual(direct_box["observation"]["effects"]["dispatches"], 1)
 
+    def test_observer_write_failure_and_ambient_env_hijack_fail_closed(self):
+        from unittest.mock import patch as mock_patch
+        from qasensei_v2.runtime_observer import OBSERVER_TOKEN_ENV
+
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+
+            # 1. RS-43E11D: Ambient SENSEI_QA_OBSERVER_LOG without a matching initialized session token
+            # MUST NOT create a file or append to an existing file.
+            nonexistent = root / "attacker-new.jsonl"
+            existing = root / "attacker-existing.txt"
+            existing.write_bytes(b"original-private-content\n")
+            for target, extra_env in (
+                (nonexistent, {OBSERVER_LOG_ENV: str(nonexistent)}),
+                (nonexistent, {OBSERVER_LOG_ENV: str(nonexistent), OBSERVER_TOKEN_ENV: "forged-token"}),
+                (existing, {OBSERVER_LOG_ENV: str(existing)}),
+                (existing, {OBSERVER_LOG_ENV: str(existing), OBSERVER_TOKEN_ENV: "wrong-token"}),
+            ):
+                with mock_patch.dict(os.environ, extra_env, clear=False):
+                    if OBSERVER_TOKEN_ENV not in extra_env:
+                        os.environ.pop(OBSERVER_TOKEN_ENV, None)
+                    ev = record_runtime_event("dispatch", boundary="test.ambient", operation_id="op-amb")
+                    self.assertIsNone(ev)
+            self.assertFalse(nonexistent.exists())
+            self.assertEqual(existing.read_bytes(), b"original-private-content\n")
+
+            # 2. RS-42B1D2 / RS-CFF225 / RS-36BEE3: Mid-window write failure (os.write OSError)
+            # MUST set observer_available=False with None counters and hold evaluate_observation_proof.
+            log_path = root / "write-fail.jsonl"
+            session = RuntimeObservationSession(log_path)
+            with session.observe(label="terminal_replay") as fail_box:
+                with mock_patch.object(os, "write", side_effect=OSError("ENOSPC")):
+                    res = record_runtime_event("dispatch", boundary="test.write_fail", operation_id="op-wf")
+                    self.assertIsNone(res)
+            obs = fail_box["observation"]
+            self.assertFalse(obs["observer_available"])
+            self.assertEqual(obs["unavailable_reason"], "observer_write_failed")
+            for key in ("dispatches", "charges", "tests", "approvals", "writes"):
+                self.assertIsNone(obs["effects"][key])
+            base_auth = {
+                "observer_available": True,
+                "effects": {"dispatches": 0, "charges": 0, "tests": 1, "approvals": 0, "writes": 1},
+                "test_entries": [{
+                    "phase": "retry_impact_summary",
+                    "observed_obligations": ["RetryBound", "FinalError", "SuccessfulCall"],
+                    "skipped_obligations": [],
+                    "missing_obligations": [],
+                }],
+            }
+            proof = evaluate_observation_proof(
+                admissible_runs={"authorized_execution": base_auth, "terminal_replay": obs},
+                required_obligations=("RetryBound", "FinalError", "SuccessfulCall"),
+            )
+            self.assertEqual(proof["status"], "hold")
+            self.assertIn("missing_observer:terminal_replay", proof["holds"])
+
+            # 3. Read-only log file mid-window (when not root) also triggers observer_available=False.
+            if os.name == "posix" and os.geteuid() != 0:
+                ro_log = root / "ro.jsonl"
+                ro_session = RuntimeObservationSession(ro_log)
+                try:
+                    with ro_session.observe(label="terminal_replay") as ro_box:
+                        ro_log.chmod(0o400)
+                        record_runtime_event("test_entry", boundary="test.ro", operation_id="op-ro")
+                finally:
+                    ro_log.chmod(0o600)
+                self.assertFalse(ro_box["observation"]["observer_available"])
+                self.assertEqual(ro_box["observation"]["unavailable_reason"], "observer_write_failed")
+                self.assertIsNone(ro_box["observation"]["effects"]["tests"])
+
 
 if __name__ == "__main__":
     unittest.main()

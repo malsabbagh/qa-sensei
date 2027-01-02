@@ -822,11 +822,32 @@ def run_qa_retry_impact_with_core(
     """Typed library entry point matching `qa-sensei architecture retry-impact --core-*`."""
     from .architecture.retry_checkpoint import checkpoint_retry_impact
     from .architecture.retry_impact import preview_retry_impact, run_retry_impact
+    from .planner.route_boundary import current_route_boundary
+
+    if current_route_boundary() is not None:
+        return 2, {
+            "schema": "sensei.qa.client-retry-observations/1.0",
+            "status": "incomplete",
+            "reason": "route_boundary_not_test_authority",
+            "observations": [],
+        }
 
     inv = invocation or CoreInvocation(workflow="retry-impact")
     if inv.core_explain:
         doc = resolve_qa_activation(inv)
         return int(doc["exit_code"]), doc
+
+    # Independently validate and canonicalize the subject BEFORE determining source_state or running.
+    subject_canonical: dict[str, Any] | None = None
+    if isinstance(subject, dict) and isinstance(subject_sha, str) and S64.fullmatch(subject_sha):
+        try:
+            raw_subject = canon(subject)
+            if sha256_bytes(raw_subject) == subject_sha:
+                parsed_subject = loads_strict(raw_subject)
+                if isinstance(parsed_subject, dict):
+                    subject_canonical = parsed_subject
+        except (QAError, TypeError, ValueError):
+            subject_canonical = None
 
     # Determine effective mode without importing Core when standalone noop.
     if is_standalone_noop(inv):
@@ -838,8 +859,9 @@ def run_qa_retry_impact_with_core(
         coverage = inv.coverage
         if knowledge is not None and grant_state == "unspecified":
             grant_state = "valid" if knowledge.status == "verified" else ("revoked" if knowledge.status == "denied" else "stale")
-        if subject is not None and subject_sha is not None and source_state == "unspecified":
-            source_state = "verified" if sha256_bytes(canon(subject)) == subject_sha else "stale"
+        if subject is not None or subject_sha is not None:
+            if source_state == "unspecified":
+                source_state = "verified" if subject_canonical is not None else "stale"
         if knowledge is not None and coverage == "unknown":
             coverage = "complete" if knowledge.status == "verified" and knowledge.omissions == 0 else "incomplete"
         enriched = CoreInvocation(
@@ -863,7 +885,7 @@ def run_qa_retry_impact_with_core(
             return int(activation["exit_code"]), activation
 
     if effective_mode == "preview":
-        if subject is None or not isinstance(subject_sha, str) or not S64.fullmatch(subject_sha):
+        if subject_canonical is None:
             return 2, {
                 "schema": "sensei.qa.client-retry-preview/1.0",
                 "mode": "preview",
@@ -875,7 +897,7 @@ def run_qa_retry_impact_with_core(
                 "core_activation": activation,
             }
         preview_doc = preview_retry_impact(
-            subject,
+            subject_canonical,
             subject_sha,
             max_checks=max_checks,
             knowledge=knowledge,
@@ -884,7 +906,7 @@ def run_qa_retry_impact_with_core(
         return (0 if preview_doc["status"] == "ready" else 2), preview_doc
 
     if effective_mode == "enabled":
-        if subject is None or not isinstance(subject_sha, str) or not S64.fullmatch(subject_sha):
+        if subject_canonical is None:
             return 2, {
                 "schema": "sensei.qa.client-retry-observations/1.0",
                 "status": "incomplete",
@@ -900,7 +922,7 @@ def run_qa_retry_impact_with_core(
                 "observations": [],
             }
 
-    if subject is None or subject_sha is None:
+    if subject_canonical is None:
         return 2, {
             "schema": "sensei.qa.client-retry-observations/1.0",
             "status": "incomplete",
@@ -909,10 +931,10 @@ def run_qa_retry_impact_with_core(
         }
 
     if checkpoint_dir is None:
-        result = run_retry_impact(subject, subject_sha, max_checks=max_checks, knowledge=knowledge)
+        result = run_retry_impact(subject_canonical, subject_sha, max_checks=max_checks, knowledge=knowledge)
     else:
         result = checkpoint_retry_impact(
-            checkpoint_dir, subject, subject_sha, max_checks=max_checks, knowledge=knowledge, resume=resume,
+            checkpoint_dir, subject_canonical, subject_sha, max_checks=max_checks, knowledge=knowledge, resume=resume,
             admitted_mode="enabled" if effective_mode == "enabled" else None,
         )
     return {"passed": 0, "failed": 1, "incomplete": 2}[result["status"]], result

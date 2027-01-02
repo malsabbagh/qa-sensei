@@ -354,6 +354,12 @@ class ProtectedPlanningENQ3Tests(unittest.TestCase):
 
             for tool_key in ("tools", "tool_choice", "functions", "mcp_servers"):
                 with http_sink(plan_response()) as sent:
+                    # RS-EDCF17: Standalone call_stage_model ALSO refuses unsupported tool keys before send.
+                    with self.assertRaises(QAError) as standalone_tool_refused:
+                        call_stage(input={tool_key: [{"name": "shell_exec"}]})
+                    self.assertEqual(standalone_tool_refused.exception.code, "route_boundary_hold")
+
+                    # RS-FF96BA: Inside protected_planning_task (outbound_privacy active), PrivacyRefusal is preserved!
                     with protected_planning_task(
                         task_id=f"en-q3-tool-{tool_key}",
                         session=OfflineSession("[TOOL]"),
@@ -365,8 +371,16 @@ class ProtectedPlanningENQ3Tests(unittest.TestCase):
                         out_dir=root / f"tool-{tool_key}",
                         policy=POLICY,
                     ):
-                        with self.assertRaises((PrivacyRefusal, QAError)):
+                        with self.assertRaises(PrivacyRefusal):
                             call_stage(input={tool_key: [{"name": "shell_exec"}]})
+                        with self.assertRaises(PrivacyRefusal):
+                            resolution_request({
+                                **make_route(),
+                                "request_options": {tool_key: [{"name": "shell_exec"}]},
+                            })
+
+                    # Route-boundary only (no outbound_privacy) raises QAError(code="route_boundary_hold").
+                    with route_boundary(agree, grant_sha256=GRANT):
                         with self.assertRaises(QAError) as opt_refused:
                             resolution_request({
                                 **make_route(),

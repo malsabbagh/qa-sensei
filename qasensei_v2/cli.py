@@ -1097,15 +1097,20 @@ def _cmd_workflow_explain_from_plan_args(rest, activation):
     parser.add_argument("--workspace-run-namespace", default=None)
     parser.add_argument("--request-id", default="req-workflow-1")
     parser.add_argument("--operation-id", default="op-workflow-1")
-    parser.add_argument("--out-dir", default=None)
+    parser.add_argument("--out-dir", required=True)
     args = parser.parse_args(rest)
 
+    from pathlib import Path
     from .planner.protected_host import current_protected_task
     from .planner.workflow import explain_workflow_recipe, load_workflow_overlay
 
     protected = current_protected_task()
     if protected is not None:
         protected.verify_out_dir(args.out_dir)
+    else:
+        out_candidate = Path(args.out_dir)
+        if not str(args.out_dir).strip() or "\x00" in str(args.out_dir) or out_candidate.is_symlink():
+            raise QAError("invalid workflow output directory", code="invalid_arguments")
 
     overlay = overlay_dir = overlay_sha = None
     if args.workflow:
@@ -1125,6 +1130,8 @@ def _cmd_workflow_explain_from_plan_args(rest, activation):
         "mode": "preview",
         "effects_occurred": False,
         "authorization_granted": False,
+        "out_dir_verified": True,
+        "out_dir_written": False,
         "core_activation": {
             "effective_mode": activation["effective_mode"],
             "status": activation["status"],

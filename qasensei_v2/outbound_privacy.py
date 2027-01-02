@@ -179,6 +179,23 @@ def outbound_privacy(session: PrivacySession, require_clean: CleanVerifier, *,
         _active.reset(token)
 
 
+def check_unsupported_tools(value):
+    """Refuse unsupported tool loop declarations across all QA planner sends."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and k.lower().replace("-", "_") in _UNSUPPORTED_TOOLS and v is not None:
+                if current_privacy() is not None:
+                    raise PrivacyRefusal("unsupported tool channel is refused on protected QA planner boundary")
+                raise QAError(
+                    "unsupported tool channel is refused on QA planner boundary",
+                    code="route_boundary_hold",
+                )
+            check_unsupported_tools(v)
+    elif isinstance(value, list):
+        for item in value:
+            check_unsupported_tools(item)
+
+
 def check_model_input(packet):
     """Refuse opaque inputs before native casting, hashing or request assembly."""
     _snapshot(packet)
@@ -186,7 +203,14 @@ def check_model_input(packet):
 
 
 def check_route_input(packet):
-    """Refuse opaque inputs and unsupported tools on a route-bounded send."""
+    """Refuse opaque inputs and unsupported tools on a route-bounded send.
+
+    Preserves `PrivacyRefusal` whenever outbound privacy is active so privacy
+    signals are never downgraded to a generic route-boundary error.
+    """
+    if current_privacy() is not None:
+        check_model_input(packet)
+        return
     try:
         check_model_input(packet)
     except PrivacyRefusal as exc:
